@@ -1,0 +1,155 @@
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -35,11 +35,12 @@
+   registry->RegisterTimePref(prefs::kVerticalTabsEverythingMenuLastPressed,
+                              base::Time());
+ 
+-  registry->RegisterIntegerPref(prefs::kHeliumLayout,
+-                                std::to_underlying(HeliumLayoutType::kClassic));
++  // Hydrogen starts with the sidebar pinned and the toolbar hidden.
++  registry->RegisterIntegerPref(
++      prefs::kHeliumLayout, std::to_underlying(HeliumLayoutType::kVertical));
+   registry->RegisterBooleanPref(prefs::kHeliumVerticalRightAligned, false);
+-  registry->RegisterBooleanPref(prefs::kHeliumZenMode, false);
+-  registry->RegisterBooleanPref(prefs::kHeliumZenModeSidebarPinned, false);
++  registry->RegisterBooleanPref(prefs::kHeliumZenMode, true);
++  registry->RegisterBooleanPref(prefs::kHeliumZenModeSidebarPinned, true);
+   registry->RegisterBooleanPref(prefs::kHeliumZenModeTopChromePinned, false);
+ }
+ 
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -40,6 +40,10 @@
+ class VerticalTabStripFocusSwipeController;
+ class ShadowFrameView;
+ 
++namespace hydrogen {
++class SidebarHeader;
++}  // namespace hydrogen
++
+ namespace tabs {
+ class VerticalTabStripStateController;
+ }  // namespace tabs
+@@ -227,6 +231,9 @@
+   double organizer_panel_show_percent_ = 0.0;
+ 
+   raw_ptr<views::View> content_area_view_ = nullptr;
++  // Hydrogen: window controls and the address, while the toolbar is hidden.
++  raw_ptr<hydrogen::SidebarHeader> header_ = nullptr;
++  bool ShouldShowHeader() const;
+   // Whether a leading exclusion exists due to window controls.
+   bool has_leading_exclusion_ = false;
+   FloatingStyle floating_style_ = FloatingStyle::kNone;
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -17,6 +17,7 @@
+ #include "base/metrics/user_metrics_action.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/time/time.h"
++#include "chrome/browser/hydrogen/sidebar_header.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/animation/browser_animation_controller.h"
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+@@ -210,6 +211,9 @@
+       kExpandOnHoverShadowElevation, kExpandOnHoverShadowAlpha));
+   shadow_frame_->SetProperty(views::kViewIgnoredByLayoutKey, true);
+ 
++  header_ = AddChildView(
++      std::make_unique<hydrogen::SidebarHeader>(*browser_view));
++
+   if (base::FeatureList::IsEnabled(features::kTabGroupsFocusing)) {
+     focus_swipe_controller_ =
+         std::make_unique<VerticalTabStripFocusSwipeController>(this);
+@@ -323,6 +327,11 @@
+     return false;
+   }
+ 
++  if (header_->GetVisible() && IsHitInView(header_, point)) {
++    return header_->IsPositionInWindowCaption(
++        views::View::ConvertPointToTarget(this, header_.get(), point));
++  }
++
+   // For any of the other children, absorb the click as non window caption.
+   for (views::View* child : children()) {
+     if (!child->GetVisible()) {
+@@ -464,6 +473,19 @@
+   if (blending_with_organizer_tray) {
+     available.set_width(blend_target_width);
+   }
++
++  const bool show_header = ShouldShowHeader();
++  gfx::Rect header_bounds = available;
++  header_bounds.set_height(
++      show_header ? header_
++                        ->GetPreferredSize(views::SizeBounds(
++                            available.width(), views::SizeBound()))
++                        .height()
++                  : 0);
++  layout.child_layouts.push_back({.child_view = header_.get(),
++                                  .visible = show_header,
++                                  .bounds = header_bounds});
++  available.Inset(gfx::Insets::TLBR(header_bounds.height(), 0, 0, 0));
+   layout.child_layouts.push_back(
+       {.child_view = content_area_view_.get(),
+        .visible = organizer_panel_show_percent_ < 1.0,
+@@ -479,6 +501,14 @@
+   }
+ 
+   return layout;
++}
++
++bool VerticalTabStripRegionView::ShouldShowHeader() const {
++  // The toolbar and the caption buttons are hidden in zen mode unless the
++  // toolbar is pinned.
++  const BrowserView* const browser = browser_view();
++  return browser && browser->IsZenModeEnabledForLayout() &&
++         !browser->IsZenModeTopChromePinned();
+ }
+ 
+ void VerticalTabStripRegionView::Layout(PassKey) {
+--- a/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
+@@ -7,6 +7,7 @@
+ #include <optional>
+ #include <string>
+ 
++#include "cc/paint/paint_shader.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/ui/layout_constants.h"
+@@ -169,6 +170,35 @@
+                      flags);
+   }
+ 
++  // Hydrogen: the showing tab wears a soft wash of the brand gradient.
++  if (selection_state == TabStyle::TabSelectionState::kActive &&
++      !fill_id.has_value() &&
++      helium::ShouldUseNativeFrameMaterials(
++          delegate_->GetBrowserWindowInterface())) {
++    const gfx::Rect area = gfx::ScaleToEnclosingRect(
++        delegate_->GetView()->GetLocalBounds(), scale);
++    const SkPoint ends[] = {
++        SkPoint::Make(area.x(), area.y()),
++        SkPoint::Make(area.right(), area.bottom())};
++    const SkColor4f stops[] = {
++        SkColor4f::FromColor(SkColorSetARGB(0x2E, 0x35, 0x54, 0xE6)),
++        SkColor4f::FromColor(SkColorSetARGB(0x29, 0xD9, 0x5F, 0x86)),
++        SkColor4f::FromColor(SkColorSetARGB(0x2E, 0xFF, 0x8E, 0x3C))};
++    cc::PaintFlags wash;
++    wash.setAntiAlias(true);
++    wash.setShader(cc::PaintShader::MakeLinearGradient(
++        ends, stops, nullptr, 3, SkTileMode::kClamp));
++    canvas->DrawRect(area, wash);
++
++    // The outline is clipped to the tab, leaving half of its width.
++    cc::PaintFlags outline;
++    outline.setAntiAlias(true);
++    outline.setStyle(cc::PaintFlags::kStroke_Style);
++    outline.setStrokeWidth(2 * scale);
++    outline.setColor(SkColorSetARGB(0x5C, 0xD9, 0x5F, 0x86));
++    canvas->DrawPath(fill_path, outline);
++  }
++
+   if (fill_id.has_value() &&
+       (!helium::ShouldUseNativeFrameMaterials(
+           delegate_->GetBrowserWindowInterface()) ||

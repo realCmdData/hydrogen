@@ -1,0 +1,78 @@
+"""Local test site. Any host name works; Hydrogen maps *.test here."""
+import http.server
+import io
+import sys
+
+from PIL import Image
+
+PAGE = '<!doctype html><meta charset=utf-8><title>{title}</title>{head}<body style="font:18px system-ui;background:{bg};padding:24px">{body}'
+
+
+def png(rgb):
+    out = io.BytesIO()
+    Image.new('RGB', (32, 32), rgb).save(out, 'PNG')
+    return out.getvalue()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        sys.stderr.write(f'{self.headers.get("Host")} {fmt % args}\n')
+
+    def send(self, body, kind='text/html', headers=()):
+        self.send_response(200)
+        self.send_header('Content-Type', kind)
+        self.send_header('Cache-Control', 'no-store')
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(body.encode() if isinstance(body, str) else body)
+
+    def page(self, title, body='', head='', bg='#fff'):
+        self.send(PAGE.format(title=title, body=body, head=head, bg=bg))
+
+    def do_GET(self):
+        path = self.path.split('?')[0]
+        port = self.server.server_port
+        if path.endswith('.png'):
+            colour = {'/red.png': (214, 40, 40), '/green.png': (30, 150, 70)}.get(path, (128, 128, 128))
+            return self.send(png(colour), 'image/png')
+        if path == '/theme.html':
+            return self.page('Theme colour', '<h1>Theme colour #7b2ff7</h1>',
+                             '<meta name=theme-color content="#7b2ff7"><link rel=icon href=/grey.png>')
+        if path == '/icon.html':
+            return self.page('Favicon colour', '<h1>Red favicon</h1>', '<link rel=icon href=/red.png>')
+        if path == '/bg.html':
+            return self.page('Background colour', '<h1>Teal page</h1>', '<link rel=icon href=/grey.png>', '#0f9d8a')
+        if path == '/links.html':
+            link = lambda i, host, extra: f'<p><a id={i} href="http://{host}:{port}/landed.html?{i}" {extra}>{i}</a></p>'
+            body = (link('same', 'www.shop.test', 'target=_blank')
+                    + link('samehere', 'www.shop.test', '')
+                    + link('other', 'other.test', '')
+                    + link('othernew', 'other.test', 'target=_blank')
+                    + f'<form id=form method=post target=_blank action="http://shop.test:{port}/posted"><input name=q value=kept><button id=submit>post</button></form>'
+                    + f'<button id=popup onclick="window.w=window.open(\'http://shop.test:{port}/landed.html?popup\',\'p\',\'width=400,height=300\')">popup</button>'
+                    + f'<p><a id=redirect href="/redirect">redirect</a></p>')
+            return self.page('Links', body, '<link rel=icon href=/green.png>')
+        if path == '/redirect':
+            self.send_response(302)
+            self.send_header('Location', f'http://other.test:{port}/landed.html?redirected')
+            return self.end_headers()
+        if path == '/login.html':
+            return self.page('Login', '<h1>Cookie test</h1><script src="/probe.js"></script>'
+                             f'<script src="http://pagead2.googlesyndication.com:{port}/pagead/js/adsbygoogle.js"></script>')
+        if path == '/probe.js':
+            return self.send('window.probeLoaded=true', 'text/javascript')
+        if path.endswith('adsbygoogle.js'):
+            return self.send('window.adLoaded=true', 'text/javascript')
+        if path == '/form.html':
+            return self.page('Unsaved', '<textarea id=t></textarea>')
+        name = path.strip('/') or 'index'
+        return self.page(name, f'<h1>{self.headers.get("Host")}{self.path}</h1>')
+
+    def do_POST(self):
+        data = self.rfile.read(int(self.headers.get('Content-Length', 0))).decode()
+        self.page('Posted', f'<p id=data>{data}</p>')
+
+
+port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()

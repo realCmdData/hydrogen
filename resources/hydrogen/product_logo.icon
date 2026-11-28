@@ -1,0 +1,9 @@
+// Hydrogen "Orbital 1" mark.
+
+CANVAS_DIMENSIONS, 80,
+STROKE, 8,
+MOVE_TO, 72.34f, 29.49f,
+ARC_TO, 34, 34, 0, 1, 1, 50.51f, 7.66f,
+NEW_PATH,
+CIRCLE, 64, 16, 8.5f,
+CIRCLE, 40, 40, 11.5f

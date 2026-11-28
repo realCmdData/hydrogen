@@ -1,0 +1,14 @@
+// Hydrogen "Orbital 1" mark on Cobalt Zenith; vector icons have no gradients.
+
+CANVAS_DIMENSIONS, 120,
+PATH_COLOR_ARGB, 0xFF, 0x35, 0x54, 0xE6,
+ROUND_RECT, 2, 2, 116, 116, 28,
+NEW_PATH,
+PATH_COLOR_ARGB, 0xFF, 0xFF, 0xFF, 0xFF,
+STROKE, 8,
+MOVE_TO, 92.34f, 49.49f,
+ARC_TO, 34, 34, 0, 1, 1, 70.51f, 27.66f,
+NEW_PATH,
+PATH_COLOR_ARGB, 0xFF, 0xFF, 0xFF, 0xFF,
+CIRCLE, 84, 36, 8.5f,
+CIRCLE, 60, 60, 11.5f

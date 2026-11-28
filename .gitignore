@@ -2,3 +2,6 @@
 /.gcs_entries
 __pycache__
 /resources/generated
+/resources/hydrogen/generated
+# Written by Chrome when the test extension is loaded unpacked.
+/scripts/uitest/ext/_metadata

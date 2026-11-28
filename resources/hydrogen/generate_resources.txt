@@ -1,0 +1,12 @@
+# input size output
+app_icon.png 256 generated/product_icon/256x256.png
+app_icon.png 128 generated/product_icon/128x128.png
+app_icon.png 64 generated/product_icon/64x64.png
+app_icon.png 48 generated/product_icon/48x48.png
+app_icon.png 32 generated/product_icon/32x32.png
+app_icon.png 24 generated/product_icon/24x24.png
+app_icon.png 16 generated/product_icon/16x16.png
+
+# Start menu tiles
+app_icon.png 600 generated/tiles/Logo.png
+app_icon.png 176 generated/tiles/SmallLogo.png

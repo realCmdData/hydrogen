@@ -1,0 +1,93 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="1024" height="1024" role="img" aria-label="Hydrogen Browser Icon — Orbital 1">
+  <defs>
+    <clipPath id="h2-squircle">
+      <rect x="2" y="2" width="116" height="116" rx="28" ry="28" />
+    </clipPath>
+
+    <!-- Base Vertical Underlay: Cobalt -> Indigo -> Nebula Pink -> Coral -> Solar Orange -->
+    <linearGradient id="h2-base" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3554E6" />
+      <stop offset="36%" stop-color="#5D5CE6" />
+      <stop offset="64%" stop-color="#D95F86" />
+      <stop offset="82%" stop-color="#E86B61" />
+      <stop offset="100%" stop-color="#FF8E3C" />
+    </linearGradient>
+
+    <!-- Top Cobalt Zenith (#3554E6) -->
+    <radialGradient id="h2-cobalt" cx="50%" cy="6%" r="66%">
+      <stop offset="0%" stop-color="#3554E6" stop-opacity="1" />
+      <stop offset="100%" stop-color="#3554E6" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Upper-Mid Indigo Pulse (#5D5CE6) -->
+    <radialGradient id="h2-indigo" cx="22%" cy="32%" r="54%">
+      <stop offset="0%" stop-color="#5D5CE6" stop-opacity="0.78" />
+      <stop offset="100%" stop-color="#5D5CE6" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Mid-Lower Left Nebula Pink (#D95F86) -->
+    <radialGradient id="h2-pink-l" cx="10%" cy="62%" r="58%">
+      <stop offset="0%" stop-color="#D95F86" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#D95F86" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Mid-Lower Right Nebula Pink (#D95F86) -->
+    <radialGradient id="h2-pink-r" cx="90%" cy="60%" r="58%">
+      <stop offset="0%" stop-color="#D95F86" stop-opacity="0.96" />
+      <stop offset="100%" stop-color="#D95F86" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Bottom-Left Coral Flare (#E86B61) -->
+    <radialGradient id="h2-coral-l" cx="14%" cy="90%" r="56%">
+      <stop offset="0%" stop-color="#E86B61" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#E86B61" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Bottom-Right Coral Flare (#E86B61) -->
+    <radialGradient id="h2-coral-r" cx="86%" cy="90%" r="56%">
+      <stop offset="0%" stop-color="#E86B61" stop-opacity="0.95" />
+      <stop offset="100%" stop-color="#E86B61" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Bottom-Center Solar Orange (#FF8E3C) -->
+    <radialGradient id="h2-orange" cx="50%" cy="90%" r="64%">
+      <stop offset="0%" stop-color="#FF8E3C" stop-opacity="1" />
+      <stop offset="50%" stop-color="#FF8E3C" stop-opacity="0.62" />
+      <stop offset="100%" stop-color="#FF8E3C" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Bottom-Center Inner Peak Amber Glow (#FFB443) -->
+    <radialGradient id="h2-amber" cx="50%" cy="96%" r="45%">
+      <stop offset="0%" stop-color="#FFB443" stop-opacity="1" />
+      <stop offset="48%" stop-color="#FFB443" stop-opacity="0.58" />
+      <stop offset="100%" stop-color="#FFB443" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Soft Drop Shadow for Pure White Mark -->
+    <filter id="h2-shadow" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="2.5" stdDeviation="3" flood-color="#1A103D" flood-opacity="0.24" />
+    </filter>
+  </defs>
+
+  <g clip-path="url(#h2-squircle)">
+    <rect x="0" y="0" width="120" height="120" fill="url(#h2-base)" />
+    <rect x="0" y="0" width="120" height="120" fill="url(#h2-cobalt)" />
+    <rect x="0" y="0" width="120" height="120" fill="url(#h2-indigo)" />
+    <rect x="0" y="0" width="120" height="120" fill="url(#h2-pink-l)" />
+    <rect x="0" y="0" width="120" height="120" fill="url(#h2-pink-r)" />
+    <rect x="0" y="0" width="120" height="120" fill="url(#h2-coral-l)" />
+    <rect x="0" y="0" width="120" height="120" fill="url(#h2-coral-r)" />
+    <rect x="0" y="0" width="120" height="120" fill="url(#h2-orange)" />
+    <rect x="0" y="0" width="120" height="120" fill="url(#h2-amber)" />
+  </g>
+
+  <!-- Subtle Inner Glass Rim -->
+  <rect x="2.5" y="2.5" width="115" height="115" rx="27.5" ry="27.5" fill="none" stroke="#FFFFFF" stroke-opacity="0.22" stroke-width="1" />
+
+  <!-- Abstract Hydrogen Mark -->
+  <g filter="url(#h2-shadow)">
+            <path d="M 92.34 49.49 A 34 34 0 1 1 70.51 27.66" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" />
+            <circle cx="84" cy="36" r="8.5" fill="#FFFFFF" />
+            <circle cx="60" cy="60" r="11.5" fill="#FFFFFF" />
+          </g>
+</svg>

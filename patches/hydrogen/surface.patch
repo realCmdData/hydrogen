@@ -1,0 +1,270 @@
+--- a/chrome/browser/ui/ui_features.cc
++++ b/chrome/browser/ui/ui_features.cc
+@@ -33,6 +33,9 @@
+ bool HeliumNativeFrameAvailable() {
+ #if BUILDFLAG(IS_MAC)
+   return base::FeatureList::IsEnabled(kHeliumNativeFrameMaterials);
++#elif BUILDFLAG(IS_WIN)
++  // Hydrogen draws its own frame surface on Windows.
++  return true;
+ #else
+   return false;
+ #endif
+--- a/chrome/browser/ui/views/helium/native_frame_materials.cc
++++ b/chrome/browser/ui/views/helium/native_frame_materials.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ 
++#include "build/build_config.h"
++#include "chrome/browser/hydrogen/frame_surface.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/ui_features.h"
+@@ -45,8 +47,12 @@
+ }
+ 
+ bool PlatformSupportsNativeFrameMaterials(const BrowserView& browser_view) {
++#if BUILDFLAG(IS_WIN)
++  return hydrogen::SurfacesEnabled(browser_view);
++#else
+   // Enabled by the platform patch that implements the material.
+   return false;
++#endif
+ }
+ 
+ }  // namespace helium
+--- a/chrome/browser/ui/views/helium/BUILD.gn
++++ b/chrome/browser/ui/views/helium/BUILD.gn
+@@ -27,6 +27,8 @@
+   ]
+ 
+   deps = [
++    "//build:buildflag_header_h",
++    "//chrome/browser/hydrogen:surface",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/ui:ui_features",
+     "//chrome/browser/ui/browser_window",
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
+ 
+ #include "chrome/browser/ui/browser_ui_prefs.h"
++
++#include "chrome/browser/hydrogen/prefs.h"
+ 
+ #include <memory>
+ #include <string>
+@@ -140,7 +142,10 @@
+ 
+   registry->RegisterBooleanPref(prefs::kHeliumRoundedFrame, true);
+ 
+-  registry->RegisterBooleanPref(prefs::kHeliumNativeFrameMaterials, false);
++  // On Windows this is the Hydrogen frame surface.
++  registry->RegisterBooleanPref(prefs::kHeliumNativeFrameMaterials,
++                                BUILDFLAG(IS_WIN));
++  hydrogen::RegisterProfilePrefs(registry);
+ 
+   registry->RegisterBooleanPref(prefs::kHeliumCenteredLocationBar, false);
+ 
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -1053,6 +1053,7 @@
+   public = [ "browser_ui_prefs.h" ]
+   sources = [ "browser_ui_prefs.cc" ]
+   deps = [
++    "//chrome/browser/hydrogen:prefs",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/ui:layout_constants",
+     "//chrome/browser/ui:ui_features",
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -530,6 +530,7 @@
+   public = [ "vertical_tab_strip_region_view.h" ]
+   sources = [ "vertical_tab_strip_region_view.cc" ]
+   public_deps = [
++    "//chrome/browser/hydrogen:sidebar_header",
+     ":base_tab_strip_region_view",
+     "//base",
+     "//chrome/browser/ui/animation",
+@@ -759,6 +760,8 @@
+   sources = [ "browser_view.cc" ]
+   public_deps = [ ":browser_view_header" ]
+   deps = [
++    "//chrome/browser/hydrogen:surface",
++    "//chrome/browser/hydrogen:window_features",
+     ":app_menu_button",
+     ":browser_frame_view",
+     ":browser_native_widget",
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -56,6 +56,8 @@
+ #include "chrome/browser/feature_engagement/tracker_factory.h"
+ #include "chrome/browser/glic/public/features.h"
+ #include "chrome/browser/headless/headless_mode_util.h"
++#include "chrome/browser/hydrogen/frame_surface.h"
++#include "chrome/browser/hydrogen/window_features.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_entry.h"
+@@ -1202,6 +1204,7 @@
+   WebUIContentsPreloadManager::GetInstance()->WarmupForBrowser(browser_.get());
+ 
+   browser_->GetFeatures().InitPostBrowserViewConstruction(this);
++  hydrogen::AttachWindowFeatures(*this);
+ 
+   if (auto* theme_observer = BrowserWindowThemeObserver::From(browser_.get())) {
+     theme_changed_subscription_ =
+@@ -1262,6 +1265,8 @@
+ }
+ 
+ BrowserView::~BrowserView() {
++  hydrogen::DetachWindowFeatures(*this);
++
+   if (browser_shortcut_service_) {
+     browser_shortcut_service_->RemoveObserver(this);
+     browser_shortcut_service_ = nullptr;
+@@ -6023,6 +6028,11 @@
+ 
+ void BrowserView::OnPaint(gfx::Canvas* canvas) {
+   views::ClientView::OnPaint(canvas);
++
++  // The frame surface lies under all of the browser chrome.
++  if (helium::ShouldUseNativeFrameMaterials(this)) {
++    hydrogen::PaintFrameSurface(canvas, *this);
++  }
+ 
+   // Native frame materials show through the gap like they do around it.
+   const gfx::Rect edge_bounds =
+--- a/chrome/browser/ui/views/frame/browser_frame_view_win.cc
++++ b/chrome/browser/ui/views/frame/browser_frame_view_win.cc
+@@ -28,6 +28,7 @@
+ #include "chrome/browser/ui/views/frame/minimize_button_metrics_win.h"
+ #include "chrome/browser/ui/views/frame/safe_invoke/safe_invoke.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/tabs/new_tab_button.h"
+ #include "chrome/browser/ui/views/tabs/tab.h"
+ #include "chrome/browser/ui/views/tabs/tab_strip.h"
+@@ -412,6 +413,7 @@
+   caption_button_container_->SetCaptionButtonsCanProcessEvents(
+       !GetBrowserView()->IsZenModeEnabledForLayout() ||
+       GetBrowserView()->GetTopChromeRevealRatio() > 0.0f);
++  caption_button_container_->SchedulePaint();
+ }
+ 
+ void BrowserFrameViewWin::ResetWindowControls() {
+@@ -471,6 +473,9 @@
+ 
+ void BrowserFrameViewWin::OnPaint(gfx::Canvas* canvas) {
+   TRACE_EVENT0("views.frame", "BrowserFrameViewWin::OnPaint");
++  if (helium::ShouldUseNativeFrameMaterials(GetBrowserView())) {
++    return;
++  }
+   PaintTitlebar(canvas);
+ }
+ 
+--- a/chrome/browser/ui/views/frame/browser_caption_button_container_win.h
++++ b/chrome/browser/ui/views/frame/browser_caption_button_container_win.h
+@@ -44,6 +44,7 @@
+   friend class BrowserFrameViewWin;
+ 
+   // views::View:
++  void PaintChildren(const views::PaintInfo& paint_info) override;
+   void AddedToWidget() override;
+   void RemovedFromWidget() override;
+   void OnThemeChanged() override;
+--- a/chrome/browser/ui/views/frame/browser_caption_button_container_win.cc
++++ b/chrome/browser/ui/views/frame/browser_caption_button_container_win.cc
+@@ -147,6 +147,17 @@
+   apply(maximize_button_);
+   apply(restore_button_);
+   apply(close_button_);
++}
++
++void BrowserCaptionButtonContainer::PaintChildren(
++    const views::PaintInfo& paint_info) {
++  // Hydrogen: nothing opaque covers the buttons while zen mode hides them.
++  const BrowserView* const browser_view = frame_view_->GetBrowserView();
++  if (browser_view->IsZenModeEnabledForLayout() &&
++      browser_view->GetTopChromeRevealRatio() <= 0.0f) {
++    return;
++  }
++  views::View::PaintChildren(paint_info);
+ }
+ 
+ void BrowserCaptionButtonContainer::OnWindowControlsOverlayEnabledChanged() {
+--- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.h
++++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.h
+@@ -50,6 +50,9 @@
+ 
+  private:
+   views::NativeMenuWin* GetSystemMenu();
++
++  // Whether the desktop shows through the window behind the browser chrome.
++  bool UsesGlass() const;
+ 
+   // Overridden from BrowserDesktopWindowTreeHost:
+   DesktopWindowTreeHost* AsDesktopWindowTreeHost() override;
+--- a/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
++++ b/chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.cc
+@@ -5,6 +5,8 @@
+ #include "chrome/browser/ui/views/frame/browser_desktop_window_tree_host_win.h"
+ 
+ #include <windows.h>
++
++#include <dwmapi.h>
+ 
+ #include <memory>
+ #include <utility>
+@@ -19,6 +21,7 @@
+ #include "base/task/thread_pool.h"
+ #include "base/win/windows_version.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/hydrogen/frame_surface.h"
+ #include "chrome/browser/lifetime/application_lifetime_desktop.h"
+ #include "chrome/browser/profiles/profile_avatar_icon_util.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+@@ -33,6 +36,7 @@
+ #include "chrome/browser/ui/views/frame/system_menu_insertion_delegate_win.h"
+ #include "chrome/browser/ui/views/frame/tab_strip_region_view.h"
+ #include "chrome/browser/ui/views/frame/windows_caption_button.h"
++#include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/ui/views/tabs/tab_strip.h"
+ #include "chrome/browser/win/app_icon.h"
+ #include "chrome/browser/win/titlebar_config.h"
+@@ -293,6 +297,18 @@
+   virtual_desktop_helper_ =
+       base::MakeRefCounted<VirtualDesktopHelper>(params.workspace);
+   virtual_desktop_helper_->Init(GetHWND());
++
++  // Hydrogen: acrylic rather than the default Mica, so that what is behind the
++  // window shows through the frame surface.
++  if (UsesGlass()) {
++    const DWM_SYSTEMBACKDROP_TYPE backdrop = DWMSBT_TRANSIENTWINDOW;
++    DwmSetWindowAttribute(GetHWND(), DWMWA_SYSTEMBACKDROP_TYPE, &backdrop,
++                          sizeof(backdrop));
++    // No title bar colour, which would show through the top of the surface.
++    const COLORREF no_caption = DWMWA_COLOR_NONE;
++    DwmSetWindowAttribute(GetHWND(), DWMWA_CAPTION_COLOR, &no_caption,
++                          sizeof(no_caption));
++  }
+ }
+ 
+ void BrowserDesktopWindowTreeHostWin::Show(
+@@ -544,7 +560,13 @@
+ bool BrowserDesktopWindowTreeHostWin::ShouldWindowContentsBeTransparent()
+     const {
+   CHECK(browser_view_);
+-  return false;
++  return UsesGlass();
++}
++
++bool BrowserDesktopWindowTreeHostWin::UsesGlass() const {
++  return browser_view_ && browser_view_->browser() && !IsFullscreen() &&
++         helium::ShouldUseNativeFrameMaterials(browser_view_.get()) &&
++         hydrogen::GlassAllowed();
+ }
+ 
+ void BrowserDesktopWindowTreeHostWin::ClientDestroyedWidget() {

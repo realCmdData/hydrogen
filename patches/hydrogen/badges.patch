@@ -1,0 +1,147 @@
+--- a/chrome/browser/hydrogen/color_math_test.cc
++++ b/chrome/browser/hydrogen/color_math_test.cc
+@@ -10,6 +10,7 @@
+ #include <vector>
+ 
+ #include "chrome/browser/hydrogen/color_math.h"
++#include "chrome/browser/hydrogen/title_badge.h"
+ 
+ namespace {
+ 
+@@ -91,6 +92,19 @@ int main() {
+   CHECK_TRUE(ReadableTintAmount(0xFF131822u, 0xFF131822u, 0xFFFFFFFFu,
+                                 0.3f) > 0.29f);
+ 
++  CHECK_TRUE(TitleBadge(u"(3) Inbox") == u"3");
++  CHECK_TRUE(TitleBadge(u"(42) Chat") == u"42");
++  CHECK_TRUE(TitleBadge(u"(20+) Feed") == u"20+");
++  CHECK_TRUE(TitleBadge(u"(99) x") == u"99");
++  CHECK_TRUE(TitleBadge(u"(100) x") == u"99+");
++  CHECK_TRUE(TitleBadge(u"(99999) x") == u"99+");
++  CHECK_TRUE(TitleBadge(u"(7)") == u"7");
++  for (const char16_t* title :
++       {u"", u"(", u"()", u"(0) x", u"(1", u"(1+", u"(a) x", u"(3)rd party",
++        u"(123456) x", u"Inbox (3)", u"( 3) x", u"(3.5) x", u"(+) x"}) {
++    CHECK_TRUE(!TitleBadge(title));
++  }
++
+   std::printf(failures ? "%d checks failed\n" : "color_math: all checks pass\n",
+               failures);
+   return failures ? 1 : 0;
+--- /dev/null
++++ b/chrome/browser/hydrogen/title_badge.h
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// Standard library only, so that color_math_test.cc can check it on its own.
++
++#ifndef CHROME_BROWSER_HYDROGEN_TITLE_BADGE_H_
++#define CHROME_BROWSER_HYDROGEN_TITLE_BADGE_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++
++namespace hydrogen {
++
++// The count at the start of a page title, as in "(3) Inbox", shown as a badge
++// on the page's pinned tile. Counts over 99 read "99+". Titles without a count
++// between 1 and 99999, optionally followed by "+", give nullopt.
++inline std::optional<std::u16string> TitleBadge(std::u16string_view title) {
++  constexpr size_t kMaxDigits = 5;
++  if (title.empty() || title[0] != u'(') {
++    return std::nullopt;
++  }
++  size_t i = 1;
++  int count = 0;
++  while (i < title.size() && i <= kMaxDigits && title[i] >= u'0' &&
++         title[i] <= u'9') {
++    count = count * 10 + (title[i] - u'0');
++    ++i;
++  }
++  const bool more = i < title.size() && title[i] == u'+';
++  if (more) {
++    ++i;
++  }
++  if (count == 0 || i >= title.size() || title[i] != u')' ||
++      (i + 1 < title.size() && title[i + 1] != u' ')) {
++    return std::nullopt;
++  }
++  if (count > 99) {
++    return std::u16string(u"99+");
++  }
++  std::u16string badge;
++  if (count > 9) {
++    badge += static_cast<char16_t>(u'0' + count / 10);
++  }
++  badge += static_cast<char16_t>(u'0' + count % 10);
++  if (more) {
++    badge += u'+';
++  }
++  return badge;
++}
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_TITLE_BADGE_H_
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -17,6 +17,7 @@
+ #include "chrome/browser/glic/browser_ui/tab_underline_controller.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
+ #include "chrome/browser/glic/public/glic_enabling.h"
++#include "chrome/browser/hydrogen/title_badge.h"
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -79,14 +80,17 @@
+ #include "ui/compositor/clip_recorder.h"
+ #include "ui/compositor/compositor.h"
+ #include "ui/compositor/layer.h"
++#include "ui/compositor/paint_recorder.h"
+ #include "ui/events/keycodes/keyboard_codes.h"
+ #include "ui/events/types/event_type.h"
+ #include "ui/gfx/color_utils.h"
++#include "ui/gfx/font_list.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/rounded_corners_f.h"
+ #include "ui/gfx/geometry/size.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/text_utils.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
+@@ -857,6 +861,30 @@ void TabView::PaintChildren(const views:
+   }
+ 
+   View::PaintChildren(info);
++
++  // Hydrogen: the unread count from the title, over the icon of a pinned tile.
++  const std::optional<std::u16string> badge =
++      pinned_ ? hydrogen::TitleBadge(tab_data_.title) : std::nullopt;
++  if (!badge) {
++    return;
++  }
++  ui::PaintRecorder recorder(info.context(), info.paint_recording_size(),
++                             info.paint_recording_scale_x(),
++                             info.paint_recording_scale_y(), nullptr);
++  gfx::Canvas* const canvas = recorder.canvas();
++  const gfx::FontList font =
++      gfx::FontList().Derive(-3, gfx::Font::NORMAL, gfx::Font::Weight::BOLD);
++  constexpr int kHeight = 14;
++  const int badge_width =
++      std::max(kHeight, gfx::GetStringWidth(*badge, font) + 8);
++  const gfx::Rect pill(width() - badge_width - 2, 2, badge_width, kHeight);
++  cc::PaintFlags fill;
++  fill.setAntiAlias(true);
++  // Nebula pink, darkened until white text reads on it (4.5:1).
++  fill.setColor(SkColorSetRGB(0xB4, 0x3D, 0x66));
++  canvas->DrawRoundRect(pill, kHeight / 2, fill);
++  canvas->DrawStringRectWithFlags(*badge, font, SK_ColorWHITE, pill,
++                                  gfx::Canvas::TEXT_ALIGN_CENTER);
+ }
+ 
+ void TabView::OnPaint(gfx::Canvas* canvas) {
