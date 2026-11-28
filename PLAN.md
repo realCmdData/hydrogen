@@ -2,7 +2,7 @@
 
 A personal, Windows-only Chromium browser: Helium's minimal look, an Arc/Dia-style vertical sidebar, liquid-glass theming.
 
-Status: phase 0 is done. Large parts of phases 1–4 work in the development build (158.0.8127.88) and pass the tests in `scripts/uitest`; section 4 lists what is left. Nothing is committed yet. Last updated 2026-11-28.
+Status: phase 0 is done. Large parts of phases 1–4 work in the development build (158.0.8127.88) and pass the tests in `scripts/uitest`; section 4 lists what is left. The work up to this date is committed locally on branch `hydrogen-sidebar-pins`; nothing is pushed. Last updated 2026-11-28.
 
 ## 1. Base
 
