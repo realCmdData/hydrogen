@@ -45,10 +45,17 @@ start r8 '{}' --keep $S about:blank; timeout 60 node logindata.mjs "$(port r8)" 
 sleep 2; python logindisk.py "$(cygpath -w "$LOGINS")" gone || status=1
 echo "== command bar"
 start r6 '{}' "http://idle.test:8765/idle" "http://shop.test:8765/links.html"; timeout 220 node commandbar.mjs "$(port r6)" "$PID" || status=1; stop
+echo "== command bar motion"
+for m in moves fades reopen; do
+  M=--ui-slow-animations; [ $m = fades ] && M="$M --force-prefers-reduced-motion"
+  start "m-$m" '{}' $M http://shop.test:8765/bg.html; timeout 60 python barmotion.py "$PID" $m || status=1; stop
+done
 echo "== pinned list, then after a restart"
 SHOTS="$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uitest"
 start r11 '{}' "http://shop.test:8765/links.html"; timeout 200 node pinlist.mjs "$(port r11)" "$PID" first "$(cygpath -w "$SHOTS")" || status=1; stop
 sleep 2; start r11 '{}' --keep about:blank; sleep 5; timeout 90 node pinlist.mjs "$(port r11)" "$PID" again || status=1; stop
+start r13 '{"vertical_tabs":{"collapsed_state":true}}' "http://shop.test:8765/links.html"; timeout 90 node pinlist.mjs "$(port r13)" "$PID" collapsed || status=1; stop
+start r14 '{"helium":{"browser":{"layout":0,"zen_mode":false}}}' "http://shop.test:8765/links.html"; timeout 90 node pinlist.mjs "$(port r14)" "$PID" horizontal || status=1; stop
 echo "== badges from the Badging API"
 start r10 '{}' http://localhost:8765/badge.html; timeout 90 node webbadge.mjs "$(port r10)" "$PID" || status=1; stop
 echo "== snap layouts on the maximize button"

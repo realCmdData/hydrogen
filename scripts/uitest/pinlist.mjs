@@ -1,6 +1,7 @@
 // The pinned list, the second kind of pin: rows below the tiles that go
 // anywhere and offer to return to their pinned page.
 // Usage: node pinlist.mjs <port> <pid> first <screenshot folder> | again
+//        node pinlist.mjs <port> <pid> collapsed | horizontal    (that layout, new profile)
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { connect, sleep } from './cdp.mjs';
@@ -81,6 +82,14 @@ await sleep(1500);
 await ext(`await chrome.tabs.update(${second}, {pinned: true})`);
 await sleep(1500);
 await menu('Links', 'Move to pinned list');
+if (phase === 'collapsed' || phase === 'horizontal') {
+  // Neither has room for rows: every pin shows like the others, in order.
+  const seen = ['Theme colour', 'second', 'Links'].map(tabView);
+  const along = phase === 'horizontal' ? 'x' : 'y';
+  check(`${phase}: every pin shows`, seen.every((v) => v && v.width >= 20 && v.height >= 20), seen);
+  check(`${phase}: the list pin last, like the others`, seen.every((v, i) => v && (!i || v[along] > seen[i - 1]?.[along]) && v.width === seen[0]?.width), seen);
+  done();
+}
 let urls = await pins();
 check('a pin moved to the list goes behind the tiles', urls.length === 3 && urls[0] === THEME && urls[2] === SITE, urls);
 check('and shows as a row below them', isRow(tabView('Links'), tabView('Theme colour')), [tabView('Links'), tabView('Theme colour')]);

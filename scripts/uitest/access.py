@@ -5,8 +5,7 @@ Chromium's switches, so that Windows' own settings stay as they are.
 
 mode: reduced | glass | opaque | contrast | rtl | names | toast
 
-Whether the bar only fades with reduced motion can't be told from captures: on
-this PC they showed no frames between closed and open, in either setting.
+The bar's motion itself is checked by barmotion.py.
 """
 import json
 import subprocess

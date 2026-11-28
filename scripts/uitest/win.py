@@ -7,6 +7,8 @@
   python win.py move <pid> <x> <y>                   -> mouse move, window-relative
   python win.py click <pid> <x> <y> [left|middle] [ctrl]
   python win.py pclick <pid> <x> <y> [right]    -> posted click, works while locked
+  python win.py pdrag <pid> <x1> <y1> <x2> <y2> [shot.png] -> posted drag; the picture is taken
+                                before letting go. The real pointer must stay off the window.
   python win.py ptype <pid> <text>              -> posted characters, newline is Enter
   python win.py pkey <pid> <combo>              -> posted shortcut, e.g. ctrl+t, alt+enter
   python win.py stop <pid>
@@ -74,6 +76,32 @@ def front(hwnd):
     u.SetForegroundWindow(hwnd)
     u.keybd_event(0x12, 0, 2, 0)
     time.sleep(0.4)
+
+
+def stack(hwnd, where):
+    """-1 topmost, -2 no longer topmost; without activating."""
+    u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND] + [ctypes.c_int] * 4 + [wintypes.UINT]
+    u.SetWindowPos(hwnd, wintypes.HWND(where), 0, 0, 0, 0, 0x0013)  # no size, move or activation
+
+
+def hold(hwnd, codes):
+    """Makes the keys or buttons `codes` count as held for the window's thread,
+    until the returned function is called."""
+    thread = u.GetWindowThreadProcessId(hwnd, None)
+    me = ctypes.windll.kernel32.GetCurrentThreadId()
+    u.AttachThreadInput(me, thread, True)
+    before = (ctypes.c_ubyte * 256)()
+    u.GetKeyboardState(before)
+    state = (ctypes.c_ubyte * 256)(*before)
+    for code in codes:
+        state[code] = 0x80
+    u.SetKeyboardState(state)
+
+    def release():
+        u.SetKeyboardState(before)
+        u.AttachThreadInput(me, thread, False)
+
+    return release
 
 
 def print_window(hwnd, rect):
@@ -178,28 +206,47 @@ def main():
         u.PostMessageW(hwnd, up, 0, lp)
         time.sleep(0.6)
         print('ok')
+    elif cmd == 'pdrag':
+        x1, y1, x2, y2 = map(int, sys.argv[3:7])
+
+        def at(x, y):
+            pt = wintypes.POINT(rect[0] + x, rect[1] + y)
+            u.ScreenToClient(hwnd, ctypes.byref(pt))
+            return (pt.y << 16) | (pt.x & 0xFFFF)
+
+        # A drag looks up the window under the pointer, so the window has to be on
+        # top for as long as it lasts. It doesn't take the focus.
+        stack(hwnd, -1)
+        # The browser only starts a drag while the button counts as held, which it
+        # reads from the keyboard state of the window's thread.
+        release = hold(hwnd, [0x01])
+        u.PostMessageW(hwnd, 0x0200, 0, at(x1, y1))
+        time.sleep(0.2)
+        u.PostMessageW(hwnd, 0x0201, 1, at(x1, y1))
+        for step in range(1, 31):
+            time.sleep(0.04)
+            u.PostMessageW(hwnd, 0x0200, 1, at(x1 + (x2 - x1) * step // 30, y1 + (y2 - y1) * step // 30))
+        time.sleep(0.8)
+        if len(sys.argv) > 7:
+            print_window(hwnd, rect).save(sys.argv[7])
+        release()
+        u.PostMessageW(hwnd, 0x0202, 0, at(x2, y2))
+        time.sleep(0.6)
+        stack(hwnd, -2)
+        print('ok')
     elif cmd == 'pkey':
         names = sys.argv[3].split('+')
         codes = [VK.get(k, ord(k.upper()) if len(k) == 1 else None) for k in names]
         held, key = codes[:-1], codes[-1]
         # Shortcuts read the modifiers from the keyboard state of the window's thread.
-        thread = u.GetWindowThreadProcessId(hwnd, None)
-        me = ctypes.windll.kernel32.GetCurrentThreadId()
-        u.AttachThreadInput(me, thread, True)
-        before = (ctypes.c_ubyte * 256)()
-        u.GetKeyboardState(before)
-        state = (ctypes.c_ubyte * 256)(*before)
-        for code in held:
-            state[code] = 0x80
-        u.SetKeyboardState(state)
+        release = hold(hwnd, held)
         alt = 0x12 in held
         lp = 1 | (u.MapVirtualKeyW(key, 0) << 16) | (1 << 29 if alt else 0)
         u.PostMessageW(hwnd, 0x0104 if alt else 0x0100, key, lp)
         time.sleep(0.15)
         u.PostMessageW(hwnd, 0x0105 if alt else 0x0101, key, lp | 0xC0000000)
         time.sleep(0.35)
-        u.SetKeyboardState(before)
-        u.AttachThreadInput(me, thread, False)
+        release()
         time.sleep(0.4)
         print('ok')
     elif cmd == 'ptype':

@@ -1,0 +1,18 @@
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -468,13 +468,14 @@
+ }
+ 
+ void CommandBar::Open() {
++  // A new widget reports itself visible before Show(), so ask before making one.
++  const bool appearing = !widget_ || !widget_->IsVisible();
+   if (!widget_) {
+     CreateWidget();
+   }
+   open_ = true;
+   selected_ = 0;
+   views::View* const shadow = widget_->GetContentsView()->children().front();
+-  const bool appearing = !widget_->IsVisible();
+   panel_->field()->SetText(std::u16string());
+   panel_->SetCanProcessEventsWithinSubtree(true);
+   Update();

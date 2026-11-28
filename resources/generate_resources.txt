@@ -1,2 +1,1 @@
-hydrogen/app_icon.png generated/app.ico
 hydrogen/file_icon.png generated/document.ico

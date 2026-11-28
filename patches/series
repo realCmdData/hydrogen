@@ -47,3 +47,5 @@ hydrogen/webbadge.patch
 hydrogen/pinlist.patch
 hydrogen/grouprules.patch
 hydrogen/accessibility.patch
+hydrogen/barmotion.patch
+hydrogen/pinlistdrag.patch
