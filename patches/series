@@ -41,3 +41,9 @@ hydrogen/logins.patch
 hydrogen/commandbar.patch
 hydrogen/palettes.patch
 hydrogen/installer.patch
+hydrogen/logindata.patch
+hydrogen/snapflyout.patch
+hydrogen/webbadge.patch
+hydrogen/pinlist.patch
+hydrogen/grouprules.patch
+hydrogen/accessibility.patch

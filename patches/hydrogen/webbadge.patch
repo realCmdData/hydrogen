@@ -1,0 +1,399 @@
+--- a/chrome/browser/badging/BUILD.gn
++++ b/chrome/browser/badging/BUILD.gn
+@@ -38,6 +38,7 @@
+   deps = [
+     ":badging",
+     "//base:i18n",
++    "//chrome/browser/hydrogen:tile_badge",
+     "//chrome/browser/ui/web_applications",
+     "//chrome/browser/web_applications",
+     "//chrome/browser/web_applications/proto",
+--- a/chrome/browser/badging/badge_manager.cc
++++ b/chrome/browser/badging/badge_manager.cc
+@@ -14,6 +14,7 @@
+ #include "build/build_config.h"
+ #include "chrome/browser/badging/badge_manager_delegate.h"
+ #include "chrome/browser/badging/badge_manager_factory.h"
++#include "chrome/browser/hydrogen/tile_badge.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/web_applications/web_app_filter.h"
+ #include "chrome/browser/web_applications/web_app_provider.h"
+@@ -225,6 +226,8 @@
+                          ? std::nullopt
+                          : std::make_optional(mojo_value->get_number());
+ 
++  receivers_.current_context()->ShowOnTiles(hydrogen::BadgeText(value));
++
+   ukm::UkmRecorder* recorder = ukm::UkmRecorder::Get();
+   for (const auto& [app_id, url] : app_ids_and_urls) {
+     // The app's start_url is used to identify the app
+@@ -246,6 +249,8 @@
+ }
+ 
+ void BadgeManager::ClearBadge() {
++  receivers_.current_context()->ShowOnTiles(std::nullopt);
++
+   const std::vector<std::tuple<webapps::AppId, GURL>> app_ids_and_urls =
+       receivers_.current_context()->GetAppIdsAndUrlsForBadging();
+ 
+@@ -316,6 +321,18 @@
+                         });
+ }
+ 
++void BadgeManager::FrameBindingContext::ShowOnTiles(
++    std::optional<std::u16string> badge) const {
++  hydrogen::SetFrameBadge(content::RenderFrameHost::FromID(frame_id_),
++                          std::move(badge));
++}
++
++void BadgeManager::ServiceWorkerBindingContext::ShowOnTiles(
++    std::optional<std::u16string> badge) const {
++  hydrogen::SetWorkerBadge(content::RenderProcessHost::FromID(process_id_),
++                           scope_, std::move(badge));
++}
++
+ std::string GetBadgeString(std::optional<uint64_t> badge_content) {
+   if (!badge_content)
+     return "•";
+--- a/chrome/browser/badging/badge_manager.h
++++ b/chrome/browser/badging/badge_manager.h
+@@ -127,6 +127,10 @@
+     // BindingContext.
+     virtual std::vector<std::tuple<webapps::AppId, GURL>>
+     GetAppIdsAndUrlsForBadging() const = 0;
++
++    // Hydrogen: shows the badge on the pinned tiles of the context's site,
++    // which needs no installed app. Nullopt clears it.
++    virtual void ShowOnTiles(std::optional<std::u16string> badge) const = 0;
+   };
+ 
+   // The BindingContext for Window execution contexts.
+@@ -140,6 +144,7 @@
+     // AppIds.
+     std::vector<std::tuple<webapps::AppId, GURL>> GetAppIdsAndUrlsForBadging()
+         const override;
++    void ShowOnTiles(std::optional<std::u16string> badge) const override;
+ 
+    private:
+     const content::GlobalRenderFrameHostId frame_id_;
+@@ -158,6 +163,7 @@
+     // either 0, 1 or more AppIds.
+     std::vector<std::tuple<webapps::AppId, GURL>> GetAppIdsAndUrlsForBadging()
+         const override;
++    void ShowOnTiles(std::optional<std::u16string> badge) const override;
+ 
+    private:
+     const content::ChildProcessId process_id_;
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -57,6 +57,20 @@
+   ]
+ }
+ 
++source_set("tile_badge") {
++  sources = [
++    "tile_badge.cc",
++    "tile_badge.h",
++  ]
++  deps = [
++    "//base",
++    "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/tabs:tab_strip",
++    "//content/public/browser",
++    "//url",
++  ]
++}
++
+ source_set("surface") {
+   sources = [
+     "frame_surface.cc",
+--- /dev/null
++++ b/chrome/browser/hydrogen/tile_badge.cc
+@@ -0,0 +1,124 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/tile_badge.h"
++
++#include <utility>
++
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "content/public/browser/invalidate_type.h"
++#include "content/public/browser/page.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_process_host.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "url/gurl.h"
++#include "url/origin.h"
++
++namespace hydrogen {
++
++namespace {
++
++class SiteBadgeData : public content::WebContentsObserver,
++                      public content::WebContentsUserData<SiteBadgeData> {
++ public:
++  void Set(const url::Origin& origin, std::optional<std::u16string> badge) {
++    origin_ = origin;
++    if (badge_ != badge) {
++      badge_ = std::move(badge);
++      // Redraws the tab.
++      GetWebContents().NotifyNavigationStateChanged(
++          content::INVALIDATE_TYPE_TITLE);
++    }
++  }
++
++  const std::optional<std::u16string>& badge() const { return badge_; }
++
++  // content::WebContentsObserver:
++  void PrimaryPageChanged(content::Page& page) override {
++    // Another site's page has nothing to do with the badge. The tab is redrawn
++    // for the navigation anyway.
++    if (!page.GetMainDocument().GetLastCommittedOrigin().IsSameOriginWith(
++            origin_)) {
++      badge_.reset();
++    }
++  }
++
++ private:
++  friend class content::WebContentsUserData<SiteBadgeData>;
++
++  explicit SiteBadgeData(content::WebContents* contents)
++      : content::WebContentsObserver(contents),
++        content::WebContentsUserData<SiteBadgeData>(*contents) {}
++
++  url::Origin origin_;
++  std::optional<std::u16string> badge_;
++
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(SiteBadgeData);
++
++void SetBadge(content::WebContents* contents,
++              const url::Origin& origin,
++              std::optional<std::u16string> badge) {
++  SiteBadgeData::CreateForWebContents(contents);
++  SiteBadgeData::FromWebContents(contents)->Set(origin, std::move(badge));
++}
++
++}  // namespace
++
++std::u16string BadgeText(std::optional<uint64_t> count) {
++  if (!count) {
++    return std::u16string();
++  }
++  return *count > 99 ? u"99+" : base::NumberToString16(*count);
++}
++
++void SetFrameBadge(content::RenderFrameHost* frame,
++                   std::optional<std::u16string> badge) {
++  if (!frame || !frame->IsActive() ||
++      !frame->GetLastCommittedOrigin().IsSameOriginWith(
++          frame->GetOutermostMainFrame()->GetLastCommittedOrigin())) {
++    return;
++  }
++  if (content::WebContents* const contents =
++          content::WebContents::FromRenderFrameHost(frame)) {
++    SetBadge(contents, frame->GetLastCommittedOrigin(), std::move(badge));
++  }
++}
++
++void SetWorkerBadge(content::RenderProcessHost* process,
++                    const GURL& scope,
++                    std::optional<std::u16string> badge) {
++  if (!process) {
++    return;
++  }
++  for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
++    TabStripModel* const tabs = browser->GetTabStripModel();
++    for (int i = 0; i < tabs->count(); ++i) {
++      content::WebContents* const contents = tabs->GetWebContentsAt(i);
++      // Another profile or login has a storage partition of its own. Unloaded
++      // tabs have an address, but no committed one.
++      if (tabs->IsTabPinned(i) &&
++          contents->GetPrimaryMainFrame()->GetStoragePartition() ==
++              process->GetStoragePartition() &&
++          base::StartsWith(contents->GetVisibleURL().spec(), scope.spec())) {
++        SetBadge(contents, url::Origin::Create(scope), badge);
++      }
++    }
++  }
++}
++
++std::optional<std::u16string> SiteBadge(content::WebContents* contents) {
++  const SiteBadgeData* const data = SiteBadgeData::FromWebContents(contents);
++  return data ? data->badge() : std::nullopt;
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/tile_badge.h
+@@ -0,0 +1,44 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_TILE_BADGE_H_
++#define CHROME_BROWSER_HYDROGEN_TILE_BADGE_H_
++
++#include <stdint.h>
++
++#include <optional>
++#include <string>
++
++class GURL;
++
++namespace content {
++class RenderFrameHost;
++class RenderProcessHost;
++class WebContents;
++}  // namespace content
++
++// The badge a site sets with the web Badging API, shown on its pinned tile.
++// A badge is its text; empty text is a plain dot, nullopt no badge.
++namespace hydrogen {
++
++// The text for a count, which reads "99+" past 99. Without a count, a dot.
++std::u16string BadgeText(std::optional<uint64_t> count);
++
++// Gives the tab of `frame` the badge, until it's cleared or the tab leaves the
++// site. Frames of other sites than the tab's page are ignored.
++void SetFrameBadge(content::RenderFrameHost* frame,
++                   std::optional<std::u16string> badge);
++
++// The same for a service worker of `process` with `scope`: for the pinned tabs
++// of its profile and login whose address is in the scope.
++void SetWorkerBadge(content::RenderProcessHost* process,
++                    const GURL& scope,
++                    std::optional<std::u16string> badge);
++
++// The badge that the site of `contents` has set.
++std::optional<std::u16string> SiteBadge(content::WebContents* contents);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_TILE_BADGE_H_
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -558,6 +558,7 @@
+     }
+ 
+     deps = [
++      "//chrome/browser/hydrogen:tile_badge",
+       "//chrome/browser/hydrogen:separate_login",
+       ":tab_group",
+       ":tab_model",
+--- a/chrome/browser/ui/tabs/tab_data.cc
++++ b/chrome/browser/ui/tabs/tab_data.cc
+@@ -10,6 +10,7 @@
+ #include "base/functional/bind.h"
+ #include "base/memory/scoped_refptr.h"
+ #include "chrome/browser/collaboration/messaging/messaging_backend_service_factory.h"
++#include "chrome/browser/hydrogen/tile_badge.h"
+ #include "chrome/browser/ui/performance_controls/tab_resource_usage_tab_helper.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
+@@ -55,6 +56,7 @@
+   tab_data.is_tab_discarded = tab_ui_helper->IsDiscarded();
+   tab_data.last_committed_url = tab_ui_helper->GetLastCommittedURL();
+   tab_data.alert_state = tab_alert_controller->GetAlertToShow();
++  tab_data.site_badge = hydrogen::SiteBadge(tab_interface->GetContents());
+   tab_data.pinned = tab_interface->IsPinned();
+   tab_data.blocked = tab_interface->IsBlocked();
+   tab_data.should_dim_favicon =
+@@ -104,6 +106,7 @@
+          last_committed_url == other.last_committed_url &&
+          should_dim_favicon == other.should_dim_favicon &&
+          alert_state == other.alert_state && pinned == other.pinned &&
++         site_badge == other.site_badge &&
+          blocked == other.blocked && thumbnail == other.thumbnail &&
+          tab_resource_usage == other.tab_resource_usage;
+ }
+--- a/chrome/browser/ui/tabs/tab_data.h
++++ b/chrome/browser/ui/tabs/tab_data.h
+@@ -68,6 +68,9 @@
+   // Alert properties:
+   std::optional<TabAlert> alert_state;
+ 
++  // Hydrogen: the badge the site set with the Badging API (see tile_badge.h).
++  std::optional<std::u16string> site_badge;
++
+   // TabInterface properties:
+   bool pinned = false;
+   bool blocked = false;
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -862,9 +862,13 @@
+ 
+   View::PaintChildren(info);
+ 
+-  // Hydrogen: the unread count from the title, over the icon of a pinned tile.
+-  const std::optional<std::u16string> badge =
+-      pinned_ ? hydrogen::TitleBadge(tab_data_.title) : std::nullopt;
++  // Hydrogen: the badge of a pinned tile, over its icon: what the site set,
++  // or else the unread count from its title.
++  std::optional<std::u16string> badge;
++  if (pinned_) {
++    badge = tab_data_.site_badge ? tab_data_.site_badge
++                                 : hydrogen::TitleBadge(tab_data_.title);
++  }
+   if (!badge) {
+     return;
+   }
+@@ -872,16 +876,23 @@
+                              info.paint_recording_scale_x(),
+                              info.paint_recording_scale_y(), nullptr);
+   gfx::Canvas* const canvas = recorder.canvas();
++  cc::PaintFlags fill;
++  fill.setAntiAlias(true);
++  // Nebula pink, darkened until white text reads on it (4.5:1).
++  fill.setColor(SkColorSetRGB(0xB4, 0x3D, 0x66));
++  // A badge without a count is a dot.
++  if (badge->empty()) {
++    constexpr int kDot = 8;
++    canvas->DrawRoundRect(gfx::Rect(width() - kDot - 4, 4, kDot, kDot),
++                          kDot / 2, fill);
++    return;
++  }
+   const gfx::FontList font =
+       gfx::FontList().Derive(-3, gfx::Font::NORMAL, gfx::Font::Weight::BOLD);
+   constexpr int kHeight = 14;
+   const int badge_width =
+       std::max(kHeight, gfx::GetStringWidth(*badge, font) + 8);
+   const gfx::Rect pill(width() - badge_width - 2, 2, badge_width, kHeight);
+-  cc::PaintFlags fill;
+-  fill.setAntiAlias(true);
+-  // Nebula pink, darkened until white text reads on it (4.5:1).
+-  fill.setColor(SkColorSetRGB(0xB4, 0x3D, 0x66));
+   canvas->DrawRoundRect(pill, kHeight / 2, fill);
+   canvas->DrawStringRectWithFlags(*badge, font, SK_ColorWHITE, pill,
+                                   gfx::Canvas::TEXT_ALIGN_CENTER);
+@@ -1289,6 +1300,20 @@
+     UpdateAccessibleName();
+   }
+ 
++  // Hydrogen: the badge a screen reader can't see. Counts from titles are in
++  // the name already.
++  if (old_data.site_badge != tab_data_.site_badge) {
++    if (!tab_data_.site_badge) {
++      GetViewAccessibility().RemoveDescription();
++    } else {
++      GetViewAccessibility().SetDescription(
++          tab_data_.site_badge->empty()
++              ? std::u16string(u"New activity")
++              : u"Badge: " + *tab_data_.site_badge);
++    }
++    SchedulePaint();
++  }
++
+   icon_->SetData(tab_data_);
+   icon_->SetActiveState(tab->IsActivated());
+   icon_->SetAttention(TabIcon::AttentionType::kBlockedWebContents,

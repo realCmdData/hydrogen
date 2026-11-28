@@ -11,8 +11,9 @@ Status: phase 0 is done. Large parts of phases 1–4 work in the development bui
 - **Our changes = one more patch series on top**, with our code in its own folder (`//chrome/browser/hydrogen/`) and as few edits to upstream files as possible. Rebasing onto each Chromium release (every 4 weeks) and shipping security fixes (about weekly) is the biggest ongoing cost.
 - **Repo:** `H:\src\hydrogen`, private on GitHub (`realCmdData/hydrogen`); this file's main copy lives there. `upstream` = `imputnet/helium-windows`. Our patches go in `patches/hydrogen/`, listed at the end of `patches/series`. Update by merging an upstream release tag. Don't run `he pull`: it rebases both checkouts onto their `origin/main`.
 - **Line endings:** `core.autocrlf` is `false` in the repo and the submodule (patches break otherwise).
-- **Patches:** `hydrogen/branding.patch`, then `core.patch` (all new code, in `chrome/browser/hydrogen/`), `surface.patch`, `sidebar.patch`, `pins.patch`, `features.patch` and `settings.patch`, which hold the edits to upstream files, then `badges.patch`, `logins.patch`, `commandbar.patch`, `palettes.patch` and `installer.patch`, one per later feature. The patches up to `settings.patch` were written by diffing against the release tarball plus Helium's series, and applying them reproduced the tree byte for byte. To change one, use `q push`/`q pop` to bring it to the top, then `q add`, edit, `q refresh`.
-- **Tests:** `python scripts/test_color_math.py` (colour maths) and `sh scripts/uitest/regress.sh` in Git Bash (pins, grouping, auto-close, separate logins, command bar, palettes; about 15 minutes, opens windows). The latter needs Pillow and Node 22+.
+- **Patches:** `hydrogen/branding.patch`, then `core.patch` (all new code, in `chrome/browser/hydrogen/`), `surface.patch`, `sidebar.patch`, `pins.patch`, `features.patch` and `settings.patch`, which hold the edits to upstream files, then `badges.patch`, `logins.patch`, `commandbar.patch`, `palettes.patch`, `installer.patch`, `logindata.patch`, `snapflyout.patch`, `webbadge.patch`, `pinlist.patch`, `grouprules.patch` and `accessibility.patch`, one per later feature. The patches up to `settings.patch` were written by diffing against the release tarball plus Helium's series, and applying them reproduced the tree byte for byte. To change one, use `q push`/`q pop` to bring it to the top, then `q add`, edit, `q refresh`.
+- **Tests:** `python scripts/test_color_math.py` (colour maths) and `sh scripts/uitest/regress.sh` in Git Bash (pins, the pinned list, grouping and its rules, auto-close, separate logins and their data, command bar, badges, snap layouts, palettes, accessibility; about half an hour, opens windows). The latter needs Pillow and Node 22+.
+- **Test browsers and the Windows account:** on every new profile Chromium signs in to the Windows account with an empty password to see whether it has one. Each try is a failed sign-in, and Windows locks the account after 10 in 10 minutes; the tests did that on 2026-11-28. `scripts/uitest/win.py` now stores the answer in each new test profile, stops if a profile ran the check anyway, and the regression ends with that check. Launch test browsers only through it. The browser itself is unchanged: a profile you create asks once, and again after a password change.
 - **Build shell:** Python 3.14 must come first on PATH (GN calls `python3`; a `python3.exe` copy sits in the Python 3.14 folder):
   `$env:PATH = "$env:LOCALAPPDATA\Programs\Python\Python314;$env:PATH"; cd H:\src\hydrogen; . .\dev.ps1; he build`
 - **Development build:** about 2 h 20 min in total from scratch on this PC (first run with 12 jobs, resumed with 16). `scripts/gn.py` sets `enable_precompiled_headers=false` for dev builds: with it on, every precompiled-header step fails (`missing 'export module' declaration`). `args.gn` is only written by `he setup`.
@@ -21,7 +22,7 @@ Status: phase 0 is done. Large parts of phases 1–4 work in the development bui
 - **Names in a development build:** run `he namesub` before building, and `he nameunsub` before refreshing a patch that touches string files. `he resources` copies artwork; GN doesn't watch the setup page's logo, so after changing it, touch `components/helium_onboarding/index.html`.
 - **uBlock Origin:** Helium bundles full uBO (Manifest V2) as a built-in component extension and keeps MV2 support alive in its patches. Hydrogen inherits both for free as long as it tracks Helium.
 - **License:** Helium's own patches are GPL-3.0; code imported from ungoogled-chromium stays BSD-3. Private use carries no obligation. If Hydrogen is ever given to anyone else, its source must be published under GPL-3.0.
-- **Rust** only where it is self-contained: the tab-grouping rules engine, colour extraction. Chromium builds Rust via `rust_static_library` + `cxx`.
+- **Rust** only where it is self-contained (Chromium builds it via `rust_static_library` + `cxx`). So far none: colour extraction and the grouping rules are C++.
 
 ## 2. Look and feel
 
@@ -36,7 +37,7 @@ No space header, no folders. The page uses the full window height; no toolbar. A
 
 **As built (2026-11-28):**
 - Defaults: Helium's vertical layout in zen mode with the sidebar pinned.
-- `chrome/browser/hydrogen/sidebar_header.cc` adds window controls, back/forward/reload and the URL pill while the toolbar is hidden. The pill opens the address bar. No Windows 11 snap flyout on the maximize button.
+- `chrome/browser/hydrogen/sidebar_header.cc` adds window controls, back/forward/reload and the URL pill while the toolbar is hidden. The pill opens the address bar. The browser tells Windows that the maximize button is one (`snapflyout.patch`), which is what brings up the Windows 11 snap layouts; `snapflyout.py` checks that and that clicks still maximize and restore. The flyout itself has not been seen (the desktop was locked).
 - `frame_surface.cc` paints one surface behind all browser chrome: brand neutrals, the cobalt/pink/orange wash and the page tint. It plugs into Helium's "native frame materials" setting (Settings → Appearance), which also turns it off. Pop-ups, web apps, extension themes and high contrast keep their own colours.
 - Glass is the Windows acrylic backdrop (Windows 11 22H2+, "Transparency effects" on). Don't extend the DWM frame into the window: DWM then draws its own caption buttons under the glass.
 - The command bar blurs the page behind it and has a bright edge.
@@ -85,7 +86,9 @@ Ordinary pages (amazon.com, gmail.com) pinned as tiles. Arc locks pinned tabs an
 - **Separate login (toggle per Essential):** its own cookie/storage partition inside the same profile, the same mechanism Isolated Web Apps use (`SiteInstance::CreateForFixedStoragePartition`). Tabs that split off to another site use the normal logins.
   - **Risk, test in phase 0:** check that uBO and other extensions still apply inside that partition. Fallback is a hidden profile per Essential, which is harder because one window's tab list holds one profile.
 
-**As built:** Essentials are Helium's persistent pinned tabs, which already show as tiles, sync across windows, hibernate on close and split cross-site clicks into new tabs. Hydrogen changed "same site" from origin to registrable domain of the page shown, loads same-site new-tab opens in the tile (not forms, pop-ups, Ctrl or middle clicks), returns home on a second click, and marks a drifted tile with a dot. A count at the start of the title, as in "(3) Inbox", shows as a badge on the tile (`title_badge.h`). Not built: badges from the web Badging API.
+**As built:** Essentials are Helium's persistent pinned tabs, which already show as tiles, sync across windows, hibernate on close and split cross-site clicks into new tabs. Hydrogen changed "same site" from origin to registrable domain of the page shown, loads same-site new-tab opens in the tile (not forms, pop-ups, Ctrl or middle clicks), returns home on a second click, and marks a drifted tile with a dot. A count at the start of the title, as in "(3) Inbox", shows as a badge on the tile (`title_badge.h`).
+
+**Web Badging API (`webbadge.patch`, `tile_badge.cc`):** `navigator.setAppBadge()` badges the tile without the site being installed as an app: a count ("99+" past 99) or a dot, which wins over a count from the title and goes with `clearAppBadge()` or when the tab leaves the origin. A page's call badges its own tab; frames of other origins are ignored. A service worker's call badges the pinned tabs of the same login whose address is in its scope, including unloaded ones. Badges aren't saved across restarts, and a copy of a pin in another window only gets the service worker's. Screen readers get "Badge: 3" or "New activity". Checked by `webbadge.mjs` (not checked: separate logins, a screen reader).
 
 **Separate login, as built (2026-11-28, `logins.patch`):** "Use separate login" / "Use normal login" in an Essential's tab menu (web pages only, persistent pins on). The tile's page is replaced in all windows, without its history, and loads the pinned URL; the login is a storage partition named after the pin, so switching back and on again finds it. The pin list saves it (`login` key), and so do saved sessions and closed tabs.
 
@@ -93,19 +96,25 @@ Ordinary pages (amazon.com, gmail.com) pinned as tiles. Arc locks pinned tabs an
 - Links of the same site opened in a new tab (Ctrl or middle click, tab menu, `noopener`) keep the separate login. Links to other sites, and tabs that extensions or the browser open, use the normal one. A `window.open` that keeps its opener stays in the separate login whatever the site, so that sign-in windows work.
 - Not prerendered: Chromium prerenders in the normal partition, so tabs with their own partition are excluded.
 - Needed in `content/`: sites without a process of their own (`about:blank`) otherwise fell back to the normal partition.
-- **Limits:** an extension that sends such a tab to `about:blank` or a `data:` URL moves it to the normal login, because Chromium runs those documents with the extension that made them. "Clear browsing data" has not been checked against separate logins and probably leaves them signed in. Removing an Essential leaves its login data on disk. With persistent pins turned off, separate-login pinned tabs only come back through session restore. Saved tab groups reopen their URLs with the normal login. Unsaved input is lost without a warning when switching.
+- **Clearing and deleting (`logindata.patch`):** the profile lists the logins that have data. "Clear browsing data", and extensions' `browsingData` calls, remove the same time range, data types and sites from each of them. A login whose Essential was removed is deleted at the next start (cookies, site storage, HTTP cache; empty folders stay): one minute after the first window, unless a pin still names it or an open or restored tab uses it. Until then, unpinning can be undone. Nothing is deleted after a crash or with persistent pins turned off. A login that is only switched off is kept.
+- **Switching with unsaved input:** if a page of the Essential has typed form input or an unload handler, "Switch login?" asks first; Cancel is the default.
+- Checked by `logindata.mjs` and `logindisk.py` (the removal through the extension API, not by clicking the settings page).
+- **Limits:** an extension that sends such a tab to `about:blank` or a `data:` URL moves it to the normal login, because Chromium runs those documents with the extension that made them. A tab reopened with Ctrl+Shift+T after its login was deleted starts signed out. Settings' per-site "Delete data" has not been checked against separate logins and probably covers only the normal one. With persistent pins turned off, separate-login pinned tabs only come back through session restore. Saved tab groups reopen their URLs with the normal login.
 
 ### Pinned tabs
 Normal tabs that are never auto-closed and survive restarts. They can navigate anywhere, with a "back to pinned page" button.
 
-**Not built:** there is one kind of pin (the Essential above). A second, list-style tier would need a new tab collection.
+**As built (`pinlist.patch`):** the pinned list is a second kind of Helium pin, so no new tab collection was needed: it syncs across windows, survives restarts with or without session restore, hibernates on close and is never auto-closed, like the Essentials. In the tab menu: "Pin to list" (from an ordinary tab), "Move to pinned list" and "Move to Essentials". Rows show below the tiles, in the same outline, always after them (a new Essential or a drag can't put a tile behind a row). A row goes anywhere: links to other sites don't split off, same-site new-tab links open tabs, and a second click does not go home. Once it has left its pinned page it shows a "Back to pinned page" button. Split tabs can't be moved to the list; in a horizontal tab strip list pins look like other pins. Checked by `pinlist.mjs`. Not checked: dragging rows, the collapsed sidebar, a horizontal tab strip.
 
-### Auto-grouping (Rust rules engine)
+### Auto-grouping (rules engine)
 - Ordered rules, first match wins. Match fields: registrable domain, subdomain, path prefix, title pattern, favicon fingerprint, opener tab.
 - Default: group by domain once there are 3+ tabs. Names and colours from site name and favicon.
 - Tabs you moved by hand are never regrouped.
 
-**As built:** the default rule only, in C++ (`tab_housekeeper.cc`), on by default with a setting. The Rust rules engine and custom rules are not built. Chromium saves every group, so emptied auto groups stay in its saved-groups list.
+**As built:** the default rule (`tab_housekeeper.cc`), on by default with a setting, and your own rules (`grouprules.patch`): Settings → Appearance → Behavior → "Your grouping rules". One group per line, a name, a colon and patterns separated by commas, for example `Work: github.com/chromium, jira.example.com, title:stand*up`. A pattern is a domain (with its subdomains), optionally with the start of a path, or `title:` words with `*` for any text; letter case doesn't matter. The first line that matches wins, even for a single tab, ahead of grouping by site, and also with "Group tabs by site" off. A tab joins the group of that name if the window has one. Rules apply to tabs that aren't in a group yet; tabs you moved, grouped or ungrouped yourself, pinned tabs and split tabs are left alone. The field saves when you leave it, and names the lines it can't read.
+- **In C++, not Rust:** the engine is a short header (`group_rules.h`) matching strings that Chromium has already parsed, checked by `test_color_math.py`. A Rust library with a `cxx` bridge would add build parts without adding safety here.
+- **Left out:** matching by favicon fingerprint (nothing a person could type) and by opener tab (Chromium already puts tabs opened from a grouped tab into its group). Domains in other scripts have to be written as punycode, and only ASCII letters ignore case. Rules have no colour of their own; it follows from the name.
+- Checked by `grouprules.mjs`. Chromium saves every group, so emptied auto groups stay in its saved-groups list.
 
 ### Auto-close
 1. Unload after N minutes inactive: Chromium's Memory Saver, tuned.
@@ -128,7 +137,9 @@ Floating glass box over the page. Searches URLs, open tabs, history and commands
 
 **As built (2026-11-28, `commandbar.patch`):** Ctrl+T opens and closes it (`command_bar.cc`); the New tab button and menu item still open the New Tab page. A child widget over the page with a blurred translucent box (solid when "Transparency effects" are off or in high contrast) that fades and scales in 180 ms and only fades with reduced motion. Escape or a click elsewhere closes it. Empty, it lists recent tabs, so Enter goes back to the last one. Typing lists the address bar's first suggestion, matching open tabs, up to three of 20 browser commands (matched from the start of words), then the other suggestions; 8 rows at most. Enter opens a page in a new tab (in place on the New Tab page), Alt+Enter beside the current one in a split. The commands are a fixed English list, not Chromium's own action suggestions. Search suggestions follow the browser's setting.
 
-- Checked by `commandbar.mjs`, and by screenshot in dark and light themes. Not checked: reduced motion, high contrast, transparency off, a screen reader, right-to-left, a second monitor.
+- Checked by `commandbar.mjs`, and by screenshot in dark and light themes.
+- **Accessibility (`accessibility.patch`, `access.py`):** with Chromium's switches for reduced motion, high contrast and right-to-left, the bar opens and runs a command; with transparency off the box is solid; its field and rows, and the sidebar header's buttons and address, have names in the accessibility tree; in right-to-left the sidebar and its snap-layout button move to the right. Transparency has no Chromium switch that reaches it, so `--force-prefers-reduced-transparency` was added for the test. Fixed on the way: closing a window with the bar open crashed the browser, and the bar ignored `--force-prefers-reduced-motion`.
+- Not checked: that the bar only fades with reduced motion (captures showed no frames between closed and open in either setting, so the animation itself has not been seen), a screen reader, a second monitor, Windows' own settings in place of the switches.
 
 ### AI from the command bar
 - `claude, question`: a small patch lets search keywords trigger on a comma as well as a space. Providers and aliases are configurable.
@@ -151,7 +162,7 @@ Upstream: site-initiated since Chrome 134, browser-initiated for any video since
 ### Copy URL (Ctrl+Shift+C)
 Page focused → copy URL and show a "Copied" toast. DevTools focused → its usual element picker.
 
-**Helium already has this shortcut** (a setting, on by default). Copying checked 2026-11-28; the toast was not looked at.
+**Helium already has this shortcut** (a setting, on by default). Copying and the "Link copied" toast checked 2026-11-28 (`access.py`, through the accessibility tree; the toast was not seen in a screenshot).
 
 ### Installer, updates, crash reports
 - **Installer:** Helium's, rebranded: Chromium's `mini_installer`/`setup.exe` (handles in-use updates, shortcuts, default-browser setup) plus the NSIS wrapper (`installer/hydrogen.nsi`).
@@ -188,9 +199,9 @@ Referenced in patches but not seen in these runs: Helium's extension, component 
 | Phase | Scope | Estimate |
 |---|---|---|
 | 0 | Done. | 3–4 weeks |
-| 1 | Done: sidebar header, URL pill, glass window. Left: snap flyout. Refraction shader dropped (see "Look and feel"). | 4–7 weeks |
+| 1 | Done: sidebar header, URL pill, glass window. Snap flyout done (not seen on screen). Refraction shader dropped (see "Look and feel"). | 4–7 weeks |
 | 2 | Done: page tint, settings, accent, wallpaper, own-colour and image palettes. | 3–4 weeks |
-| 3 | Done: Essentials behaviour, title badges, separate-login toggle, auto-grouping by site, auto-close. Left: second pin tier, rules engine. | 5–7 weeks |
+| 3 | Done: Essentials behaviour, title badges, separate-login toggle, auto-grouping by site, auto-close. Second pin tier and grouping rules done. | 5–7 weeks |
 | 4 | Done: command bar, assistant destinations (split view instead of a side panel), AI keywords, auto-PiP, split view checked. Copy URL comes with Helium. Left: preloading (see "Smart preloading"). | 3–4 weeks |
 | 5 | Done: local crash reports, installer and updater rename, update feed address. Left: keys, signing, releases and the private-repo token (see "Installer, updates, crash reports"). | 1–2 weeks |
 | Later | Sync (for example self-hosting Brave's open-source `go-sync`) | — |
@@ -210,6 +221,7 @@ Referenced in patches but not seen in these runs: Helium's extension, component 
 - 2026-11-27: icon is "Orbital 1", the brand guide's default. The Dev Drive came back as `H:` after a restart.
 - 2026-11-28: Essentials build on Helium's persistent pins. Separate logins use storage partitions.
 - 2026-11-28 (chosen while building, change if wanted): acrylic rather than Mica; auto-close starts at "Never"; auto-grouping starts on; Windows caption glyphs, not the brand mock-up's coloured dots.
+- 2026-11-28 (chosen while building, change if wanted): a removed Essential's login is deleted at the next start, not at once; switching logins asks first when input would be lost; the pinned list is a second kind of pin, shared by all windows; a row of it goes home only through its button (or closing it); grouping rules are written as text, in C++; a rule groups even a single tab.
 
 ## Sources
 

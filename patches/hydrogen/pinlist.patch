@@ -1,0 +1,696 @@
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -48,6 +48,7 @@
+   CommandReturnToPinnedUrl,
+   CommandUseCurrentUrlAsPinnedUrl,
+   CommandToggleSeparateLogin,
++  CommandTogglePinList,
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/tab/histograms.xml:TabContextMenuCommand)
+ 
+--- a/chrome/browser/ui/tabs/helium_pins_list.cc
++++ b/chrome/browser/ui/tabs/helium_pins_list.cc
+@@ -54,6 +54,7 @@
+     const std::string* const id = dict->FindString(kIdKey);
+     if (id && !id->empty() && list.Find(*id) == list.end()) {
+       list.pins_.push_back({*id, pin_url});
++      list.pins_.back().list = dict->FindBool("list").value_or(false);
+       if (const std::string* const login =
+               dict->FindString(hydrogen::kSeparateLoginPinKey)) {
+         list.pins_.back().login = *login;
+@@ -94,6 +95,10 @@
+       entry.Set(hydrogen::kSeparateLoginPinKey, pin.login);
+     }
+ 
++    if (pin.list) {
++      entry.Set("list", true);
++    }
++
+     if (!pin.split.empty()) {
+       entry.Set(kSplitKey, pin.split);
+       if (pin.split_visual_data.split_layout() ==
+@@ -122,4 +127,13 @@
+   return pins_.erase(position);
+ }
+ 
++bool PinList::PutListPinsLast() {
++  const auto is_tile = [](const Pin& pin) { return !pin.list; };
++  if (std::ranges::is_partitioned(pins_, is_tile)) {
++    return false;
++  }
++  std::ranges::stable_partition(pins_, is_tile);
++  return true;
++}
++
+ }  // namespace helium_pins
+--- a/chrome/browser/ui/tabs/helium_pins_list.h
++++ b/chrome/browser/ui/tabs/helium_pins_list.h
+@@ -28,6 +28,10 @@
+ 
+   // Hydrogen: the separate login of the pin's tabs, empty for the normal one.
+   std::string login;
++
++  // Hydrogen: whether the pin is a row of the pinned list, below the tiles. Its
++  // tabs go anywhere, and offer to go back to the pinned page.
++  bool list = false;
+ };
+ 
+ // Returns a new, unique pin id.
+@@ -69,6 +73,10 @@
+   Pin& operator[](size_t index) { return pins_[index]; }
+   const Pin& operator[](size_t index) const { return pins_[index]; }
+ 
++  // Hydrogen: moves the pins of the list behind the tiles, keeping the order
++  // of each. Returns whether anything moved.
++  bool PutListPinsLast();
++
+   iterator insert(const_iterator position, Pin pin);
+   iterator erase(const_iterator position);
+ 
+--- a/chrome/browser/ui/tabs/helium_pins_service.cc
++++ b/chrome/browser/ui/tabs/helium_pins_service.cc
+@@ -266,6 +266,24 @@
+   }
+ }
+ 
++void HeliumPinsService::ToggleListPin(const std::string& id) {
++  const auto it = pins_.Find(id);
++  if (it == pins_.end()) {
++    return;
++  }
++  Pin pin = *it;
++  pin.list = !pin.list;
++  pins_.erase(it);
++  const auto position =
++      pin.list ? pins_.end()
++               : std::ranges::find_if(pins_, &Pin::list);
++  pins_.insert(position, std::move(pin));
++  SavePins();
++  for (BrowserWindowInterface* browser : GetSyncedBrowsers()) {
++    ScheduleReconcile(browser);
++  }
++}
++
+ void HeliumPinsService::RequestSeparateLoginToggle(const std::string& id,
+                                                    gfx::NativeWindow window) {
+   base::OnceClosure toggle =
+@@ -614,6 +632,12 @@
+ }
+ 
+ void HeliumPinsService::SavePins() {
++  // Hydrogen: a new pin or a drag can put a tile behind the pinned list.
++  if (pins_.PutListPinsLast()) {
++    for (BrowserWindowInterface* browser : GetSyncedBrowsers()) {
++      ScheduleReconcile(browser);
++    }
++  }
+   if (!prefs_) {
+     return;
+   }
+@@ -1020,6 +1044,7 @@
+   for (const auto& [id, controller] : present) {
+     const Pin& pin = *pins_.Find(id);
+     UpdateCopyPinnedUrl(controller, pin.url);
++    controller->SetListPin(pin.list);
+     ApplyLogin(controller, pin);
+   }
+ 
+@@ -1260,6 +1285,7 @@
+   controller->SetReturnOnActivation(false);
+   // The new page has a session of its own, which needs the pin state again.
+   controller->SetPin(pin.id, pin.url);
++  controller->SetListPin(pin.list);
+   RequestHibernatedTitle(&controller->tab(), pin.url);
+ }
+ 
+@@ -1285,6 +1311,7 @@
+       {{hydrogen::kSeparateLoginExtraDataKey, pin.login}});
+   tabs::TabInterface* const tab = tabs::TabInterface::GetFromContents(contents);
+   HeliumPinsTabController::From(tab)->SetPin(pin.id, pin.url);
++  HeliumPinsTabController::From(tab)->SetListPin(pin.list);
+ 
+   // Without a copy to take it from, the title comes from history.
+   RequestHibernatedTitle(tab, pin.url);
+--- a/chrome/browser/ui/tabs/helium_pins_service.h
++++ b/chrome/browser/ui/tabs/helium_pins_service.h
+@@ -72,6 +72,10 @@
+   // tabs in all windows are replaced and load the pinned URL again.
+   void ToggleSeparateLogin(const std::string& id);
+ 
++  // Hydrogen: moves the pin id between the tiles and the pinned list, to the
++  // end of the other.
++  void ToggleListPin(const std::string& id);
++
+   // Hydrogen: ToggleSeparateLogin(), after asking over `window` if replacing
+   // the pin's tabs would lose input.
+   void RequestSeparateLoginToggle(const std::string& id,
+--- a/chrome/browser/ui/tabs/helium_pins_tab_controller.cc
++++ b/chrome/browser/ui/tabs/helium_pins_tab_controller.cc
+@@ -18,6 +18,7 @@
+ #include "components/sessions/content/session_tab_helper.h"
+ #include "components/sessions/core/session_id.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/invalidate_type.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/navigation_handle.h"
+@@ -130,6 +131,15 @@
+   PersistSessionData();
+ }
+ 
++void HeliumPinsTabController::SetListPin(bool list_pin) {
++  if (list_pin_ != list_pin) {
++    list_pin_ = list_pin;
++    // Redraws the tab.
++    tab_->GetContents()->NotifyNavigationStateChanged(
++        content::INVALIDATE_TYPE_TITLE);
++  }
++}
++
+ void HeliumPinsTabController::SetPinnedUrl(const GURL& url) {
+   pinned_url_ = url;
+   PersistSessionData();
+@@ -146,6 +156,7 @@
+ 
+ void HeliumPinsTabController::ClearPin() {
+   return_on_activation_ = false;
++  SetListPin(false);
+   if (pin_id_.empty() && pinned_url_.is_empty()) {
+     return;
+   }
+--- a/chrome/browser/ui/tabs/helium_pins_tab_controller.h
++++ b/chrome/browser/ui/tabs/helium_pins_tab_controller.h
+@@ -57,6 +57,10 @@
+   const std::string& pin_id() const { return pin_id_; }
+   const GURL& pinned_url() const { return pinned_url_; }
+ 
++  // Hydrogen: whether the pin is a row of the pinned list.
++  bool list_pin() const { return list_pin_; }
++  void SetListPin(bool list_pin);
++
+   // Links the tab to the pin list entry id with the pinned URL url.
+   void SetPin(const std::string& id, const GURL& url);
+ 
+@@ -99,6 +103,7 @@
+   std::string pin_id_;
+   GURL pinned_url_;
+   bool return_on_activation_ = false;
++  bool list_pin_ = false;
+ 
+   std::vector<base::CallbackListSubscription> tab_subscriptions_;
+   ui::ScopedUnownedUserData<HeliumPinsTabController> scoped_unowned_user_data_;
+--- a/chrome/browser/ui/tabs/helium_pins_util.cc
++++ b/chrome/browser/ui/tabs/helium_pins_util.cc
+@@ -329,7 +329,9 @@
+ bool IsOutsidePin(tabs::TabInterface* tab, const GURL& url) {
+   HeliumPinsTabController* const controller = GetPersistentPinController(tab);
+   const GURL page_url = GetPageUrl(url);
+-  if (!controller || !controller->pinned_url().is_valid() ||
++  // Pins of the list go anywhere.
++  if (!controller || controller->list_pin() ||
++      !controller->pinned_url().is_valid() ||
+       !page_url.SchemeIsHTTPOrHTTPS()) {
+     return false;
+   }
+@@ -361,7 +363,8 @@
+       tabs::TabInterface::MaybeGetFromContents(contents);
+   HeliumPinsTabController* const controller =
+       tab ? GetPersistentPinController(tab) : nullptr;
+-  if (!controller || !controller->pinned_url().is_valid() ||
++  if (!controller || controller->list_pin() ||
++      !controller->pinned_url().is_valid() ||
+       !hydrogen::IsSameSite(contents->GetLastCommittedURL(), url)) {
+     return false;
+   }
+@@ -545,6 +548,39 @@
+   }
+ }
+ 
++bool IsListPin(tabs::TabInterface* tab) {
++  HeliumPinsTabController* const controller =
++      tab ? GetPersistentPinController(tab) : nullptr;
++  return controller && controller->list_pin();
++}
++
++bool CanTogglePinList(tabs::TabInterface* tab) {
++  if (!tab || tab->GetSplit() ||
++      !HasPersistentPins(tab->GetBrowserWindowInterface())) {
++    return false;
++  }
++  return tab->IsPinned()
++             ? GetPersistentPinController(tab) != nullptr
++             : tab->GetContents()->GetLastCommittedURL().SchemeIsHTTPOrHTTPS();
++}
++
++void TogglePinList(tabs::TabInterface* tab) {
++  if (!CanTogglePinList(tab)) {
++    return;
++  }
++  BrowserWindowInterface* const browser = tab->GetBrowserWindowInterface();
++  if (!tab->IsPinned()) {
++    TabStripModel* const model = browser->GetTabStripModel();
++    model->SetTabPinned(model->GetIndexOfTab(tab), true);
++  }
++  HeliumPinsTabController* const controller = GetPersistentPinController(tab);
++  HeliumPinsService* const pins_service =
++      PinnedTabServiceFactory::GetForProfile(browser->GetProfile());
++  if (controller && pins_service) {
++    pins_service->ToggleListPin(controller->pin_id());
++  }
++}
++
+ bool CanToggleSeparateLogin(tabs::TabInterface* tab) {
+   HeliumPinsTabController* const controller = GetPersistentPinController(tab);
+   return controller && controller->pinned_url().SchemeIsHTTPOrHTTPS();
+--- a/chrome/browser/ui/tabs/helium_pins_util.h
++++ b/chrome/browser/ui/tabs/helium_pins_util.h
+@@ -113,6 +113,13 @@
+ // would once it's shown, e.g. the view-source: URL of a source view.
+ GURL GetPinnableUrlForNavigation(content::NavigationHandle& handle);
+ 
++// Hydrogen: whether tab is a row of the pinned list; whether it can be moved
++// there or back to the tiles (tabs that aren't pinned yet are pinned to the
++// list); and doing so.
++bool IsListPin(tabs::TabInterface* tab);
++bool CanTogglePinList(tabs::TabInterface* tab);
++void TogglePinList(tabs::TabInterface* tab);
++
+ // Hydrogen: whether tab is an Essential that can be given a separate login,
+ // whether it has one, and switching between that and the normal login.
+ bool CanToggleSeparateLogin(tabs::TabInterface* tab);
+--- a/chrome/browser/ui/tabs/tab_data.cc
++++ b/chrome/browser/ui/tabs/tab_data.cc
+@@ -14,6 +14,7 @@
+ #include "chrome/browser/ui/performance_controls/tab_resource_usage_tab_helper.h"
+ #include "chrome/browser/ui/tab_ui_helper.h"
+ #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
++#include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/tabs/contents_observing_tab_feature.h"
+ #include "chrome/browser/ui/tabs/public/tab_features.h"
+ #include "chrome/browser/ui/tabs/saved_tab_groups/collaboration_messaging_tab_data.h"
+@@ -57,6 +58,7 @@
+   tab_data.last_committed_url = tab_ui_helper->GetLastCommittedURL();
+   tab_data.alert_state = tab_alert_controller->GetAlertToShow();
+   tab_data.site_badge = hydrogen::SiteBadge(tab_interface->GetContents());
++  tab_data.list_pin = helium_pins::IsListPin(tab_interface);
+   tab_data.pinned = tab_interface->IsPinned();
+   tab_data.blocked = tab_interface->IsBlocked();
+   tab_data.should_dim_favicon =
+@@ -106,7 +108,7 @@
+          last_committed_url == other.last_committed_url &&
+          should_dim_favicon == other.should_dim_favicon &&
+          alert_state == other.alert_state && pinned == other.pinned &&
+-         site_badge == other.site_badge &&
++         site_badge == other.site_badge && list_pin == other.list_pin &&
+          blocked == other.blocked && thumbnail == other.thumbnail &&
+          tab_resource_usage == other.tab_resource_usage;
+ }
+--- a/chrome/browser/ui/tabs/tab_data.h
++++ b/chrome/browser/ui/tabs/tab_data.h
+@@ -71,6 +71,9 @@
+   // Hydrogen: the badge the site set with the Badging API (see tile_badge.h).
+   std::optional<std::u16string> site_badge;
+ 
++  // Hydrogen: whether the tab is a row of the pinned list.
++  bool list_pin = false;
++
+   // TabInterface properties:
+   bool pinned = false;
+   bool blocked = false;
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -556,6 +556,13 @@
+   // Pinned URL actions for a single persistent pin. A pin in the active split
+   // is selected together with its partner.
+   tabs::TabInterface* const context_tab = tab_strip_->GetTabAtIndex(index);
++  // Hydrogen: the pinned list, below the tiles.
++  if (tabs.size() == 1 && helium_pins::CanTogglePinList(context_tab)) {
++    AddItem(TabStripModel::CommandTogglePinList,
++            helium_pins::IsListPin(context_tab) ? u"Move to Essentials"
++            : context_tab->IsPinned()           ? u"Move to pinned list"
++                                                : u"Pin to list");
++  }
+   if (helium_pins::IsPersistentPin(context_tab) &&
+       std::ranges::all_of(tabs, [context_tab](tabs::TabInterface* tab) {
+         return tab == context_tab ||
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -2970,6 +2970,9 @@
+     case CommandToggleSeparateLogin:
+       return helium_pins::CanToggleSeparateLogin(GetTabAtIndex(context_index));
+ 
++    case CommandTogglePinList:
++      return helium_pins::CanTogglePinList(GetTabAtIndex(context_index));
++
+     case CommandGoBack:
+       CHECK(delegate()->IsForWebApp(), base::NotFatalUntil::M162);
+       return delegate()->CanGoBack(GetWebContentsAt(context_index));
+@@ -3203,6 +3206,10 @@
+       helium_pins::ToggleSeparateLogin(GetTabAtIndex(context_index));
+       break;
+ 
++    case CommandTogglePinList:
++      helium_pins::TogglePinList(GetTabAtIndex(context_index));
++      break;
++
+     case CommandToggleTabMuted: {
+       const bool mute = WillContextMenuMuteTabs(context_index);
+       for (int index : GetIndicesForCommand(context_index)) {
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -150,6 +150,7 @@
+     "//components/performance_manager",
+     "//components/tab_groups",
+     "//components/tabs:impl",
++    "//components/vector_icons",
+     "//content/public/browser",
+     "//skia",
+     "//third_party/abseil-cpp:absl",
+--- a/chrome/browser/ui/views/tabs/common/helium_pinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/helium_pinned_tab_container_view_vertical_layout.cc
+@@ -13,6 +13,7 @@
+ #include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
+ #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
++#include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -72,14 +73,23 @@
+     return layouts;
+   }
+ 
+-  // Pins share a uniform slot width, and pinned splits take two slots.
+-  const auto get_slots = [](const views::View* child) {
+-    return views::IsViewClass<SplitTabView>(child) ? 2 : 1;
++  // Pins share a uniform slot width, and pinned splits take two slots. Pins of
++  // the list (Hydrogen) have a row to themselves, which takes no slot.
++  const auto is_row = [](const views::View* child) {
++    const TabView* const tab = views::AsViewClass<TabView>(child);
++    return tab && tab->IsListPin();
++  };
++  const auto get_slots = [&is_row](const views::View* child) {
++    return is_row(child)                             ? 0
++           : views::IsViewClass<SplitTabView>(child) ? 2
++                                                     : 1;
+   };
+   int total_slots = 0;
+   for (const views::View* child : children) {
+     total_slots += get_slots(child);
+   }
++  // At least one, for a container of rows only.
++  total_slots = std::max(total_slots, 1);
+ 
+   // Pins are wider while uncollapsed, so that fewer of them share a row.
+   const auto collapse_state =
+@@ -144,6 +154,9 @@
+   };
+ 
+   int row_slots = 0;
++  // The gap between the tiles and the list.
++  constexpr int kListGap = 6;
++  bool in_list = false;
+   for (auto* child : children) {
+     const int slots = get_slots(child);
+ 
+@@ -155,6 +168,30 @@
+       continue;
+     }
+ 
++    // The list follows the tiles, as wide as the container. Collapsed, every
++    // pin has a row anyway.
++    if (is_row(child) &&
++        collapse_state != tabs::VerticalTabStripCollapseState::kCollapsed) {
++      const int list_width = row_width.value_or(
++          std::max(total_width - insets.left(), slot_width));
++      gfx::Rect row(insets.left(), 0, list_width,
++                    child->GetPreferredSize(views::SizeBounds(list_width, {}))
++                        .height());
++      row.set_y(drag_data ? drag_data->offset.y()
++                : total_height
++                    ? total_height + (in_list
++                                          ? PinnedTabContainerView::kTabPadding
++                                          : kListGap)
++                    : insets.top());
++      if (!drag_data || !drag_data->should_float) {
++        total_width = std::max(total_width, row.right());
++        total_height = std::max(total_height, row.bottom());
++        in_list = true;
++      }
++      layouts.child_layouts.emplace_back(child, true, row);
++      continue;
++    }
++
+     // Start a new row if the child doesn't fit on this one.
+     const bool takes_space = !drag_data || !drag_data->should_float;
+     if (takes_space && row_slots > 0 && row_slots + slots > slots_per_row) {
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -68,6 +68,7 @@
+ #include "components/tabs/public/tab_alert.h"
+ #include "components/tabs/public/tab_collection_types.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+@@ -95,6 +96,8 @@
+ #include "ui/views/background.h"
+ #include "ui/views/border.h"
+ #include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/controls/focus_ring.h"
+ #include "ui/views/controls/highlight_path_generator.h"
+ #include "ui/views/controls/label.h"
+@@ -303,7 +306,7 @@
+     return controller ? controller->IsGlassFrame() : false;
+   }
+ 
+-  bool IsPinned() const override { return tab_view_->pinned_; }
++  bool IsPinned() const override { return tab_view_->IsTile(); }
+ 
+   bool ShouldPaintTabBackgroundColor() const override {
+     return tab_view_->should_fill_background_tab_color_;
+@@ -346,6 +349,20 @@
+   tabs::TabInterface* tab = const_cast<tabs::TabInterface*>(GetTabInterface());
+   BrowserWindowInterface* browser_window = tab->GetBrowserWindowInterface();
+ 
++  // Hydrogen: shown by the vertical layout.
++  return_button_ = AddChildView(views::CreateVectorImageButtonWithNativeTheme(
++      base::BindRepeating(
++          [](TabView* view) {
++            helium_pins::ReturnToPinnedUrl(
++                const_cast<tabs::TabInterface*>(view->GetTabInterface()));
++          },
++          base::Unretained(this)),
++      vector_icons::kUndoIcon, 16));
++  return_button_->SetAccessibleName(std::u16string(u"Back to pinned page"));
++  return_button_->SetTooltipText(u"Back to pinned page");
++  return_button_->SetPreferredSize(gfx::Size(20, 20));
++  return_button_->SetVisible(false);
++
+   bool should_create_underline = false;
+   if (browser_window) {
+     Profile* profile = browser_window->GetProfile();
+@@ -638,7 +655,7 @@
+   auto* controller = collection_node_->GetController();
+   shift_pressed_on_mouse_down_ = event.IsShiftDown();
+   return_to_pin_press_.reset();
+-  if (pinned_ && event.IsOnlyLeftMouseButton() && !event.IsShiftDown() &&
++  if (IsTile() && event.IsOnlyLeftMouseButton() && !event.IsShiftDown() &&
+       !IsSelectionModifierDown(event) && GetTabInterface()->IsActivated()) {
+     return_to_pin_press_ = event.root_location();
+   }
+@@ -866,8 +883,10 @@
+   // or else the unread count from its title.
+   std::optional<std::u16string> badge;
+   if (pinned_) {
+-    badge = tab_data_.site_badge ? tab_data_.site_badge
+-                                 : hydrogen::TitleBadge(tab_data_.title);
++    // A row of the pinned list shows its title, with any count in it.
++    badge = tab_data_.site_badge || IsListPin()
++                ? tab_data_.site_badge
++                : hydrogen::TitleBadge(tab_data_.title);
+   }
+   if (!badge) {
+     return;
+@@ -881,10 +900,14 @@
+   // Nebula pink, darkened until white text reads on it (4.5:1).
+   fill.setColor(SkColorSetRGB(0xB4, 0x3D, 0x66));
+   // A badge without a count is a dot.
++  // On a tile it's in the corner; on a row at the end, before the button.
++  const int end =
++      width() - (IsListPin() && return_button_->GetVisible() ? 32 : 2);
+   if (badge->empty()) {
+     constexpr int kDot = 8;
+-    canvas->DrawRoundRect(gfx::Rect(width() - kDot - 4, 4, kDot, kDot),
+-                          kDot / 2, fill);
++    const int y = IsListPin() ? (height() - kDot) / 2 : 4;
++    canvas->DrawRoundRect(gfx::Rect(end - kDot - 4, y, kDot, kDot), kDot / 2,
++                          fill);
+     return;
+   }
+   const gfx::FontList font =
+@@ -892,7 +915,9 @@
+   constexpr int kHeight = 14;
+   const int badge_width =
+       std::max(kHeight, gfx::GetStringWidth(*badge, font) + 8);
+-  const gfx::Rect pill(width() - badge_width - 2, 2, badge_width, kHeight);
++  const gfx::Rect pill(end - badge_width,
++                       IsListPin() ? (height() - kHeight) / 2 : 2, badge_width,
++                       kHeight);
+   canvas->DrawRoundRect(pill, kHeight / 2, fill);
+   canvas->DrawStringRectWithFlags(*badge, font, SK_ColorWHITE, pill,
+                                   gfx::Canvas::TEXT_ALIGN_CENTER);
+@@ -910,7 +935,7 @@
+   views::View::OnPaint(canvas);
+ 
+   // Hydrogen: a dot under the icon of a pin that has left its pinned page.
+-  if (pinned_ && collection_node_ &&
++  if (IsTile() && collection_node_ &&
+       helium_pins::CanReturnToPinnedUrl(
+           const_cast<tabs::TabInterface*>(GetTabInterface()))) {
+     cc::PaintFlags flags;
+@@ -1131,7 +1156,7 @@
+   if (orientation_ == TabStripOrientation::kHorizontal) {
+     return views::BubbleBorder::Arrow::TOP_LEFT;
+   }
+-  if (pinned_ && !collapsed_) {
++  if (IsTile() && !collapsed_) {
+     return views::BubbleBorder::Arrow::TOP_LEFT;
+   }
+   return views::BubbleBorder::Arrow::LEFT_TOP;
+@@ -1314,6 +1339,15 @@
+     SchedulePaint();
+   }
+ 
++  // Hydrogen: a pin changes shape between tile and row, and a row's button
++  // comes and goes with the address.
++  if (old_data.list_pin != tab_data_.list_pin) {
++    PreferredSizeChanged();
++  }
++  if (tab_data_.list_pin || old_data.list_pin) {
++    InvalidateLayout();
++  }
++
+   icon_->SetData(tab_data_);
+   icon_->SetActiveState(tab->IsActivated());
+   icon_->SetAttention(TabIcon::AttentionType::kBlockedWebContents,
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -51,6 +51,10 @@
+ // button. It handles data changed event and view hierarchy changes to updates
+ // its states. The tab view implements its own layout and avoids using
+ // FlexLayout for performance reasons.
++namespace views {
++class ImageButton;
++}
++
+ class TabView : public views::View,
+                 public views::MaskedTargeterDelegate,
+                 public AlertIndicatorButton::Delegate,
+@@ -108,6 +112,13 @@
+   bool IsClosing() const { return !collection_node_; }
+   bool split() const { return split_; }
+   bool pinned() const { return pinned_; }
++  // Hydrogen: a pin is a tile, or a row of the pinned list like other tabs.
++  // Horizontal tab strips have no list.
++  bool IsListPin() const {
++    return pinned_ && tab_data_.list_pin &&
++           orientation_ == TabStripOrientation::kVertical;
++  }
++  bool IsTile() const { return pinned_ && !IsListPin(); }
+   const tabs::TabInterface* GetTabInterface() const;
+ 
+   GlowHoverController* GetHoverControllerForTesting() {
+@@ -230,6 +241,8 @@
+   const raw_ptr<AlertIndicatorButton> alert_indicator_;
+   const raw_ptr<TabCloseButton> close_button_;
+   raw_ptr<glic::TabUnderlineView> glic_tab_underline_view_ = nullptr;
++  // Hydrogen: on a row of the pinned list that has left its pinned page.
++  raw_ptr<views::ImageButton> return_button_ = nullptr;
+ 
+   base::CallbackListSubscription node_destroyed_subscription_;
+   base::CallbackListSubscription tab_state_changed_subscription_;
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -7,6 +7,7 @@
+ #include "base/command_line.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "chrome/browser/ui/views/tabs/shared/tab_strip_types.h"
+@@ -15,6 +16,7 @@
+ #include "chrome/browser/ui/views/tabs/tab/tab_icon.h"
+ #include "chrome/browser/ui/views/tabs/tab/tab_title.h"
+ #include "chrome/browser/ui/views/tabs/tab_style_views.h"
++#include "ui/views/controls/button/image_button.h"
+ #include "ui/views/view_utils.h"
+ 
+ namespace {
+@@ -33,6 +35,11 @@
+       TabChildConfig(TabView().close_button_, kIconDesignWidth, kDefaultPadding,
+                      /*align_leading=*/false,
+                      /*expand=*/false),
++      // Hydrogen: rows of the pinned list have this in place of it.
++      TabChildConfig(TabView().return_button_, kIconDesignWidth,
++                     kDefaultPadding,
++                     /*align_leading=*/false,
++                     /*expand=*/false),
+       TabChildConfig(TabView().icon_, kIconDesignWidth, kHorizontalInset,
+                      /*align_leading=*/true,
+                      /*expand=*/false),
+@@ -51,8 +58,8 @@
+   const int width =
+       size_bounds.width().value_or(tabs::kVerticalTabStripUncollapsedMaxWidth);
+   const int height = GetLayoutConstant(
+-      TabView().pinned_ ? LayoutConstant::kVerticalTabPinnedHeight
+-                        : LayoutConstant::kVerticalTabHeight);
++      TabView().IsTile() ? LayoutConstant::kVerticalTabPinnedHeight
++                         : LayoutConstant::kVerticalTabHeight);
+   views::ProposedLayout layouts;
+   layouts.host_size = gfx::Size(width, height);
+ 
+@@ -61,7 +68,7 @@
+ 
+   // If the tab is collapsed but animating with a wider width then we shouldn't
+   // center the contents.
+-  const bool is_centered = (TabView().pinned_ || TabView().collapsed_) &&
++  const bool is_centered = (TabView().IsTile() || TabView().collapsed_) &&
+                            !TabView().IsInExpandOnHover(width);
+ 
+   int placed_children = 0;
+@@ -148,7 +155,7 @@
+   if (child_view == TabView().title_) {
+     // Pinned titles should be visible in the expand on hover state when the
+     // width is sufficient to show the title.
+-    return !TabView().pinned_ || TabView().IsInExpandOnHover(width);
++    return !TabView().IsTile() || TabView().IsInExpandOnHover(width);
+   }
+ 
+   if (child_view == TabView().alert_indicator_) {
+@@ -165,7 +172,7 @@
+ 
+   if (child_view == TabView().icon_) {
+     const bool should_hide_icon_for_alert =
+-        TabView().pinned_ || TabView().collapsed_;
++        TabView().IsTile() || TabView().collapsed_;
+     return !should_hide_icon_for_alert ||
+            !IsChildVisible(TabView().alert_indicator_, width);
+   }
+@@ -196,5 +203,12 @@
+     return TabView().active_ || hovered_or_focused;
+   }
+ 
++  if (child_view == TabView().return_button_) {
++    return TabView().IsListPin() && !TabView().collapsed_ &&
++           helium_pins::CanReturnToPinnedUrl(
++               const_cast<tabs::TabInterface*>(
++                   TabView().GetTabInterface()));
++  }
++
+   NOTREACHED() << "Unknown tab child view";
+ }

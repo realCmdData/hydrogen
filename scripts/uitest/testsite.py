@@ -64,6 +64,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.send('window.probeLoaded=true', 'text/javascript')
         if path.endswith('adsbygoogle.js'):
             return self.send('window.adLoaded=true', 'text/javascript')
+        if path == '/badge.html':
+            return self.page('Badge', '<h1>Badging API</h1>', '<link rel=icon href=/grey.png>')
+        if path == '/badge-worker.js':
+            return self.send("onmessage = e => e.waitUntil(e.data === 0 ? navigator.clearAppBadge() : navigator.setAppBadge(e.data))", 'text/javascript')
         if path == '/form.html':
             return self.page('Unsaved', '<textarea id=t></textarea>')
         name = path.strip('/') or 'index'

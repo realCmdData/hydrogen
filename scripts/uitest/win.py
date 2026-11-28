@@ -10,6 +10,7 @@
   python win.py ptype <pid> <text>              -> posted characters, newline is Enter
   python win.py pkey <pid> <combo>              -> posted shortcut, e.g. ctrl+t, alt+enter
   python win.py stop <pid>
+  python win.py signins                       -> fails if a profile tried the Windows account
 """
 import ctypes
 import json
@@ -27,6 +28,20 @@ ROOT = Path(__file__).resolve().parents[2]
 CHROME = str(ROOT / 'build/src/out/Default/chrome.exe')
 # Throwaway profiles, outside the repository.
 PROFILES = Path(tempfile.gettempdir()) / 'hydrogen-uitest'
+# On a new profile Chromium finds out whether the Windows account has a password
+# by signing in to it with an empty one. Each of those is a failed sign-in, and
+# ten in ten minutes lock the account (Windows' default), so profiles start with
+# the answer already stored, as of a date that no password change is later than.
+# It says "blank" so that a profile where the check ran after all shows.
+NO_PASSWORD_CHECK = {'password_manager': {'os_password_blank': True,
+                                          'os_password_last_changed': '99999999999999999'}}
+
+
+def checked_password():
+    """The profiles in which Chromium tried the Windows account."""
+    return [state.parent.name for state in PROFILES.glob('*/Local State')
+            if json.loads(state.read_text(encoding='utf-8')).get('password_manager', {}).get('os_password_blank') is False]
+
 u = ctypes.windll.user32
 g = ctypes.windll.gdi32
 ctypes.windll.shcore.SetProcessDpiAwareness(2)
@@ -90,9 +105,17 @@ VK = {'ctrl': 0x11, 'shift': 0x10, 'alt': 0x12, 'enter': 0x0D, 'esc': 0x1B, 'tab
 
 def main():
     cmd = sys.argv[1]
+    if cmd == 'signins':
+        tried = checked_password()
+        print(f'FAIL  Chromium tried the Windows password in {tried}' if tried
+              else 'PASS  no test profile tried the Windows password')
+        sys.exit(bool(tried))
     if cmd == 'start':
         name, prefs, urls = sys.argv[2], json.loads(sys.argv[3]), sys.argv[4:]
         profile = PROFILES / name
+        if checked_password():
+            sys.exit(f'STOP: Chromium tried the Windows password in {checked_password()}. '
+                     'See NO_PASSWORD_CHECK in win.py before running more tests.')
         if profile.exists() and '--keep' not in urls:
             shutil.rmtree(profile)
         urls = [x for x in urls if x != '--keep']
@@ -112,6 +135,7 @@ def main():
             merge(base, prefs)
             (default / 'Preferences').write_text(json.dumps(base))
             (profile / 'First Run').write_text('')
+            (profile / 'Local State').write_text(json.dumps(NO_PASSWORD_CHECK))
         port = 9300 + (sum(map(ord, name)) % 500)
         p = subprocess.Popen([CHROME, f'--user-data-dir={profile}',
                               f'--remote-debugging-port={port}', '--no-default-browser-check', '--test-type',

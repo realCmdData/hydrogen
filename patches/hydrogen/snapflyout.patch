@@ -1,0 +1,106 @@
+--- a/chrome/browser/hydrogen/sidebar_header.cc
++++ b/chrome/browser/hydrogen/sidebar_header.cc
+@@ -70,8 +70,6 @@
+ }  // namespace
+ 
+ // A minimize, maximize or close button drawn like the Windows one.
+-// shortcut: no Windows 11 snap flyout on hover (Win+Z still opens it); report
+-// HTMAXBUTTON from the frame's hit test if that is missed.
+ class SidebarHeader::WindowButton : public views::Button {
+   METADATA_HEADER(WindowButton, views::Button)
+ 
+@@ -106,7 +104,8 @@
+                                             : IDS_APP_ACCNAME_MAXIMIZE;
+     const std::u16string name = l10n_util::GetStringUTF16(id);
+     SetAccessibleName(name);
+-    SetTooltipText(name);
++    // As in Windows title bars, the snap layouts show where a tooltip would.
++    SetTooltipText(kind_ == Kind::kMaximize ? std::u16string() : name);
+     SchedulePaint();
+   }
+ 
+@@ -302,13 +301,19 @@
+ 
+ bool SidebarHeader::IsPositionInWindowCaption(const gfx::Point& point) const {
+   for (const views::View* child : children()) {
+-    if (child->GetVisible() && child->bounds().Contains(point)) {
++    // Mirrored in right-to-left layouts, as `point` is.
++    if (child->GetVisible() && child->GetMirroredBounds().Contains(point)) {
+       return false;
+     }
+   }
+   return true;
+ }
+ 
++bool SidebarHeader::IsPositionOnMaximizeButton(const gfx::Point& point) const {
++  return maximize_->GetVisible() &&
++         maximize_->GetMirroredBounds().Contains(point);
++}
++
+ gfx::Size SidebarHeader::CalculatePreferredSize(
+     const views::SizeBounds& available_size) const {
+   const int width = available_size.width().value_or(kOneRowWidth);
+--- a/chrome/browser/hydrogen/sidebar_header.h
++++ b/chrome/browser/hydrogen/sidebar_header.h
+@@ -37,6 +37,10 @@
+   // Whether `point`, in this view, may drag the window.
+   bool IsPositionInWindowCaption(const gfx::Point& point) const;
+ 
++  // Whether `point`, in this view, is on the maximize button, which Windows 11
++  // offers its snap layouts on.
++  bool IsPositionOnMaximizeButton(const gfx::Point& point) const;
++
+   // views::View:
+   gfx::Size CalculatePreferredSize(
+       const views::SizeBounds& available_size) const override;
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -5534,6 +5534,14 @@
+     gfx::Point test_point(point);
+     if (ConvertedHitTest(parent(), vertical_tab_strip_region_view_,
+                          &test_point)) {
++#if BUILDFLAG(IS_WIN)
++      // Hydrogen: with this answer Windows 11 shows its snap layouts over the
++      // sidebar's maximize button. The button still gets the clicks.
++      if (vertical_tab_strip_region_view_->IsPositionOnMaximizeButton(
++              test_point)) {
++        return HTMAXBUTTON;
++      }
++#endif
+       if (vertical_tab_strip_region_view_->IsPositionInWindowCaption(
+               test_point)) {
+         // We return HTNOWHERE so that the caller will hit-test the window
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -298,6 +298,19 @@
+   }
+ }
+ 
++bool VerticalTabStripRegionView::IsPositionOnMaximizeButton(
++    const gfx::Point& point) {
++  // The resize area and an open panel lie over the header.
++  if ((resize_area_->GetVisible() && IsHitInView(resize_area_, point)) ||
++      (organizer_panel_view_ && organizer_panel_view_->GetVisible() &&
++       IsHitInView(organizer_panel_view_, point))) {
++    return false;
++  }
++  return header_->GetVisible() && IsHitInView(header_, point) &&
++         header_->IsPositionOnMaximizeButton(
++             views::View::ConvertPointToTarget(this, header_.get(), point));
++}
++
+ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
+     const gfx::Point& point) {
+   // Check the resize area first, it should always take precedence over other
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -83,6 +83,9 @@
+ 
+   bool IsPositionInWindowCaption(const gfx::Point& point) override;
+ 
++  // Hydrogen: whether `point` is on the maximize button of the header.
++  bool IsPositionOnMaximizeButton(const gfx::Point& point);
++
+   void SetHasLeadingExclusionForLayout(bool has_leading_exclusion);
+   // How the tab strip is drawn while it floats over the contents.
+   enum class FloatingStyle {
