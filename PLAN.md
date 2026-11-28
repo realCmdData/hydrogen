@@ -2,17 +2,17 @@
 
 A personal, Windows-only Chromium browser: Helium's minimal look, an Arc/Dia-style vertical sidebar, liquid-glass theming.
 
-Status: phase 0 is done. Large parts of phases 1–4 work in the development build (158.0.8127.88) and pass the tests in `scripts/uitest`; section 4 lists what is left. The work up to this date is committed locally on branch `hydrogen-sidebar-pins`; nothing is pushed. Last updated 2026-11-28.
+Status: phase 0 is done. Large parts of phases 1–4 work in the development build (158.0.8127.88) and pass the tests in `scripts/uitest`; section 4 lists what is left. The work is committed locally on branch `hydrogen-sidebar-pins`. Nothing is pushed. Last updated 2026-11-28.
 
 ## 1. Base
 
 - **Start from `imputnet/helium-windows`**, release tag `0.22.5.1` (Chromium 158.0.8127.88, `helium-chromium` at `8998435`). It already layers ungoogled-chromium + Helium patches. Releases build with `build.py` → `package.py`; development uses `dev.ps1` (`he setup`, `he build`, `he run`) and the `q` patch tool.
-- **Already in Helium, so reuse it:** a WinSparkle auto-updater (`patches/helium/windows/updater/`), an installer (`installer/helium.nsi`), and vertical, compact and zen-mode layouts (`helium/ui/layout/` in `imputnet/helium`).
+- **Already in Helium, so reuse it:** a WinSparkle auto-updater (`patches/helium/windows/updater/`), an installer (here `installer/hydrogen.nsi`), and vertical, compact and zen-mode layouts (`helium/ui/layout/` in `imputnet/helium`).
 - **Our changes = one more patch series on top**, with our code in its own folder (`//chrome/browser/hydrogen/`) and as few edits to upstream files as possible. Rebasing onto each Chromium release (every 4 weeks) and shipping security fixes (about weekly) is the biggest ongoing cost.
 - **Repo:** `H:\src\hydrogen`, private on GitHub (`realCmdData/hydrogen`); this file's main copy lives there. `upstream` = `imputnet/helium-windows`. Our patches go in `patches/hydrogen/`, listed at the end of `patches/series`. Update by merging an upstream release tag. Don't run `he pull`: it rebases both checkouts onto their `origin/main`.
 - **Line endings:** `core.autocrlf` is `false` in the repo and the submodule (patches break otherwise).
-- **Patches:** `hydrogen/branding.patch`, then `core.patch` (all new code, in `chrome/browser/hydrogen/`), `surface.patch`, `sidebar.patch`, `pins.patch`, `features.patch` and `settings.patch`, which hold the edits to upstream files, and `badges.patch`. All but the last were written by diffing against the release tarball plus Helium's series, and applying them reproduced the tree byte for byte. To change one, use `q push`/`q pop` to bring it to the top, then `q add`, edit, `q refresh`.
-- **Tests:** `python scripts/test_color_math.py` (colour maths) and `sh scripts/uitest/regress.sh` in Git Bash (pins, grouping, auto-close, separate login; about 6 minutes, opens windows). The latter needs Pillow and Node 22+.
+- **Patches:** `hydrogen/branding.patch`, then `core.patch` (all new code, in `chrome/browser/hydrogen/`), `surface.patch`, `sidebar.patch`, `pins.patch`, `features.patch` and `settings.patch`, which hold the edits to upstream files, then `badges.patch`, `logins.patch`, `commandbar.patch`, `palettes.patch` and `installer.patch`, one per later feature. The patches up to `settings.patch` were written by diffing against the release tarball plus Helium's series, and applying them reproduced the tree byte for byte. To change one, use `q push`/`q pop` to bring it to the top, then `q add`, edit, `q refresh`.
+- **Tests:** `python scripts/test_color_math.py` (colour maths) and `sh scripts/uitest/regress.sh` in Git Bash (pins, grouping, auto-close, separate logins, command bar, palettes; about 15 minutes, opens windows). The latter needs Pillow and Node 22+.
 - **Build shell:** Python 3.14 must come first on PATH (GN calls `python3`; a `python3.exe` copy sits in the Python 3.14 folder):
   `$env:PATH = "$env:LOCALAPPDATA\Programs\Python\Python314;$env:PATH"; cd H:\src\hydrogen; . .\dev.ps1; he build`
 - **Development build:** about 2 h 20 min in total from scratch on this PC (first run with 12 jobs, resumed with 16). `scripts/gn.py` sets `enable_precompiled_headers=false` for dev builds: with it on, every precompiled-header step fails (`missing 'export module' declaration`). `args.gn` is only written by `he setup`.
@@ -39,7 +39,8 @@ No space header, no folders. The page uses the full window height; no toolbar. A
 - `chrome/browser/hydrogen/sidebar_header.cc` adds window controls, back/forward/reload and the URL pill while the toolbar is hidden. The pill opens the address bar. No Windows 11 snap flyout on the maximize button.
 - `frame_surface.cc` paints one surface behind all browser chrome: brand neutrals, the cobalt/pink/orange wash and the page tint. It plugs into Helium's "native frame materials" setting (Settings → Appearance), which also turns it off. Pop-ups, web apps, extension themes and high contrast keep their own colours.
 - Glass is the Windows acrylic backdrop (Windows 11 22H2+, "Transparency effects" on). Don't extend the DWM frame into the window: DWM then draws its own caption buttons under the glass.
-- Not built: the Skia refraction shader and edge highlights.
+- The command bar blurs the page behind it and has a bright edge.
+- **Not built:** the Skia refraction shader and edge highlights on the frame. Windows draws the glass (the acrylic backdrop) after the browser has painted, so browser code never has the pixels behind the window to bend. Refraction would need the browser to capture the desktop itself.
 
 **UI technology:** native Views/Skia for the sidebar. Chrome's native vertical tabs reached stable in April 2026, and Helium already restyles them and adds a zen mode that reveals the sidebar on hover. Try both in a Helium build before designing, and extend them instead of writing a tab strip. Web UI only for on-demand pages (settings, theme editor).
 
@@ -52,7 +53,12 @@ No space header, no folders. The page uses the full window height; no toolbar. A
 
 **Palette sources:** Windows accent colour, wallpaper (re-read on change), gradient editor, or an uploaded image. A slider sets how strongly site colours tint the base palette.
 
-**As built:** page tint with the three sources in order, 300 ms cross-fade and a contrast limit (`color_math.cc`, `tint_controller.cc`). Settings have tint strength (Off/Subtle/Medium/Strong, in place of a slider) and a Hydrogen or Windows-accent palette. Wallpaper, gradient editor and image upload are not built.
+**As built:** page tint with the three sources in order, 300 ms cross-fade and a contrast limit (`color_math.cc`, `tint_controller.cc`). Settings have tint strength (Off/Subtle/Medium/Strong, in place of a slider) and a Hydrogen or Windows-accent palette. Wallpaper, gradient editor and image upload came later (next paragraph).
+
+**Palettes, as built (2026-11-28, `palettes.patch`):** Settings → Appearance → "Frame colours": Hydrogen, Windows accent, Wallpaper, or "Your colours". Every palette is three washes (top, middle, bottom), softened so text stays readable.
+- Your colours: three colour wells, saved while picking; "From an image…" takes the three leading hues of a picture (read by the settings page, which stores only the colours), ordered as they appear from top to bottom.
+- Wallpaper: Windows' cached copy of the picture, decoded in a sandboxed process, re-read when the desktop settings change. A wallpaper that is almost entirely grey (under 5% in any colour), or a plain background colour, gives the Hydrogen palette.
+- Checked by `palettes.mjs`; the wallpaper through the `--hydrogen-wallpaper=<file>` test switch. Not checked: reacting to a wallpaper change (the test doesn't change the desktop).
 
 ## 3. Features
 
@@ -79,9 +85,15 @@ Ordinary pages (amazon.com, gmail.com) pinned as tiles. Arc locks pinned tabs an
 - **Separate login (toggle per Essential):** its own cookie/storage partition inside the same profile, the same mechanism Isolated Web Apps use (`SiteInstance::CreateForFixedStoragePartition`). Tabs that split off to another site use the normal logins.
   - **Risk, test in phase 0:** check that uBO and other extensions still apply inside that partition. Fallback is a hidden profile per Essential, which is harder because one window's tab list holds one profile.
 
-**As built:** Essentials are Helium's persistent pinned tabs, which already show as tiles, sync across windows, hibernate on close and split cross-site clicks into new tabs. Hydrogen changed "same site" from origin to registrable domain of the page shown, loads same-site new-tab opens in the tile (not forms, pop-ups, Ctrl or middle clicks), returns home on a second click, and marks a drifted tile with a dot. A count at the start of the title, as in "(3) Inbox", shows as a badge on the tile (`title_badge.h`). Not built: badges from the web Badging API and the separate-login toggle.
+**As built:** Essentials are Helium's persistent pinned tabs, which already show as tiles, sync across windows, hibernate on close and split cross-site clicks into new tabs. Hydrogen changed "same site" from origin to registrable domain of the page shown, loads same-site new-tab opens in the tile (not forms, pop-ups, Ctrl or middle clicks), returns home on a second click, and marks a drifted tile with a dot. A count at the start of the title, as in "(3) Inbox", shows as a badge on the tile (`title_badge.h`). Not built: badges from the web Badging API.
 
-**Separate login, phase 0 result:** it works. In a fixed storage partition, uBlock Origin, content scripts and declarativeNetRequest all apply, logins stay apart, hold across sites and survive a restart; no hidden profile is needed. `--hydrogen-separate-login=<url>` opens such a tab for testing. Left for the toggle: save the partition name with the pin so that session restore and hibernation recreate it. The web app storage cleanup is told to keep these partitions.
+**Separate login, as built (2026-11-28, `logins.patch`):** "Use separate login" / "Use normal login" in an Essential's tab menu (web pages only, persistent pins on). The tile's page is replaced in all windows, without its history, and loads the pinned URL; the login is a storage partition named after the pin, so switching back and on again finds it. The pin list saves it (`login` key), and so do saved sessions and closed tabs.
+
+- It holds across: restart with and without session restore, new windows, Memory Saver unloading, Duplicate, Ctrl+Shift+T, `about:blank`, `chrome://` and error pages. uBlock Origin and extensions apply (phase 0).
+- Links of the same site opened in a new tab (Ctrl or middle click, tab menu, `noopener`) keep the separate login. Links to other sites, and tabs that extensions or the browser open, use the normal one. A `window.open` that keeps its opener stays in the separate login whatever the site, so that sign-in windows work.
+- Not prerendered: Chromium prerenders in the normal partition, so tabs with their own partition are excluded.
+- Needed in `content/`: sites without a process of their own (`about:blank`) otherwise fell back to the normal partition.
+- **Limits:** an extension that sends such a tab to `about:blank` or a `data:` URL moves it to the normal login, because Chromium runs those documents with the extension that made them. "Clear browsing data" has not been checked against separate logins and probably leaves them signed in. Removing an Essential leaves its login data on disk. With persistent pins turned off, separate-login pinned tabs only come back through session restore. Saved tab groups reopen their URLs with the normal login. Unsaved input is lost without a warning when switching.
 
 ### Pinned tabs
 Normal tabs that are never auto-closed and survive restarts. They can navigate anywhere, with a "back to pinned page" button.
@@ -109,8 +121,14 @@ Never auto-closed: pinned tabs, Essentials, tabs playing audio or in picture-in-
 - Budget: 1 prerender, about 5 prefetches. Off in battery saver and on metered connections.
 - Hovering an unloaded tab in the sidebar starts reloading it.
 
+**Not done, needs a decision:** the base browser turns "Preload pages" off for privacy (`inox-patchset/modify-default-prefs.patch`), so Chromium preloads nothing by default; it can be turned on in Settings → Performance. Hydrogen keeps that default. Tuning the budget, hover prefetch (which means adding speculation rules to pages) and reload-on-hover are not built.
+
 ### Command bar (Ctrl+T)
 Floating glass box over the page. Searches URLs, open tabs, history and commands, and takes AI prompts. Built on Chromium's address-bar engine; only the floating view is new.
+
+**As built (2026-11-28, `commandbar.patch`):** Ctrl+T opens and closes it (`command_bar.cc`); the New tab button and menu item still open the New Tab page. A child widget over the page with a blurred translucent box (solid when "Transparency effects" are off or in high contrast) that fades and scales in 180 ms and only fades with reduced motion. Escape or a click elsewhere closes it. Empty, it lists recent tabs, so Enter goes back to the last one. Typing lists the address bar's first suggestion, matching open tabs, up to three of 20 browser commands (matched from the start of words), then the other suggestions; 8 rows at most. Enter opens a page in a new tab (in place on the New Tab page), Alt+Enter beside the current one in a split. The commands are a fixed English list, not Chromium's own action suggestions. Search suggestions follow the browser's setting.
+
+- Checked by `commandbar.mjs`, and by screenshot in dark and light themes. Not checked: reduced motion, high contrast, transparency off, a screen reader, right-to-left, a second monitor.
 
 ### AI from the command bar
 - `claude, question`: a small patch lets search keywords trigger on a comma as well as a space. Providers and aliases are configurable.
@@ -118,15 +136,17 @@ Floating glass box over the page. Searches URLs, open tabs, history and commands
 - Prompt filled via URL parameter where supported (`claude.ai/new?q=`, `chatgpt.com/?q=`, `copilot.microsoft.com/?q=`). Gemini needs a small script that fills its text box; keep its selectors in a config file that can be updated without a release.
 - Uses your normal web logins; no API keys.
 
-**As built:** `claude`, `chatgpt` and `copilot` are added once as site searches, and a comma triggers any search keyword. Not built: Gemini script (Chromium has its own `@gemini`), the side panel destination and Alt+Enter.
+**As built:** `claude`, `chatgpt` and `copilot` are added once as site searches, and a comma triggers any search keyword. In the command bar, "claude, question" shows one "Ask Claude" row. Settings → Appearance → "Open questions to an assistant" picks a new tab (default) or beside the page; Alt+Enter uses the other. "Beside" is Chromium's split view, in place of a side panel: the answer is an ordinary tab with your logins and extensions. With "new tab", an assistant pinned as an Essential answers in its tile. Checked against hosts that don't resolve, so no real prompt was sent. Not built: Gemini script (Chromium has its own `@gemini`).
 
 ### Split view
 Upstream since Chrome 145. Style it only.
 
+Checked 2026-11-28: opening beside from the command bar works and both pages keep the rounded frame. No extra styling.
+
 ### Auto picture-in-picture
 Upstream: site-initiated since Chrome 134, browser-initiated for any video since Chrome 142 behind `#browser-initiated-automatic-picture-in-picture`. Turn that flag on by default in Hydrogen; nothing to build.
 
-**As built:** the feature is enabled in `chrome_browser_field_trials.cc`. Not tried with a real video.
+**As built:** the feature is enabled in `chrome_browser_field_trials.cc`. Checked 2026-11-28 with a local video with sound: switching tabs opened the picture-in-picture window and switching back closed it. Local files skip Chromium's engagement requirement; not tried on a website.
 
 ### Copy URL (Ctrl+Shift+C)
 Page focused → copy URL and show a "Copied" toast. DevTools focused → its usual element picker.
@@ -134,14 +154,25 @@ Page focused → copy URL and show a "Copied" toast. DevTools focused → its us
 **Helium already has this shortcut** (a setting, on by default). Copying checked 2026-11-28; the toast was not looked at.
 
 ### Installer, updates, crash reports
-- **Installer:** Helium's, rebranded: Chromium's `mini_installer`/`setup.exe` (handles in-use updates, shortcuts, default-browser setup) plus the NSIS wrapper.
+- **Installer:** Helium's, rebranded: Chromium's `mini_installer`/`setup.exe` (handles in-use updates, shortcuts, default-browser setup) plus the NSIS wrapper (`installer/hydrogen.nsi`).
 - **Updater:** Helium's WinSparkle integration, pointed at our GitHub Releases and signed with our own Ed25519 key (`enable_winsparkle`, `winsparkle_ed_key`; off in a default build). Check every 5 h, "Update ready, restart" in the sidebar, prereleases = beta channel.
-  - The repo stays private, so the updater needs a fine-grained read-only GitHub token for that one repo, stored in Windows Credential Manager.
-  - Open, check in phase 5: sending that token with the feed and download requests, and how to update unsigned builds. The build script only enables the updater when both the key and a code-signing organisation (`winsparkle_authenticode_org`) are set.
+  - The repo stays private, so the updater needs a way to read it (decision 3 below).
 - **Code signing:** optional while it's personal. Expect a SmartScreen prompt on first install; the Ed25519 check still protects updates.
 - **Crash reports:** Crashpad with uploading off; dumps stay local and are listed at `chrome://crashes`. Checked 2026-11-28 with a crashed tab: one local dump, shown as "Not yet uploaded"; the only outside request was the Google Drive extension check above. The page's "Send now" button would upload.
-- **Not yet renamed:** installer archive names (`helium.7z`, `Helium-bin`), the installer log, `installer/helium.nsi` and the WinSparkle app name. Do these in phase 5.
+- **Renamed (2026-11-28, `installer.patch` and the repo's packaging scripts):** archives (`hydrogen.7z`, `Hydrogen-bin`), installer log `hydrogen_installer.log`, the NSIS wrapper (Hydrogen's folder without a company level, its own GUID), package file names, signing labels, the WinSparkle app name, and the update feed (`https://github.com/realCmdData/hydrogen/releases/latest/download/appcast.xml`). Still named Helium: `helium_update_helper.exe`, its event log source, version fields and copyright lines.
+  - Checked on the development build: `he build mini_installer` makes the renamed archives, and `package.py` makes the installer, mini installer and ZIP from them. **No installer was run.** The updater code is only compiled with a key, so its two name changes are not compiled. No release build was made.
+
 - **Build machine:** the development PC (Ryzen 9 9900X3D, 12 cores, 31 GB RAM), source on a 200 GB Dev Drive (`G:\devdrive.vhdx`). Below the 64 GB Chromium suggests for fast builds. Start with a development build (`he build`); release builds set `is_official_build=true` and are the memory-heavy case, not yet tried here. The checkout path must not contain spaces.
+
+**Yours to decide or provide (nothing outward-facing has been done):**
+1. An Ed25519 update key pair (WinSparkle's key tool): private half kept offline, public half in `WINSPARKLE_ED_KEY`.
+2. Code signing. The build only enables the updater when `WINSPARKLE_AUTHENTICODE_ORG` is set too, and `signing.py` expects Azure signing credentials. Either get a certificate, or have the requirement relaxed for unsigned builds (code change).
+3. How the updater reads a private repo. As it is, the feed address answers 404. Either a fine-grained read-only token stored in Windows Credential Manager (sending it is not built), or public releases, for example in a separate repo.
+4. Publishing releases: the installer and a signed `appcast.xml` as release assets. The appcast has to match what Helium's update helper expects; not tried.
+5. A version of Hydrogen's own. The updater compares Helium's version number, so a Hydrogen-only fix would not be offered.
+6. Update checks only run once imput's "Helium services" are accepted, which also enables their other requests (see "Network services"). Decide whether to keep that tie.
+7. "Preload pages" stays off (see "Smart preloading").
+8. Giving Hydrogen to anyone means publishing its source under GPL-3.0.
 
 ### Network services (checked 2026-11-27, fresh profiles, a few minutes each)
 
@@ -157,11 +188,11 @@ Referenced in patches but not seen in these runs: Helium's extension, component 
 | Phase | Scope | Estimate |
 |---|---|---|
 | 0 | Done. | 3–4 weeks |
-| 1 | Done: sidebar header, URL pill, glass window. Left: refraction shader, snap flyout. | 4–7 weeks |
-| 2 | Done: page tint, accent palette, settings. Left: wallpaper, gradient editor, image palette. | 3–4 weeks |
-| 3 | Done: Essentials behaviour, title badges, auto-grouping by site, auto-close. Left: separate-login toggle, second pin tier, rules engine. | 5–7 weeks |
-| 4 | Done: AI keywords, auto-PiP flag. Copy URL comes with Helium. Left: command bar, AI side panel, preloading, check split view. | 3–4 weeks |
-| 5 | Done: local crash reports. Not started: installer and updater wiring. | 1–2 weeks |
+| 1 | Done: sidebar header, URL pill, glass window. Left: snap flyout. Refraction shader dropped (see "Look and feel"). | 4–7 weeks |
+| 2 | Done: page tint, settings, accent, wallpaper, own-colour and image palettes. | 3–4 weeks |
+| 3 | Done: Essentials behaviour, title badges, separate-login toggle, auto-grouping by site, auto-close. Left: second pin tier, rules engine. | 5–7 weeks |
+| 4 | Done: command bar, assistant destinations (split view instead of a side panel), AI keywords, auto-PiP, split view checked. Copy URL comes with Helium. Left: preloading (see "Smart preloading"). | 3–4 weeks |
+| 5 | Done: local crash reports, installer and updater rename, update feed address. Left: keys, signing, releases and the private-repo token (see "Installer, updates, crash reports"). | 1–2 weeks |
 | Later | Sync (for example self-hosting Brave's open-source `go-sync`) | — |
 | Ongoing | Rebase on each Helium/Chromium release, ship security fixes | about 2–4 days a month |
 

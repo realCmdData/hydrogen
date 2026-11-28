@@ -58,7 +58,7 @@ def sign(files, description, args, metadata):
         run(args.signtool, 'sign', '/fd', 'SHA256',
             '/tr', 'http://timestamp.acs.microsoft.com', '/td', 'SHA256',
             '/dlib', args.dlib, '/dmdf', metadata, '/d', description,
-            '/du', 'https://github.com/imputnet/helium-windows',
+            '/du', 'https://github.com/realCmdData/hydrogen',
             *files[start:start + 32])
 
     verify_signatures(files, args.signtool)
@@ -70,14 +70,14 @@ def sign_staged_binaries(work, args, metadata):
     files = pe_files(work / 'portable') + pe_files(work / 'payload') + [work / 'setup.exe']
 
     for file in files:
-        description = ('Helium Update Helper'
-                       if file.name.lower() == 'helium_update_helper.exe' else 'Helium')
+        description = ('Hydrogen Update Helper'
+                       if file.name.lower() == 'helium_update_helper.exe' else 'Hydrogen')
         groups.setdefault((description, release.digest(file)), []).append(file)
 
-    if {description for description, _ in groups} != {'Helium', 'Helium Update Helper'}:
+    if {description for description, _ in groups} != {'Hydrogen', 'Hydrogen Update Helper'}:
         raise ValueError('Expected browser and updater helper signing inputs')
 
-    for description in ('Helium', 'Helium Update Helper'):
+    for description in ('Hydrogen', 'Hydrogen Update Helper'):
         originals = [paths[0] for (label, _), paths in groups.items() if label == description]
         sign(originals, description, args, metadata)
 
@@ -150,7 +150,7 @@ def main():
     nsis, mini, portable = release.build_packages(work, args.build_outputs, args.seven_zip)
     release.verify_packages(work, args.seven_zip, nsis, mini, portable, expected)
 
-    sign([nsis, mini], 'Helium Installer', args, metadata)
+    sign([nsis, mini], 'Hydrogen Installer', args, metadata)
     emit('artifacts', work / 'artifacts')
 
 

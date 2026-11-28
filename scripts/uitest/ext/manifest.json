@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "Hydrogen test helper",
   "version": "1.0",
-  "permissions": ["tabs", "declarativeNetRequest", "tabGroups"],
+  "permissions": ["tabs", "declarativeNetRequest", "tabGroups", "scripting", "sessions"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "worker.js" },
   "content_scripts": [

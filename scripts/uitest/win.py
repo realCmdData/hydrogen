@@ -6,6 +6,9 @@
   python win.py key <pid> <combo>                    -> e.g. ctrl+shift+c
   python win.py move <pid> <x> <y>                   -> mouse move, window-relative
   python win.py click <pid> <x> <y> [left|middle] [ctrl]
+  python win.py pclick <pid> <x> <y> [right]    -> posted click, works while locked
+  python win.py ptype <pid> <text>              -> posted characters, newline is Enter
+  python win.py pkey <pid> <combo>              -> posted shortcut, e.g. ctrl+t, alt+enter
   python win.py stop <pid>
 """
 import ctypes
@@ -145,10 +148,35 @@ def main():
         lp = (pt.y << 16) | (pt.x & 0xFFFF)
         u.PostMessageW(hwnd, 0x0200, 0, lp)
         time.sleep(0.2)
-        u.PostMessageW(hwnd, 0x0201, 1, lp)
+        down, up, held = (0x0204, 0x0205, 2) if 'right' in sys.argv[5:] else (0x0201, 0x0202, 1)
+        u.PostMessageW(hwnd, down, held, lp)
         time.sleep(0.1)
-        u.PostMessageW(hwnd, 0x0202, 0, lp)
+        u.PostMessageW(hwnd, up, 0, lp)
         time.sleep(0.6)
+        print('ok')
+    elif cmd == 'pkey':
+        names = sys.argv[3].split('+')
+        codes = [VK.get(k, ord(k.upper()) if len(k) == 1 else None) for k in names]
+        held, key = codes[:-1], codes[-1]
+        # Shortcuts read the modifiers from the keyboard state of the window's thread.
+        thread = u.GetWindowThreadProcessId(hwnd, None)
+        me = ctypes.windll.kernel32.GetCurrentThreadId()
+        u.AttachThreadInput(me, thread, True)
+        before = (ctypes.c_ubyte * 256)()
+        u.GetKeyboardState(before)
+        state = (ctypes.c_ubyte * 256)(*before)
+        for code in held:
+            state[code] = 0x80
+        u.SetKeyboardState(state)
+        alt = 0x12 in held
+        lp = 1 | (u.MapVirtualKeyW(key, 0) << 16) | (1 << 29 if alt else 0)
+        u.PostMessageW(hwnd, 0x0104 if alt else 0x0100, key, lp)
+        time.sleep(0.15)
+        u.PostMessageW(hwnd, 0x0105 if alt else 0x0101, key, lp | 0xC0000000)
+        time.sleep(0.35)
+        u.SetKeyboardState(before)
+        u.AttachThreadInput(me, thread, False)
+        time.sleep(0.4)
         print('ok')
     elif cmd == 'ptype':
         for ch in sys.argv[3]:

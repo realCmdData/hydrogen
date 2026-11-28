@@ -1,0 +1,897 @@
+--- a/content/browser/browsing_instance.cc
++++ b/content/browser/browsing_instance.cc
+@@ -78,8 +78,12 @@
+   // Some URLs should leave the SiteInstance's site unassigned, though if
+   // `instance` is for a guest, we should always set the site to ensure that it
+   // carries guest information contained within SiteInfo.
++  // Hydrogen: the same for other fixed storage partitions. Without a site, as
++  // for about:blank, the instance would fall back to the default partition.
+   if (SiteInstanceImpl::ShouldAssignSiteForUrlInfo(url_info) ||
+-      isolation_context_.is_guest()) {
++      isolation_context_.is_guest() ||
++      (is_fixed_storage_partition_ && url_info.storage_partition_config &&
++       !url_info.storage_partition_config->is_default())) {
+     if (base::FeatureList::IsEnabled(features::kPrecomputeSiteInfo)) {
+       instance->SetSiteInfoAndOriginalUrl(site_info, url_info.url);
+     } else {
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -33,6 +33,20 @@
+   ]
+ }
+ 
++source_set("separate_login") {
++  sources = [
++    "separate_login.cc",
++    "separate_login.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    ":site",
++    "//content/public/browser",
++    "//ui/base",
++    "//url",
++  ]
++}
++
+ source_set("surface") {
+   sources = [
+     "frame_surface.cc",
+@@ -95,8 +109,6 @@
+   sources = [
+     "ai_keywords.cc",
+     "ai_keywords.h",
+-    "separate_login.cc",
+-    "separate_login.h",
+     "tab_housekeeper.cc",
+     "tab_housekeeper.h",
+     "tint_controller.cc",
+@@ -107,6 +119,7 @@
+   deps = [
+     ":color_math",
+     ":prefs",
++    ":separate_login",
+     ":site",
+     ":surface",
+     "//base",
+--- a/chrome/browser/hydrogen/separate_login.cc
++++ b/chrome/browser/hydrogen/separate_login.cc
+@@ -4,8 +4,10 @@
+ 
+ #include "chrome/browser/hydrogen/separate_login.h"
+ 
+-#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/hydrogen/site.h"
++#include "content/public/browser/browser_context.h"
+ #include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/security_principal.h"
+ #include "content/public/browser/site_instance.h"
+ #include "content/public/browser/storage_partition_config.h"
+ #include "content/public/browser/web_contents.h"
+@@ -14,15 +16,52 @@
+ 
+ namespace hydrogen {
+ 
++namespace {
++
++std::string LoginOf(content::SiteInstance& instance) {
++  const content::StoragePartitionConfig& config =
++      instance.GetSecurityPrincipal().GetStoragePartitionConfig();
++  return config.partition_domain() == kSeparateLoginDomain
++             ? config.partition_name()
++             : std::string();
++}
++
++}  // namespace
++
++std::string GetSeparateLogin(content::WebContents* contents) {
++  return LoginOf(*contents->GetSiteInstance());
++}
++
++scoped_refptr<content::SiteInstance> SeparateLoginSiteInstance(
++    content::BrowserContext* context,
++    const GURL& url,
++    const std::string& name) {
++  if (name.empty()) {
++    return nullptr;
++  }
++  return content::SiteInstance::CreateForFixedStoragePartition(
++      context, url,
++      content::StoragePartitionConfig::Create(
++          context, kSeparateLoginDomain, name, /*in_memory=*/false));
++}
++
++std::string SeparateLoginForNewTab(content::WebContents* source,
++                                   content::SiteInstance* initiator,
++                                   const GURL& url) {
++  if (!source || !initiator ||
++      !IsSameSite(source->GetLastCommittedURL(), url)) {
++    return std::string();
++  }
++  const std::string login = GetSeparateLogin(source);
++  return LoginOf(*initiator) == login ? login : std::string();
++}
++
+ std::unique_ptr<content::WebContents> CreateSeparateLoginContents(
+-    Profile& profile,
++    content::BrowserContext* context,
+     const GURL& url,
+     const std::string& name) {
+-  const auto partition = content::StoragePartitionConfig::Create(
+-      &profile, kSeparateLoginDomain, name, /*in_memory=*/false);
+   content::WebContents::CreateParams params(
+-      &profile, content::SiteInstance::CreateForFixedStoragePartition(
+-                    &profile, url, partition));
++      context, SeparateLoginSiteInstance(context, url, name));
+   std::unique_ptr<content::WebContents> contents =
+       content::WebContents::Create(params);
+   contents->GetController().LoadURL(url, content::Referrer(),
+--- a/chrome/browser/hydrogen/separate_login.h
++++ b/chrome/browser/hydrogen/separate_login.h
+@@ -8,26 +8,52 @@
+ #include <memory>
+ #include <string>
+ 
++#include "base/memory/scoped_refptr.h"
++
+ class GURL;
+-class Profile;
+ 
+ namespace content {
++class BrowserContext;
++class SiteInstance;
+ class WebContents;
+-}
++}  // namespace content
+ 
++// A separate login is a storage partition of its own inside the profile, which
++// a tab keeps across all of its navigations. Extensions apply to it as they do
++// to other tabs. It is named after the Essential it was made for.
+ namespace hydrogen {
+ 
+ // The storage partition domain of separate logins. Their data lives in
+ // <profile>/Storage/ext/<domain>, which web app garbage collection must keep.
++// content/browser/web_contents/web_contents_impl.cc repeats it.
+ inline constexpr char kSeparateLoginDomain[] = "hydrogenlogin";
+ 
+-// A tab loading `url` whose cookies and storage are kept apart from the rest of
+-// the profile, under `name`, across all of its navigations. Extensions apply to
+-// it as they do to other tabs.
+-// shortcut: session restore doesn't bring the partition back yet; the
+-// per-Essential toggle needs to save the name with the tab.
++// Key of a tab's login name in its session extra data.
++inline constexpr char kSeparateLoginExtraDataKey[] = "hydrogen.separate_login";
++
++// Key of a pin's login name in the pinned tabs preference.
++inline constexpr char kSeparateLoginPinKey[] = "login";
++
++// The separate login that `contents` uses, empty for the normal one.
++std::string GetSeparateLogin(content::WebContents* contents);
++
++// The SiteInstance a new tab at `url` needs to use the separate login `name`,
++// or null if `name` is empty, which is the normal login.
++scoped_refptr<content::SiteInstance> SeparateLoginSiteInstance(
++    content::BrowserContext* context,
++    const GURL& url,
++    const std::string& name);
++
++// The login of a new tab at `url` that a page of `source` asked for, as
++// `initiator` tells: that of `source` for pages of the site it's on. The normal
++// one for other sites, and for tabs that the browser or an extension opens.
++std::string SeparateLoginForNewTab(content::WebContents* source,
++                                   content::SiteInstance* initiator,
++                                   const GURL& url);
++
++// A tab loading `url` in the separate login `name`.
+ std::unique_ptr<content::WebContents> CreateSeparateLoginContents(
+-    Profile& profile,
++    content::BrowserContext* context,
+     const GURL& url,
+     const std::string& name);
+ 
+--- a/chrome/browser/hydrogen/window_features.cc
++++ b/chrome/browser/hydrogen/window_features.cc
+@@ -64,7 +64,7 @@
+   }
+   opened = true;
+   browser->GetTabStripModel()->AppendWebContents(
+-      CreateSeparateLoginContents(*browser->GetProfile(), url, "test"),
++      CreateSeparateLoginContents(browser->GetProfile(), url, "test"),
+       /*foreground=*/true);
+ }
+ 
+--- a/chrome/browser/resource_coordinator/BUILD.gn
++++ b/chrome/browser/resource_coordinator/BUILD.gn
+@@ -123,6 +123,7 @@
+     ]
+ 
+     deps += [
++      "//chrome/browser/hydrogen:separate_login",
+       "//chrome/browser/devtools",
+       "//chrome/browser/memory",
+       "//chrome/browser/permissions",
+--- a/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc
++++ b/chrome/browser/resource_coordinator/tab_lifecycle_unit.cc
+@@ -22,6 +22,7 @@
+ #include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
+ #include "chrome/browser/performance_manager/public/user_tuning/user_performance_tuning_manager.h"
+ #include "chrome/browser/permissions/permission_manager_factory.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/resource_coordinator/lifecycle_unit.h"
+ #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
+@@ -281,6 +282,10 @@
+       content::WebContents::CreateParams::kNoRendererProcess;
+   create_params.last_active_time = old_contents->GetLastActiveTime();
+   create_params.last_active_time_ticks = old_contents->GetLastActiveTimeTicks();
++  // Hydrogen: keep the tab's separate login.
++  create_params.site_instance = hydrogen::SeparateLoginSiteInstance(
++      tab_strip_model_->profile(), old_contents->GetLastCommittedURL(),
++      hydrogen::GetSeparateLogin(old_contents));
+   std::unique_ptr<content::WebContents> null_contents =
+       content::WebContents::Create(create_params);
+   content::WebContents* raw_null_contents = null_contents.get();
+--- a/chrome/browser/sessions/BUILD.gn
++++ b/chrome/browser/sessions/BUILD.gn
+@@ -138,6 +138,7 @@
+     ]
+ 
+     deps += [
++      "//chrome/browser/hydrogen:separate_login",
+       "//chrome/browser:after_startup_task_utils",
+       "//chrome/browser/content_settings:content_settings_factory",
+       "//chrome/browser/devtools",
+--- a/chrome/browser/sessions/session_service_base.cc
++++ b/chrome/browser/sessions/session_service_base.cc
+@@ -21,6 +21,7 @@
+ #include "build/build_config.h"
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_service_base_observer.h"
+ #include "chrome/browser/sessions/session_service_log.h"
+@@ -300,6 +301,14 @@
+       session_tab_helper->session_id(), session_storage_namespace->id()));
+   session_storage_namespace->SetShouldPersist(true);
+ 
++  // Hydrogen: which login the tab uses, if not the normal one.
++  if (const std::string login = hydrogen::GetSeparateLogin(contents);
++      !login.empty()) {
++    ScheduleCommand(sessions::CreateAddTabExtraDataCommand(
++        session_tab_helper->session_id(),
++        hydrogen::kSeparateLoginExtraDataKey, login));
++  }
++
+   // The tab being inserted is most likely already registered by
+   // Browser::WebContentsCreated, but just register the UserData again.
+   contents->SetUserData(&kSessionServiceBaseUserDataKey,
+@@ -683,6 +692,14 @@
+     }
+   }
+ 
++  // Hydrogen: which login the tab uses, if not the normal one.
++  if (const std::string login = hydrogen::GetSeparateLogin(tab);
++      !login.empty()) {
++    command_storage_manager()->AppendRebuildCommand(
++        sessions::CreateAddTabExtraDataCommand(
++            session_id, hydrogen::kSeparateLoginExtraDataKey, login));
++  }
++
+   // Record the association between the sessionStorage namespace and the tab.
+   content::SessionStorageNamespaceHandle* session_storage_namespace =
+       tab->GetController().GetDefaultSessionStorageNamespace();
+--- a/chrome/browser/ui/BUILD.gn
++++ b/chrome/browser/ui/BUILD.gn
+@@ -501,6 +501,7 @@
+       ":browser_window_header",
+       ":tab_ui_helper",
+       "//base",
++      "//chrome/browser/hydrogen:separate_login",
+       "//chrome/browser/apps/app_service",
+       "//chrome/browser/contextual_tasks:tab_restore",
+       "//chrome/browser/glic",
+@@ -557,6 +558,7 @@
+     sources = [ "browser_live_tab_context.cc" ]
+     public_deps = [ ":browser_live_tab_context" ]
+     deps = [
++      "//chrome/browser/hydrogen:separate_login",
+       ":browser_commands",
+       ":browser_init_state",
+       ":browser_tab_strip",
+--- a/chrome/browser/ui/browser_live_tab_context.cc
++++ b/chrome/browser/ui/browser_live_tab_context.cc
+@@ -18,6 +18,7 @@
+ #include "chrome/browser/contextual_tasks/contextual_tasks_panel_controller.h"
+ #include "chrome/browser/glic/glic_tab_restore_helper.h"
+ #include "chrome/browser/performance_manager/public/background_tab_loading_policy.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_service_utils.h"
+ #include "chrome/browser/sessions/tab_restore_service_factory.h"
+@@ -216,6 +217,10 @@
+   }
+   extra_data.merge(helium_pins::HeliumPinsTabController::GetSessionExtraData(
+       tab->GetContents()));
++  if (std::string login = hydrogen::GetSeparateLogin(tab->GetContents());
++      !login.empty()) {
++    extra_data[hydrogen::kSeparateLoginExtraDataKey] = std::move(login);
++  }
+ 
+   return extra_data;
+ }
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -8,11 +8,13 @@
+ #include <memory>
+ #include <utility>
+ 
++#include "base/containers/map_util.h"
+ #include "base/containers/span.h"
+ #include "build/build_config.h"
+ #include "chrome/browser/apps/app_service/web_contents_app_id_utils.h"
+ #include "chrome/browser/contextual_tasks/contextual_tasks_tab_restore_data.h"
+ #include "chrome/browser/glic/glic_tab_restore_helper.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/sessions/session_restore.h"
+ #include "chrome/browser/sessions/session_service_base.h"
+@@ -82,6 +84,14 @@
+       WebContents::CreateParams::kNoRendererProcess;
+   create_params.last_active_time_ticks = last_active_time_ticks;
+   create_params.last_active_time = last_active_time;
++  // Hydrogen: a tab with a separate login gets its storage partition back.
++  if (const std::string* const login = base::FindOrNull(
++          extra_data, hydrogen::kSeparateLoginExtraDataKey);
++      login && !navigations.empty()) {
++    create_params.site_instance = hydrogen::SeparateLoginSiteInstance(
++        browser->GetProfile(),
++        navigations[selected_navigation].virtual_url(), *login);
++  }
+   std::unique_ptr<WebContents> web_contents =
+       WebContents::CreateWithSessionStorage(create_params,
+                                             session_storage_namespace_map);
+@@ -313,11 +323,13 @@
+       from_session_restore, is_active_browser, load_policy);
+ }
+ 
+-WebContents* AddDeferredTab(BrowserWindowInterface* browser,
+-                            const GURL& url,
+-                            const std::u16string& title,
+-                            int tab_index,
+-                            bool pin) {
++WebContents* AddDeferredTab(
++    BrowserWindowInterface* browser,
++    const GURL& url,
++    const std::u16string& title,
++    int tab_index,
++    bool pin,
++    const std::map<std::string, std::string>& extra_data) {
+   SerializedNavigationEntry navigation;
+   navigation.set_index(0);
+   navigation.set_virtual_url(url);
+@@ -329,11 +341,44 @@
+       /*last_active_time_ticks=*/base::TimeTicks(),
+       /*last_active_time=*/base::Time(), /*storage_namespace=*/nullptr,
+       /*user_agent_override=*/sessions::SerializedUserAgentOverride(),
+-      /*extra_data=*/{}, /*from_session_restore=*/false,
++      extra_data, /*from_session_restore=*/false,
+       /*is_active_browser=*/std::nullopt,
+       RestoredTabLoadPolicy::kDeferUntilActivation);
+ }
+ 
++void ReplaceWithDeferredTab(
++    BrowserWindowInterface* browser,
++    int tab_index,
++    const GURL& url,
++    const std::map<std::string, std::string>& extra_data) {
++  SerializedNavigationEntry navigation;
++  navigation.set_index(0);
++  navigation.set_virtual_url(url);
++
++  TabStripModel* const tab_strip = browser->tab_strip_model();
++  const bool active = tab_strip->active_index() == tab_index;
++  std::unique_ptr<WebContents> web_contents = CreateRestoredTab(
++      browser, base::span_from_ref(navigation), /*selected_navigation=*/0,
++      /*extension_app_id=*/std::string(), base::TimeTicks(), base::Time(),
++      /*session_storage_namespace=*/nullptr,
++      sessions::SerializedUserAgentOverride(), extra_data,
++      /*initially_hidden=*/!active, /*from_session_restore=*/false);
++  WebContents* const raw_web_contents = web_contents.get();
++  raw_web_contents->Resize(gfx::Rect(
++      BrowserWindow::FromBrowser(browser)->GetContentsSize()));
++  tab_strip->DiscardWebContents(tab_strip->GetWebContentsAt(tab_index),
++                                std::move(web_contents));
++
++  if (active) {
++    raw_web_contents->GetController().LoadIfNecessary();
++  } else if (favicon::ContentFaviconDriver* favicon_driver =
++                 favicon::ContentFaviconDriver::FromWebContents(
++                     raw_web_contents)) {
++    favicon_driver->FetchFavicon(favicon_driver->GetActiveURL(),
++                                 /*is_same_document=*/false);
++  }
++}
++
+ WebContents* ReplaceRestoredTab(
+     BrowserWindowInterface* browser,
+     base::span<const SerializedNavigationEntry> navigations,
+--- a/chrome/browser/ui/browser_tabrestore.h
++++ b/chrome/browser/ui/browser_tabrestore.h
+@@ -73,12 +73,23 @@
+ 
+ // Adds a background tab at tab_index that shows url, with title unless
+ // it's empty, and isn't loaded until it's activated. If pin is true, the tab
+-// is pinned. Returns the WebContents of the tab.
+-content::WebContents* AddDeferredTab(BrowserWindowInterface* browser,
+-                                     const GURL& url,
+-                                     const std::u16string& title,
+-                                     int tab_index,
+-                                     bool pin);
++// is pinned. extra_data is as for AddRestoredTab(). Returns the WebContents of
++// the tab.
++content::WebContents* AddDeferredTab(
++    BrowserWindowInterface* browser,
++    const GURL& url,
++    const std::u16string& title,
++    int tab_index,
++    bool pin,
++    const std::map<std::string, std::string>& extra_data = {});
++
++// Hydrogen: replaces the page of the tab at tab_index with one at url that has
++// no history and loads once the tab is shown. The tab itself stays.
++void ReplaceWithDeferredTab(
++    BrowserWindowInterface* browser,
++    int tab_index,
++    const GURL& url,
++    const std::map<std::string, std::string>& extra_data);
+ 
+ // Replaces the state of the currently selected tab with the session
+ // history restored from the SessionRestore and TabRestoreService systems.
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -47,6 +47,7 @@
+   CommandToggleTabMuted,
+   CommandReturnToPinnedUrl,
+   CommandUseCurrentUrlAsPinnedUrl,
++  CommandToggleSeparateLogin,
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/tab/histograms.xml:TabContextMenuCommand)
+ 
+--- a/content/browser/web_contents/web_contents_impl.cc
++++ b/content/browser/web_contents/web_contents_impl.cc
+@@ -186,6 +186,7 @@
+ #include "content/public/common/widget_type.h"
+ #include "ipc/constants.mojom.h"
+ #include "media/base/media_switches.h"
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "net/base/url_util.h"
+ #include "net/http/http_util.h"
+ #include "net/traffic_annotation/network_traffic_annotation.h"
+@@ -5807,6 +5808,15 @@
+       // as long as they preserve the guest's StoragePartition.
+       site_instance =
+           SiteInstance::CreateForGuest(GetBrowserContext(), partition_config);
++    } else if (partition_config.partition_domain() == "hydrogenlogin" &&
++               net::registry_controlled_domains::SameDomainOrHost(
++                   params.target_url, opener->GetLastCommittedOrigin(),
++                   net::registry_controlled_domains::
++                       INCLUDE_PRIVATE_REGISTRIES)) {
++      // Hydrogen: the same for a separate login and links to its own site. See
++      // chrome/browser/hydrogen/separate_login.h.
++      site_instance = SiteInstance::CreateForFixedStoragePartition(
++          GetBrowserContext(), params.target_url, partition_config);
+     } else {
+       site_instance = SiteInstance::Create(GetBrowserContext());
+     }
+--- a/chrome/browser/ui/navigator/BUILD.gn
++++ b/chrome/browser/ui/navigator/BUILD.gn
+@@ -88,6 +88,7 @@
+ 
+     deps += [
+       "//chrome/browser/apps/app_service",
++      "//chrome/browser/hydrogen:separate_login",
+       "//chrome/browser/apps/link_capturing",
+       "//chrome/browser/ui:browser_init_state",
+       "//chrome/browser/ui:browser_window_header",
+--- a/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -25,6 +25,7 @@
+ #include "chrome/browser/picture_in_picture/picture_in_picture_window_manager.h"
+ #include "chrome/browser/platform_util.h"
+ #include "chrome/browser/prefs/incognito_mode_prefs.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/renderer_host/chrome_navigation_ui_data.h"
+ #include "chrome/browser/tab_contents/tab_util.h"
+@@ -646,6 +647,18 @@
+                     : tab_util::GetSiteInstanceForNewTab(
+                           params.browser->GetProfile(), url);
+ 
++  // Hydrogen: a tab with a separate login opens its own site's links with it.
++  if (!params.opener) {
++    if (scoped_refptr<content::SiteInstance> separate =
++            hydrogen::SeparateLoginSiteInstance(
++                params.browser->GetProfile(), url,
++                hydrogen::SeparateLoginForNewTab(
++                    params.source_contents, params.source_site_instance.get(),
++                    url))) {
++      initial_site_instance_for_new_contents = std::move(separate);
++    }
++  }
++
+   WebContents::CreateParams create_params(
+       params.browser->GetProfile(), initial_site_instance_for_new_contents);
+   create_params.main_frame_name = params.frame_name;
+--- a/chrome/browser/ui/tabs/BUILD.gn
++++ b/chrome/browser/ui/tabs/BUILD.gn
+@@ -558,6 +558,7 @@
+     }
+ 
+     deps = [
++      "//chrome/browser/hydrogen:separate_login",
+       ":tab_group",
+       ":tab_model",
+       ":tab_strip",
+--- a/chrome/browser/ui/tabs/helium_pins_list.cc
++++ b/chrome/browser/ui/tabs/helium_pins_list.cc
+@@ -8,6 +8,7 @@
+ #include <utility>
+ 
+ #include "base/uuid.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ 
+ namespace helium_pins {
+ 
+@@ -53,6 +54,11 @@
+     const std::string* const id = dict->FindString(kIdKey);
+     if (id && !id->empty() && list.Find(*id) == list.end()) {
+       list.pins_.push_back({*id, pin_url});
++      if (const std::string* const login =
++              dict->FindString(hydrogen::kSeparateLoginPinKey)) {
++        list.pins_.back().login = *login;
++      }
++
+       if (const std::string* const split = dict->FindString(kSplitKey)) {
+         Pin& pin = list.pins_.back();
+         pin.split = *split;
+@@ -84,6 +90,10 @@
+   for (const Pin& pin : pins_) {
+     base::DictValue entry =
+         base::DictValue().Set(kUrlKey, pin.url.spec()).Set(kIdKey, pin.id);
++    if (!pin.login.empty()) {
++      entry.Set(hydrogen::kSeparateLoginPinKey, pin.login);
++    }
++
+     if (!pin.split.empty()) {
+       entry.Set(kSplitKey, pin.split);
+       if (pin.split_visual_data.split_layout() ==
+--- a/chrome/browser/ui/tabs/helium_pins_list.h
++++ b/chrome/browser/ui/tabs/helium_pins_list.h
+@@ -25,6 +25,9 @@
+   // The id of the first pin of the split that this pin is part of, if any.
+   std::string split;
+   split_tabs::SplitTabVisualData split_visual_data;
++
++  // Hydrogen: the separate login of the pin's tabs, empty for the normal one.
++  std::string login;
+ };
+ 
+ // Returns a new, unique pin id.
+--- a/chrome/browser/ui/tabs/helium_pins_service.cc
++++ b/chrome/browser/ui/tabs/helium_pins_service.cc
+@@ -15,6 +15,7 @@
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/lifetime/browser_shutdown.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/tab_list/tab_removed_reason.h"
+@@ -251,6 +252,20 @@
+   }
+ }
+ 
++void HeliumPinsService::ToggleSeparateLogin(const std::string& id) {
++  const auto it = pins_.Find(id);
++  if (it == pins_.end()) {
++    return;
++  }
++
++  // The login is named after the pin, so turning it on again finds it.
++  it->login = it->login.empty() ? id : std::string();
++  SavePins();
++  for (BrowserWindowInterface* browser : GetSyncedBrowsers()) {
++    ScheduleReconcile(browser);
++  }
++}
++
+ void HeliumPinsService::OnBrowserCreated(BrowserWindowInterface* browser) {
+   if (!IsSyncedBrowser(browser)) {
+     return;
+@@ -509,7 +524,11 @@
+     }
+ 
+     if (pins_.Find(id) == pins_.end()) {
+-      pins_.insert(pins_.end(), {.id = id, .url = controller->pinned_url()});
++      pins_.insert(pins_.end(),
++                   {.id = id,
++                    .url = controller->pinned_url(),
++                    .login = hydrogen::GetSeparateLogin(
++                        controller->tab().GetContents())});
+     }
+     present.insert(id);
+   }
+@@ -521,8 +540,10 @@
+     }
+ 
+     const GURL url = GetPinnableUrl(controller->tab().GetContents());
++    const std::string login =
++        hydrogen::GetSeparateLogin(controller->tab().GetContents());
+     const auto match = std::ranges::find_if(pins_, [&](const Pin& pin) {
+-      return pin.url == url && !present.contains(pin.id);
++      return pin.url == url && pin.login == login && !present.contains(pin.id);
+     });
+     if (match != pins_.end()) {
+       controller->SetPin(match->id, match->url);
+@@ -817,7 +838,8 @@
+     BrowserWindowInterface* browser,
+     HeliumPinsTabController* controller) {
+   tabs::TabInterface* const tab = &controller->tab();
+-  const Pin pin{CreatePinId(), GetNewPinUrl(tab->GetContents())};
++  Pin pin{CreatePinId(), GetNewPinUrl(tab->GetContents())};
++  pin.login = hydrogen::GetSeparateLogin(tab->GetContents());
+   pins_.insert(pins_.begin() + GetNewPinPosition(browser, tab), pin);
+   controller->SetPin(pin.id, pin.url);
+ 
+@@ -933,8 +955,9 @@
+   for (HeliumPinsTabController* controller : unidentified) {
+     content::WebContents* const contents = controller->tab().GetContents();
+     const GURL url = GetPinnableUrl(contents);
++    const std::string login = hydrogen::GetSeparateLogin(contents);
+     auto match = std::ranges::find_if(pins_, [&](const Pin& pin) {
+-      return pin.url == url && !present.contains(pin.id);
++      return pin.url == url && pin.login == login && !present.contains(pin.id);
+     });
+ 
+     // Pin lists saved before pins had ids kept the page URL of source views,
+@@ -942,7 +965,7 @@
+     // restored tab was matched to yet takes one over.
+     if (match == pins_.end() && GetPageUrl(url) != url) {
+       match = std::ranges::find_if(pins_, [&](const Pin& pin) {
+-        return pin.url == GetPageUrl(url) &&
++        return pin.url == GetPageUrl(url) && pin.login == login &&
+                unclaimed_migrated_pins_.contains(pin.id);
+       });
+       if (match != pins_.end()) {
+@@ -976,9 +999,12 @@
+ 
+   UnpinCopies(std::move(to_unpin));
+ 
+-  // Tabs restored with their window can have an outdated pinned URL.
++  // Tabs restored with their window can have an outdated pinned URL, or the
++  // login the pin had back then.
+   for (const auto& [id, controller] : present) {
+-    UpdateCopyPinnedUrl(controller, pins_.Find(id)->url);
++    const Pin& pin = *pins_.Find(id);
++    UpdateCopyPinnedUrl(controller, pin.url);
++    ApplyLogin(controller, pin);
+   }
+ 
+   // Splits that the pin list no longer has are taken apart first, so that their
+@@ -1200,6 +1226,27 @@
+   return changed;
+ }
+ 
++void HeliumPinsService::ApplyLogin(HeliumPinsTabController* controller,
++                                   const Pin& pin) {
++  content::WebContents* const contents = controller->tab().GetContents();
++  if (hydrogen::GetSeparateLogin(contents) == pin.login) {
++    return;
++  }
++
++  BrowserWindowInterface* const browser =
++      controller->tab().GetBrowserWindowInterface();
++  const int index =
++      browser->GetTabStripModel()->GetIndexOfTab(&controller->tab());
++  // Nothing of the old login's history is taken along.
++  chrome::ReplaceWithDeferredTab(
++      browser, index, pin.url,
++      {{hydrogen::kSeparateLoginExtraDataKey, pin.login}});
++  controller->SetReturnOnActivation(false);
++  // The new page has a session of its own, which needs the pin state again.
++  controller->SetPin(pin.id, pin.url);
++  RequestHibernatedTitle(&controller->tab(), pin.url);
++}
++
+ void HeliumPinsService::InsertHibernatedPin(BrowserWindowInterface* browser,
+                                             int index,
+                                             const Pin& pin) {
+@@ -1217,8 +1264,9 @@
+     }
+   }
+ 
+-  content::WebContents* const contents =
+-      chrome::AddDeferredTab(browser, pin.url, title, index, /*pin=*/true);
++  content::WebContents* const contents = chrome::AddDeferredTab(
++      browser, pin.url, title, index, /*pin=*/true,
++      {{hydrogen::kSeparateLoginExtraDataKey, pin.login}});
+   tabs::TabInterface* const tab = tabs::TabInterface::GetFromContents(contents);
+   HeliumPinsTabController::From(tab)->SetPin(pin.id, pin.url);
+ 
+--- a/chrome/browser/ui/tabs/helium_pins_service.h
++++ b/chrome/browser/ui/tabs/helium_pins_service.h
+@@ -67,6 +67,10 @@
+   // Replaces the URL of the pin id in the pin list and in all its tabs.
+   void SetPinnedUrl(const std::string& id, const GURL& url);
+ 
++  // Hydrogen: gives the pin id a separate login, or the normal one back. Its
++  // tabs in all windows are replaced and load the pinned URL again.
++  void ToggleSeparateLogin(const std::string& id);
++
+  private:
+   // BrowserCollectionObserver:
+   void OnBrowserCreated(BrowserWindowInterface* browser) override;
+@@ -164,6 +168,10 @@
+       BrowserWindowInterface* browser,
+       const std::vector<HeliumPinsTabController*>& restored);
+ 
++  // Hydrogen: replaces the tab of controller if it uses another login than
++  // pin.
++  void ApplyLogin(HeliumPinsTabController* controller, const Pin& pin);
++
+   // Adds a hibernated copy of pin at index of browser.
+   void InsertHibernatedPin(BrowserWindowInterface* browser,
+                            int index,
+--- a/chrome/browser/ui/tabs/helium_pins_util.cc
++++ b/chrome/browser/ui/tabs/helium_pins_util.cc
+@@ -15,6 +15,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/devtools/devtools_window.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/hydrogen/site.h"
+ #include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -543,6 +544,28 @@
+   }
+ }
+ 
++bool CanToggleSeparateLogin(tabs::TabInterface* tab) {
++  HeliumPinsTabController* const controller = GetPersistentPinController(tab);
++  return controller && controller->pinned_url().SchemeIsHTTPOrHTTPS();
++}
++
++bool HasSeparateLogin(tabs::TabInterface* tab) {
++  return tab && !hydrogen::GetSeparateLogin(tab->GetContents()).empty();
++}
++
++void ToggleSeparateLogin(tabs::TabInterface* tab) {
++  if (!CanToggleSeparateLogin(tab)) {
++    return;
++  }
++
++  if (HeliumPinsService* const pins_service =
++          PinnedTabServiceFactory::GetForProfile(
++              tab->GetBrowserWindowInterface()->GetProfile())) {
++    pins_service->ToggleSeparateLogin(
++        GetPersistentPinController(tab)->pin_id());
++  }
++}
++
+ GURL GetPinnableUrlForNavigation(content::NavigationHandle& handle) {
+   const content::NavigationEntry* const entry = handle.GetNavigationEntry();
+   return entry && entry->IsViewSourceMode() ? entry->GetVirtualURL()
+--- a/chrome/browser/ui/tabs/helium_pins_util.h
++++ b/chrome/browser/ui/tabs/helium_pins_util.h
+@@ -113,6 +113,12 @@
+ // would once it's shown, e.g. the view-source: URL of a source view.
+ GURL GetPinnableUrlForNavigation(content::NavigationHandle& handle);
+ 
++// Hydrogen: whether tab is an Essential that can be given a separate login,
++// whether it has one, and switching between that and the normal login.
++bool CanToggleSeparateLogin(tabs::TabInterface* tab);
++bool HasSeparateLogin(tabs::TabInterface* tab);
++void ToggleSeparateLogin(tabs::TabInterface* tab);
++
+ }  // namespace helium_pins
+ 
+ #endif  // CHROME_BROWSER_UI_TABS_HELIUM_PINS_UTIL_H_
+--- a/chrome/browser/ui/tabs/pinned_tab_codec.cc
++++ b/chrome/browser/ui/tabs/pinned_tab_codec.cc
+@@ -11,6 +11,7 @@
+ #include <utility>
+ 
+ #include "base/values.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+@@ -58,6 +59,11 @@
+     }
+ 
+     content::WebContents* web_contents = tab->GetContents();
++    // Hydrogen: this list only keeps URLs, which would reopen a separate login
++    // with the normal one.
++    if (!hydrogen::GetSeparateLogin(web_contents).empty()) {
++      continue;
++    }
+     NavigationEntry* entry =
+         web_contents->GetController().GetLastCommittedEntry();
+     if (entry) {
+@@ -134,6 +140,11 @@
+     if (!serialized_tab.is_dict()) {
+       continue;
+     }
++    // Hydrogen: a URL alone would open with the normal login. The pins service
++    // adds these pins with their own instead.
++    if (serialized_tab.GetDict().contains(hydrogen::kSeparateLoginPinKey)) {
++      continue;
++    }
+     std::optional<StartupTab> tab = DecodeTab(serialized_tab.GetDict());
+     if (tab.has_value()) {
+       results.push_back(tab.value());
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -565,6 +565,11 @@
+                         IDS_TAB_CXMENU_RETURN_TO_PINNED_URL);
+     AddItemWithStringId(TabStripModel::CommandUseCurrentUrlAsPinnedUrl,
+                         IDS_TAB_CXMENU_USE_CURRENT_URL_AS_PINNED_URL);
++    // Hydrogen: not a resource string, which would rebuild most of the browser.
++    AddItem(TabStripModel::CommandToggleSeparateLogin,
++            helium_pins::HasSeparateLogin(context_tab)
++                ? u"Use normal login"
++                : u"Use separate login");
+   }
+ 
+   AddSeparator(ui::NORMAL_SEPARATOR);
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -2967,6 +2967,9 @@
+       return helium_pins::CanUseCurrentUrlAsPinnedUrl(
+           GetTabAtIndex(context_index));
+ 
++    case CommandToggleSeparateLogin:
++      return helium_pins::CanToggleSeparateLogin(GetTabAtIndex(context_index));
++
+     case CommandGoBack:
+       CHECK(delegate()->IsForWebApp(), base::NotFatalUntil::M162);
+       return delegate()->CanGoBack(GetWebContentsAt(context_index));
+@@ -3196,6 +3199,10 @@
+       helium_pins::UseCurrentUrlAsPinnedUrl(GetTabAtIndex(context_index));
+       break;
+ 
++    case CommandToggleSeparateLogin:
++      helium_pins::ToggleSeparateLogin(GetTabAtIndex(context_index));
++      break;
++
+     case CommandToggleTabMuted: {
+       const bool mute = WillContextMenuMuteTabs(context_index);
+       for (int index : GetIndicesForCommand(context_index)) {
+--- a/content/browser/preloading/prerender/prerender_host_registry.cc
++++ b/content/browser/preloading/prerender/prerender_host_registry.cc
+@@ -38,6 +38,7 @@
+ #include "content/browser/renderer_host/frame_tree_node.h"
+ #include "content/browser/renderer_host/navigation_request.h"
+ #include "content/browser/renderer_host/render_frame_host_impl.h"
++#include "content/browser/site_instance_impl.h"
+ #include "content/browser/web_contents/web_contents_impl.h"
+ #include "content/common/frame.mojom.h"
+ #include "content/public/browser/preloading.h"
+@@ -641,6 +642,16 @@
+       return PrerenderHostId();
+     }
+ 
++    // Hydrogen: prerendered pages load in the default storage partition, and
++    // activating one would replace the page of a tab with a partition of its
++    // own, such as a separate login.
++    if (initiator_web_contents.GetSiteInstance()->IsFixedStoragePartition()) {
++      builder.RejectAsNotEligible(
++          attributes,
++          PrerenderFinalStatus::kPreloadingUnsupportedByWebContents);
++      return PrerenderHostId();
++    }
++
+     // Don't prerender on low-end devices.
+     if (!DeviceHasEnoughMemoryForPrerender()) {
+       builder.RejectAsNotEligible(attributes,

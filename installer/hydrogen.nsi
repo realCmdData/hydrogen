@@ -2,15 +2,15 @@
 ; You can use, redistribute, and/or modify this source code under
 ; the terms of the GPL-3.0 license that can be found in the LICENSE file.
 ;
-; NSIS installer script for Helium browser.
-; Wraps setup.exe + helium.7z with a GUI.
+; NSIS installer script for Hydrogen browser.
+; Wraps setup.exe + hydrogen.7z with a GUI.
 ;
 ; Required defines (passed via makensis -D):
-;   VERSION    - Helium version string (e.g., 0.10.4.1)
+;   VERSION    - Version string (e.g., 0.10.4.1)
 ;   ARCH       - Target architecture (x64 or arm64)
 ;   SETUP_EXE  - Path to setup.exe
-;   HELIUM_7Z  - Path to helium.7z
-;   ICON_FILE  - Path to helium .ico file
+;   HYDROGEN_7Z - Path to hydrogen.7z
+;   ICON_FILE  - Path to the .ico file
 ;   OUTPUT_FILE - Output installer .exe path
 ;   LICENSE_FILE - Path to LICENSE file
 
@@ -22,10 +22,9 @@
 !include "FileFunc.nsh"
 
 ; --- Product Information ---
-!define PRODUCT_NAME "Helium"
-!define PRODUCT_PUBLISHER "imput"
-!define PRODUCT_COMPANY_PATH "imput"
-!define PRODUCT_GUID "{FB68A146-637A-48C2-A0C4-1565DE45FEBD}"
+!define PRODUCT_NAME "Hydrogen"
+!define PRODUCT_PUBLISHER "Hydrogen"
+!define PRODUCT_GUID "{10B6E2CC-DC45-4D2C-BAD6-D4D4C319E812}"
 
 ; --- Installer Configuration ---
 Name "${PRODUCT_NAME} ${VERSION}"
@@ -69,7 +68,7 @@ Page custom InstallTypePage InstallTypePageLeave
 !define MUI_FINISHPAGE_TEXT "${PRODUCT_NAME} has been successfully installed on your computer.$\r$\n$\r$\nClick Finish to close Setup."
 !define MUI_FINISHPAGE_RUN
 !define MUI_FINISHPAGE_RUN_TEXT "Launch ${PRODUCT_NAME}"
-!define MUI_FINISHPAGE_RUN_FUNCTION LaunchHelium
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchHydrogen
 !insertmacro MUI_PAGE_FINISH
 
 ; --- Language ---
@@ -167,7 +166,7 @@ Function .onInit
 
   ; Check for existing system-wide installation
   StrCpy $SystemInstallExists "0"
-  ${If} ${FileExists} "$PROGRAMFILES64\${PRODUCT_COMPANY_PATH}\${PRODUCT_NAME}\Application\chrome.exe"
+  ${If} ${FileExists} "$PROGRAMFILES64\${PRODUCT_NAME}\Application\chrome.exe"
     StrCpy $SystemInstallExists "1"
     StrCpy $InstallType "system"
   ${EndIf}
@@ -200,13 +199,13 @@ Section "Install" SecInstall
   StrCpy $InstallFailed ""
 
   ; Extract setup files to temp directory
-  SetOutPath "$TEMP\helium_install"
+  SetOutPath "$TEMP\hydrogen_install"
   DetailPrint "Extracting installation files..."
   File "${SETUP_EXE}"
-  File /oname=helium.7z "${HELIUM_7Z}"
+  File /oname=hydrogen.7z "${HYDROGEN_7Z}"
 
   ; Build setup.exe command line
-  StrCpy $0 '"$TEMP\helium_install\setup.exe" --install-archive="$TEMP\helium_install\helium.7z" --do-not-launch-chrome'
+  StrCpy $0 '"$TEMP\hydrogen_install\setup.exe" --install-archive="$TEMP\hydrogen_install\hydrogen.7z" --do-not-launch-chrome'
 
   ${If} $InstallType == "system"
     StrCpy $0 '$0 --system-level'
@@ -311,9 +310,9 @@ Section "Install" SecInstall
 
   ; Clean up extracted files
   DetailPrint "Cleaning up..."
-  Delete "$TEMP\helium_install\setup.exe"
-  Delete "$TEMP\helium_install\helium.7z"
-  RMDir "$TEMP\helium_install"
+  Delete "$TEMP\hydrogen_install\setup.exe"
+  Delete "$TEMP\hydrogen_install\hydrogen.7z"
+  RMDir "$TEMP\hydrogen_install"
 
   ; Abort if installation failed (prevents finish page from showing success)
   ${If} $InstallFailed == "1"
@@ -325,10 +324,10 @@ SectionEnd
 ; Finish Page - Launch Function
 ; =============================================================================
 
-Function LaunchHelium
+Function LaunchHydrogen
   ${If} $InstallType == "system"
-    Exec '"$PROGRAMFILES64\${PRODUCT_COMPANY_PATH}\${PRODUCT_NAME}\Application\chrome.exe"'
+    Exec '"$PROGRAMFILES64\${PRODUCT_NAME}\Application\chrome.exe"'
   ${Else}
-    Exec '"$LOCALAPPDATA\${PRODUCT_COMPANY_PATH}\${PRODUCT_NAME}\Application\chrome.exe"'
+    Exec '"$LOCALAPPDATA\${PRODUCT_NAME}\Application\chrome.exe"'
   ${EndIf}
 FunctionEnd

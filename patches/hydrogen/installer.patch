@@ -1,0 +1,105 @@
+--- a/components/helium_services/helium_services_helpers.cc
++++ b/components/helium_services/helium_services_helpers.cc
+@@ -28,12 +28,14 @@
+ #endif
+ 
+ #if defined(UPDATES_SUPPORTED)
+-constexpr std::string_view kUpdateBaseUrl = "https://updates.helium.computer/";
++// Hydrogen: the updates are assets of its own releases, which have no folders.
++constexpr std::string_view kUpdateBaseUrl =
++    "https://github.com/realCmdData/hydrogen/releases/latest/download/";
+ constexpr const char kUpdatePath[] =
+ #if BUILDFLAG(IS_MAC)
+     "mac/appcast-" CPU_ARCH_STR ".xml";
+ #elif BUILDFLAG(IS_WIN)
+-    "win/appcast.xml";
++    "appcast.xml";
+ #endif
+ 
+ // Duplicated from helium_flag_choices.h to avoid importing it.
+--- a/chrome/browser/win/winsparkle_glue.cc
++++ b/chrome/browser/win/winsparkle_glue.cc
+@@ -477,7 +477,7 @@
+ 
+       const std::wstring version =
+           base::UTF8ToWide(std::string(version_info::GetHeliumVersionNumber()));
+-      win_sparkle_set_app_details(L"Helium", L"Helium", version.c_str());
++      win_sparkle_set_app_details(L"Hydrogen", L"Hydrogen", version.c_str());
+       win_sparkle_set_eddsa_public_key(BUILDFLAG(WINSPARKLE_ED_KEY));
+       RegisterWinSparkleCallbacks();
+       win_sparkle_set_update_check_interval(
+--- a/chrome/installer/mini_installer/BUILD.gn
++++ b/chrome/installer/mini_installer/BUILD.gn
+@@ -159,8 +159,8 @@
+   ]
+ 
+   outputs = [
+-    "$root_out_dir/helium.7z",
+-    "$root_out_dir/helium.packed.7z",
++    "$root_out_dir/hydrogen.7z",
++    "$root_out_dir/hydrogen.packed.7z",
+     "$root_out_dir/setup.ex_",
+     packed_files_rc_file,
+   ]
+--- a/chrome/installer/mini_installer/mini_installer_constants.cc
++++ b/chrome/installer/mini_installer/mini_installer_constants.cc
+@@ -12,7 +12,7 @@
+ // The target name of the installer extracted from resources.
+ const wchar_t kSetupExe[] = L"setup.exe";
+ // The prefix of the chrome archive resource.
+-const wchar_t kChromeArchivePrefix[] = L"helium";
++const wchar_t kChromeArchivePrefix[] = L"hydrogen";
+ // The prefix of the installer resource.
+ const wchar_t kSetupPrefix[] = L"setup";
+ 
+--- a/chrome/installer/setup/setup_constants.cc
++++ b/chrome/installer/setup/setup_constants.cc
+@@ -7,14 +7,14 @@
+ namespace installer {
+ 
+ // Elements that make up install paths.
+-const wchar_t kChromeArchive[] = L"helium.7z";
+-const wchar_t kChromeCompressedArchive[] = L"helium.packed.7z";
++const wchar_t kChromeArchive[] = L"hydrogen.7z";
++const wchar_t kChromeCompressedArchive[] = L"hydrogen.packed.7z";
+ const char kVisualElements[] = "VisualElements";
+ const wchar_t kVisualElementsManifest[] = L"chrome.VisualElementsManifest.xml";
+ 
+ // Sub directory of install source package under install temporary directory.
+ const wchar_t kInstallSourceDir[] = L"source";
+-const wchar_t kInstallSourceChromeDir[] = L"Helium-bin";
++const wchar_t kInstallSourceChromeDir[] = L"Hydrogen-bin";
+ 
+ const wchar_t kMediaPlayerRegPath[] =
+     L"Software\\Microsoft\\MediaPlayer\\ShimInclusionList";
+--- a/chrome/installer/util/logging_installer.cc
++++ b/chrome/installer/util/logging_installer.cc
+@@ -126,7 +126,7 @@
+ #if BUILDFLAG(GOOGLE_CHROME_BRANDING)
+       FILE_PATH_LITERAL("chrome_installer.log");
+ #else  // BUILDFLAG(CHROMIUM_BRANDING)
+-      FILE_PATH_LITERAL("helium_installer.log");
++      FILE_PATH_LITERAL("hydrogen_installer.log");
+ #endif
+ 
+   // Fallback to current directory if getting the secure or temp directory
+--- a/chrome/tools/build/win/create_installer_archive.py
++++ b/chrome/tools/build/win/create_installer_archive.py
+@@ -25,7 +25,7 @@
+ # suffix to uncompressed full archive file, appended to options.output_name
+ ARCHIVE_SUFFIX = ".7z"
+ BSDIFF_EXEC = "bsdiff.exe"
+-CHROME_DIR = "Helium-bin"
++CHROME_DIR = "Hydrogen-bin"
+ CHROME_PATCH_FILE_SUFFIX = "_patch"  # prefixed by options.output_name
+ 
+ # compressed full archive suffix, will be prefixed by options.output_name
+@@ -892,7 +892,7 @@
+     parser.add_option(
+         '-n',
+         '--output_name',
+-        default='helium',
++        default='hydrogen',
+         help='Name used to prefix names of generated archives.',
+     )
+     parser.add_option(

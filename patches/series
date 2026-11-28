@@ -37,3 +37,7 @@ hydrogen/pins.patch
 hydrogen/features.patch
 hydrogen/settings.patch
 hydrogen/badges.patch
+hydrogen/logins.patch
+hydrogen/commandbar.patch
+hydrogen/palettes.patch
+hydrogen/installer.patch

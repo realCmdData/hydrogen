@@ -20,7 +20,7 @@ from . import HELIUM_REPO, ROOT_DIR, SOURCE_TREE
 _ICON_PATH = SOURCE_TREE / 'chrome' / 'app' / 'theme' / 'chromium' / 'win' / 'chromium.ico'
 _PORTABLE_EXCLUSIONS = {Path(name) for name in (
     'mini_installer.exe', 'mini_installer_exe_version.rc', 'setup.exe',
-    'helium.packed.7z')}
+    'hydrogen.packed.7z')}
 
 
 def get_target_cpu(build_outputs):
@@ -45,11 +45,11 @@ def _build_nsis_installer(version, arch, build_outputs, output_file):
         f'-DVERSION={version}',
         f'-DARCH={arch}',
         f'-DSETUP_EXE={build_outputs / "setup.exe"}',
-        f'-DHELIUM_7Z={build_outputs / "helium.packed.7z"}',
+        f'-DHYDROGEN_7Z={build_outputs / "hydrogen.packed.7z"}',
         f'-DICON_FILE={_ICON_PATH}',
         f'-DOUTPUT_FILE={output_file}',
         f'-DLICENSE_FILE={ROOT_DIR / "LICENSE"}',
-        str(ROOT_DIR / 'installer' / 'helium.nsi'),
+        str(ROOT_DIR / 'installer' / 'hydrogen.nsi'),
     ]
 
     subprocess.run(cmd, check=True)
@@ -67,10 +67,10 @@ def create_packages(build_outputs, output_dir, cpu_arch='64bit', *, installer_in
 
     target_cpu = get_target_cpu(installer_inputs)
 
-    installer_output = output_dir / f'helium_{version}_{target_cpu}-installer.exe'
+    installer_output = output_dir / f'hydrogen_{version}_{target_cpu}-installer.exe'
     _build_nsis_installer(version, target_cpu, installer_inputs, installer_output)
 
-    mini_installer_output = output_dir / f'helium_{version}_{target_cpu}-mini-installer.exe'
+    mini_installer_output = output_dir / f'hydrogen_{version}_{target_cpu}-mini-installer.exe'
     shutil.copy2(installer_inputs / 'mini_installer.exe', mini_installer_output)
 
     timestamp = None
@@ -80,7 +80,7 @@ def create_packages(build_outputs, output_dir, cpu_arch='64bit', *, installer_in
     except FileNotFoundError:
         pass
 
-    output = output_dir / f'helium_{version}_{target_cpu}-windows.zip'
+    output = output_dir / f'hydrogen_{version}_{target_cpu}-windows.zip'
 
     filescfg.create_archive(
         portable_files(build_outputs, cpu_arch), tuple(), build_outputs, output, timestamp)
