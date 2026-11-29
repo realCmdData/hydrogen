@@ -88,6 +88,9 @@ start r7 '{}' "--hydrogen-wallpaper=$(cygpath -w "$STRIPES")" about:blank; timeo
 echo "== accessibility: motion, transparency, contrast, right-to-left, names, Copy URL"
 SHOTS="$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uitest"
 a11y() { mode=$1; url=$2; shift 2; start "a-$mode" '{}' "$@" "$url"; timeout 90 python access.py "$PID" "$(port "a-$mode")" "$mode" "$(cygpath -w "$SHOTS")" || status=1; }
+echo "== home screen fixes"
+IMG=$(python -c "import base64,io;from PIL import Image;b=io.BytesIO();Image.new('RGB',(32,32),(200,30,30)).save(b,'JPEG');print('data:image/jpeg;base64,'+base64.b64encode(b.getvalue()).decode())")
+start r21 "{\"hydrogen\":{\"home\":{\"clock\":1,\"background\":2,\"background_image\":\"$IMG\"}}}" chrome://newtab/; timeout 60 node polish.mjs "$(port r21)" || status=1; stop
 BG=http://shop.test:8765/bg.html
 a11y reduced $BG --force-prefers-reduced-motion; stop
 a11y glass $BG; stop
