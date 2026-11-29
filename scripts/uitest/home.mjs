@@ -45,7 +45,34 @@ for (let i = 0; i < 30 && !answer.includes('Answer to: daily news'); i++) {
   await ext(`await chrome.tabs.remove((await chrome.tabs.query({active: true, currentWindow: true}))[0].id)`);
 }
 check('the daily answer shows on the New Tab page', answer.includes('Answer to: daily news'), answer);
+// Assistant pages don't take a question in a hidden tab, so its tab renders as
+// if showing.
+check('the daily question was asked in a tab rendered as visible',
+      answer.includes('daily news (visible)'), answer);
 const left = await titles();
 check('the tab that asked was closed', !left.some((t) => t.startsWith('SENT daily news')), left);
+
+// The assistant buttons show logos, and the cog opens Settings > Appearance.
+await ext(`await chrome.tabs.create({url: 'chrome://newtab/'})`);
+await sleep(2000);
+const home = await c.open((t) => t.type === 'page' && /^(chrome|hydrogen):\/\/new-?tab/.test(t.url));
+const logos = await home.evaluate(`(async () => {
+  const app = document.querySelector('ntp-app').shadowRoot;
+  const urls = [...app.querySelectorAll('.hydrogen-assistant-logo')].map((e) =>
+      getComputedStyle(e).getPropertyValue('--hydrogen-logo').match(/url\\("?([^")]*)"?\\)/)?.[1]);
+  const loads = (url) => new Promise((done) => {
+    const image = new Image();
+    image.onload = () => done(true);
+    image.onerror = () => done(false);
+    image.src = url;
+  });
+  return {urls, loaded: (await Promise.all(urls.map(loads))).filter(Boolean).length};
+})()`);
+check('each assistant button has a logo that loads',
+      logos.urls.length > 0 && logos.loaded === logos.urls.length, logos);
+await home.evaluate(`document.querySelector('ntp-app').shadowRoot.querySelector('#hydrogenSettings').click()`);
+await sleep(2500);
+const pages = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).map((t) => t.url);
+check('the cog opens Settings > Appearance', pages.some((u) => /\/\/settings\/appearance/.test(u)), pages);
 
 process.exit(failures ? 1 : 0);

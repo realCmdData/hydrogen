@@ -68,7 +68,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                       ' document.title = "SENT " + text;'
                       ' const answer = document.createElement("div");'
                       ' answer.setAttribute("data-message-author-role", "assistant");'
-                      ' answer.textContent = "Answer to: " + text;'
+                      ' answer.textContent = "Answer to: " + text +'
+                      ' " (" + document.visibilityState + ")";'
                       ' document.body.append(answer); });</script>')
             return self.page('Assistant', '<textarea id=box style="width:600px;height:80px">'
                              f'{html.escape(prefill)}</textarea>' + script)
