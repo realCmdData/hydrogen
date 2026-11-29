@@ -1,0 +1,643 @@
+--- a/components/url_formatter/url_fixer.cc
++++ b/components/url_formatter/url_fixer.cc
+@@ -40,7 +40,7 @@ namespace {
+ 
+ // Hardcode these constants to avoid dependences on //chrome and //content.
+ const char kChromeUIScheme[] = "chrome";
+-const char kHeliumUIScheme[] = "helium";
++const char kHeliumUIScheme[] = "hydrogen";
+ const char kDevToolsScheme[] = "devtools";
+ const char kChromeUIDefaultHost[] = "version";
+ const char kViewSourceScheme[] = "view-source";
+--- a/chrome/browser/hydrogen/tint_controller.cc
++++ b/chrome/browser/hydrogen/tint_controller.cc
+@@ -34,8 +34,8 @@ namespace hydrogen {
+ namespace {
+ 
+ constexpr base::TimeDelta kCrossFade = base::Milliseconds(300);
+-// How much of the page's colour each TintStrength mixes in.
+-constexpr std::array<float, 4> kAmounts = {0.0f, 0.14f, 0.24f, 0.36f};
++// How much of the page's colour the strongest setting mixes in.
++constexpr float kMaxAmount = 0.6f;
+ // Colours with less chroma than this don't tint.
+ constexpr float kMinTintChroma = 0.02f;
+ 
+@@ -71,14 +71,27 @@ std::optional<SkColor> FaviconColor(cont
+   return DominantColor(pixels);
+ }
+ 
++void RepaintTree(views::View* view) {
++  view->SchedulePaint();
++  for (views::View* child : view->children()) {
++    RepaintTree(child);
++  }
++}
++
+ }  // namespace
+ 
+ TintController::TintController(BrowserView& browser_view)
+     : browser_view_(browser_view),
+       animation_(kCrossFade, gfx::LinearAnimation::kDefaultFrameRate, this) {
+   prefs_.Init(browser_view.GetProfile()->GetPrefs());
+-  prefs_.Add(kTintStrengthPref, base::BindRepeating(&TintController::Update,
+-                                                    base::Unretained(this)));
++  prefs_.Add(kTintAmountPref,
++             base::BindRepeating(
++                 [](TintController* controller) {
++                   controller->Update();
++                   // Tabs are shaded after their favicons with this amount.
++                   RepaintTree(&*controller->browser_view_);
++                 },
++                 base::Unretained(this)));
+   for (const char* pref : {kPalettePref, kCustomColorsPref}) {
+     prefs_.Add(pref, base::BindRepeating(&TintController::OnPaletteChanged,
+                                          base::Unretained(this)));
+@@ -155,15 +168,15 @@ std::optional<SkColor> TintController::P
+ 
+ void TintController::Update() {
+   const int strength = std::clamp(
+-      browser_view_->GetProfile()->GetPrefs()->GetInteger(kTintStrengthPref), 0,
+-      static_cast<int>(kAmounts.size()) - 1);
++      browser_view_->GetProfile()->GetPrefs()->GetInteger(kTintAmountPref), 0,
++      100);
+   const std::optional<SkColor> page = PageColor();
+ 
+   SkColor target = SkColorSetA(target_, 0);
+   if (page && strength > 0) {
+     target = SkColorSetA(
+         SoftenForTint(*page),
+-        base::ClampRound<SkAlpha>(kAmounts[strength] * 0xFF));
++        base::ClampRound<SkAlpha>(kMaxAmount * strength / 100 * 0xFF));
+   }
+   if (target == target_) {
+     return;
+--- a/chrome/browser/ui/browser_ui_prefs.cc
++++ b/chrome/browser/ui/browser_ui_prefs.cc
+@@ -147,7 +147,8 @@ void RegisterBrowserUserPrefs(user_prefs
+                                 BUILDFLAG(IS_WIN));
+   hydrogen::RegisterProfilePrefs(registry);
+ 
+-  registry->RegisterBooleanPref(prefs::kHeliumCenteredLocationBar, false);
++  // Hydrogen: the address bar sits in the middle of the toolbar.
++  registry->RegisterBooleanPref(prefs::kHeliumCenteredLocationBar, true);
+ 
+   registry->RegisterBooleanPref(prefs::kHeliumMinimalLocationBar, false);
+ 
+--- a/content/public/common/url_constants.h
++++ b/content/public/common/url_constants.h
+@@ -19,7 +19,8 @@ namespace content {
+ inline constexpr char kChromeDevToolsScheme[] = "devtools";
+ inline constexpr char kChromeErrorScheme[] = "chrome-error";
+ inline constexpr char kChromeUIScheme[] = "chrome";  // Used for WebUIs.
+-inline constexpr char kHeliumUIScheme[] = "helium";  // also used for webuis :3
++// Hydrogen: its own name for the browser pages, also used for web UIs.
++inline constexpr char kHeliumUIScheme[] = "hydrogen";
+ inline constexpr char kChromeNativeScheme[] = "chrome-native";
+ inline constexpr char kChromeUIUntrustedScheme[] = "chrome-untrusted";
+ inline constexpr char kViewSourceScheme[] = "view-source";
+--- a/chrome/browser/resources/tab_search/tab_search_item.ts
++++ b/chrome/browser/resources/tab_search/tab_search_item.ts
+@@ -216,8 +216,8 @@ export class TabSearchItemElement extend
+ 
+     // Show chrome:// if it's a chrome internal url
+     const protocol = new URL(normalizeURL(data.tab.url)).protocol;
+-    if (protocol === 'chrome:' || protocol === 'helium:') {
+-      this.$.secondaryTextInner.prepend(document.createTextNode('helium://'));
++    if (protocol === 'chrome:' || protocol === 'hydrogen:') {
++      this.$.secondaryTextInner.prepend(document.createTextNode('hydrogen://'));
+     }
+   }
+ 
+--- a/chrome/browser/ui/tabs/helium_pins_util.cc
++++ b/chrome/browser/ui/tabs/helium_pins_util.cc
+@@ -15,6 +15,8 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/devtools/devtools_window.h"
++#include "chrome/browser/hydrogen/prefs.h"
++#include "components/prefs/scoped_user_pref_update.h"
+ #include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/hydrogen/site.h"
+ #include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
+@@ -554,6 +556,41 @@ bool IsListPin(tabs::TabInterface* tab)
+   return controller && controller->list_pin();
+ }
+ 
++int GetTileSize(const tabs::TabInterface* tab) {
++  auto* const mutable_tab = const_cast<tabs::TabInterface*>(tab);
++  HeliumPinsTabController* const controller =
++      mutable_tab && mutable_tab->IsPinned()
++          ? GetPersistentPinController(mutable_tab)
++          : nullptr;
++  if (!controller || controller->list_pin()) {
++    return 1;
++  }
++  const std::optional<int> size =
++      mutable_tab->GetBrowserWindowInterface()
++          ->GetProfile()
++          ->GetPrefs()
++          ->GetDict(hydrogen::kTileSizesPref)
++          .FindInt(controller->pin_id());
++  return std::clamp(size.value_or(1), 1, kMaxTileSize);
++}
++
++void SetTileSize(tabs::TabInterface* tab, int size) {
++  HeliumPinsTabController* const controller =
++      tab && tab->IsPinned() ? GetPersistentPinController(tab) : nullptr;
++  if (!controller || controller->list_pin()) {
++    return;
++  }
++  ScopedDictPrefUpdate update(
++      tab->GetBrowserWindowInterface()->GetProfile()->GetPrefs(),
++      hydrogen::kTileSizesPref);
++  size = std::clamp(size, 1, kMaxTileSize);
++  if (size == 1) {
++    update->Remove(controller->pin_id());
++  } else {
++    update->Set(controller->pin_id(), size);
++  }
++}
++
+ bool CanTogglePinList(tabs::TabInterface* tab) {
+   if (!tab || tab->GetSplit() ||
+       !HasPersistentPins(tab->GetBrowserWindowInterface())) {
+--- a/chrome/browser/ui/tabs/helium_pins_util.h
++++ b/chrome/browser/ui/tabs/helium_pins_util.h
+@@ -117,6 +117,12 @@ GURL GetPinnableUrlForNavigation(content
+ // there or back to the tiles (tabs that aren't pinned yet are pinned to the
+ // list); and doing so.
+ bool IsListPin(tabs::TabInterface* tab);
++
++// Hydrogen: how many grid cells a side an Essential's tile takes, 1 to
++// kMaxTileSize, and changing it (kept per pin, in all windows).
++inline constexpr int kMaxTileSize = 3;
++int GetTileSize(const tabs::TabInterface* tab);
++void SetTileSize(tabs::TabInterface* tab, int size);
+ bool CanTogglePinList(tabs::TabInterface* tab);
+ void TogglePinList(tabs::TabInterface* tab);
+ 
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -934,8 +934,9 @@ void LocationBarView::Layout(PassKey) {
+         leading_intra_padding, icon_left, location_icon_view_);
+   } else if (!ShouldChipOverrideLocationIcon()) {
+     location_icon_view_->SetVisible(true);
++    // Hydrogen: the site settings button stands apart from the address.
+     leading_decorations.AddDecoration(vertical_padding, location_height, false,
+-                                      0, leading_intra_padding, icon_left,
++                                      0, leading_intra_padding + 6, icon_left,
+                                       location_icon_view_);
+   } else {
+     location_icon_view_->SetVisible(false);
+@@ -1474,7 +1475,11 @@ void LocationBarView::RefreshBackground(
+                              ui::NativeTheme::PreferredContrast::kMore;
+ 
+   const auto* const color_provider = GetColorProvider();
+-  SkColor normal = color_provider->GetColor(kColorLocationBarBackground);
++  // Hydrogen: at rest the address lies on the toolbar itself; the field shows
++  // on hover and while typing.
++  SkColor normal = high_contrast
++                       ? color_provider->GetColor(kColorLocationBarBackground)
++                       : SK_ColorTRANSPARENT;
+   SkColor hovered =
+       color_provider->GetColor(kColorLocationBarBackgroundHovered);
+ 
+--- a/chrome/browser/ui/views/location_bar/location_icon_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_icon_view.cc
+@@ -344,7 +344,12 @@ void LocationIconView::UpdateBackground(
+           is_text_dangerous ? kColorOmniboxSecurityChipDangerousBackground
+                             : kColorOmniboxIconBackground);
+ 
+-  SetBackgroundColor(GetColorProvider()->GetColor(id));
++  // Hydrogen: the site settings are a button of their own beside the address,
++  // which lies on the toolbar.
++  SetBackgroundColor(
++      id == kColorOmniboxIconBackground
++          ? SkColorSetA(GetColorProvider()->GetColor(kColorOmniboxText), 0x1C)
++          : GetColorProvider()->GetColor(id));
+ 
+   if (is_text_dangerous) {
+     ConfigureInkDropForRefresh2023(this, kColorOmniboxSecurityChipInkDropHover,
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -100,6 +100,8 @@ source_set("impl") {
+     "//base:i18n",
+     "//cc/paint",
+     "//chrome/app/theme:theme_resources",
++    "//chrome/browser/hydrogen:color_math",
++    "//chrome/browser/hydrogen:prefs",
+     "//chrome/browser/ui/helium:helium_layout_state_controller",
+     "//chrome/browser/ui/views/helium:native_frame_materials",
+     "//chrome/browser:primitives",
+--- a/chrome/browser/ui/views/tabs/common/helium_pinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/helium_pinned_tab_container_view_vertical_layout.cc
+@@ -10,10 +10,12 @@
+ 
+ #include "base/numerics/safe_conversions.h"
+ #include "chrome/browser/ui/layout_constants.h"
++#include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/tabs/vertical_tab_strip_state_controller.h"
+ #include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
+ #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
++#include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -91,6 +93,22 @@ PinnedTabContainerViewVerticalLayout::Ca
+   for (const views::View* child : children) {
+     total_slots += get_slots(child);
+   }
++  // Hydrogen: an Essential may be a larger tile, several cells a side. With
++  // any such tile, the tiles are packed into a grid as wide as the container,
++  // each in the first place it fits, in order.
++  const auto get_tile_size = [&is_row](const views::View* child) {
++    const TabView* const tab = views::AsViewClass<TabView>(child);
++    return tab && !is_row(child)
++               ? helium_pins::GetTileSize(tab->GetTabInterface())
++               : 1;
++  };
++  const bool sized_tiles =
++      collapse_state == tabs::VerticalTabStripCollapseState::kExpanded &&
++      std::ranges::any_of(children, [&](const views::View* child) {
++        return get_tile_size(child) > 1;
++      });
++  // Which cells of each row of the grid are taken.
++  std::vector<std::vector<bool>> grid;
+   // At least one, for a container of rows only.
+   total_slots = std::max(total_slots, 1);
+ 
+@@ -119,7 +137,8 @@ PinnedTabContainerViewVerticalLayout::Ca
+                  1);
+       const int num_rows =
+           (total_slots + max_slots_per_row - 1) / max_slots_per_row;
+-      slots_per_row = (total_slots + num_rows - 1) / num_rows;
++      slots_per_row = sized_tiles ? max_slots_per_row
++                                  : (total_slots + num_rows - 1) / num_rows;
+ 
+       // Splits can't be broken across rows, so widen the rows until the pins
+       // fit on as many rows as planned.
+@@ -200,8 +219,60 @@ PinnedTabContainerViewVerticalLayout::Ca
+       continue;
+     }
+ 
+-    // Start a new row if the child doesn't fit on this one.
+     const bool takes_space = !drag_data || !drag_data->should_float;
++
++    if (sized_tiles && row_width) {
++      const int cell_height =
++          GetLayoutConstant(LayoutConstant::kVerticalTabPinnedHeight);
++      const int span = std::min(get_tile_size(child), slots_per_row);
++      // A split is two cells wide and one high.
++      const int columns = std::max(span, std::min(slots, slots_per_row));
++      const auto fits = [&](size_t row, int column) {
++        for (size_t r = row; r < row + span; ++r) {
++          for (int c = column; c < column + columns; ++c) {
++            if (r < grid.size() && grid[r][c]) {
++              return false;
++            }
++          }
++        }
++        return true;
++      };
++      size_t row = 0;
++      int column = 0;
++      while (!fits(row, column)) {
++        if (++column + columns > slots_per_row) {
++          column = 0;
++          ++row;
++        }
++      }
++      if (takes_space) {
++        grid.resize(std::max(grid.size(), row + span),
++                    std::vector<bool>(slots_per_row, false));
++        for (size_t r = row; r < row + span; ++r) {
++          for (int c = column; c < column + columns; ++c) {
++            grid[r][c] = true;
++          }
++        }
++      }
++      gfx::Rect bounds(
++          get_slot_x(column),
++          insets.top() + static_cast<int>(row) *
++                             (cell_height + PinnedTabContainerView::kTabPadding),
++          get_slot_x(column + columns) - PinnedTabContainerView::kTabPadding -
++              get_slot_x(column),
++          span * cell_height + (span - 1) * PinnedTabContainerView::kTabPadding);
++      if (takes_space) {
++        total_width = std::max(total_width, bounds.right());
++        total_height = std::max(total_height, bounds.bottom());
++      }
++      if (drag_data) {
++        bounds.set_origin(gfx::PointAtOffsetFromOrigin(drag_data->offset));
++      }
++      layouts.child_layouts.emplace_back(child, true, bounds);
++      continue;
++    }
++
++    // Start a new row if the child doesn't fit on this one.
+     if (takes_space && row_slots > 0 && row_slots + slots > slots_per_row) {
+       y = total_height + PinnedTabContainerView::kTabPadding;
+       row_slots = 0;
+--- a/chrome/browser/ui/views/tabs/common/tab_group_header_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_header_view.cc
+@@ -632,8 +632,10 @@ SkColor TabGroupHeaderView::GetBackgroun
+     }
+     return normal_bg;
+   }
+-  return GetColorProvider()->GetColor(
++  const SkColor color = GetColorProvider()->GetColor(
+       GetTabGroupTabStripColorId(tab_group_visual_data_.color(), frame_active));
++  // Hydrogen: in the sidebar a group's colour is a light tint, not a fill.
++  return editor_bubble_button_ ? SkColorSetA(color, 0x38) : color;
+ }
+ 
+ SkColor TabGroupHeaderView::GetForegroundColor() const {
+@@ -646,6 +648,12 @@ SkColor TabGroupHeaderView::GetForegroun
+         frame_active ? ui::kColorSysOnSurfacePrimary
+                      : ui::kColorSysOnSurfacePrimaryInactive);
+   }
++  if (editor_bubble_button_) {
++    const bool frame_active = GetWidget() && GetWidget()->ShouldPaintAsActive();
++    return GetColorProvider()->GetColor(
++        frame_active ? ui::kColorSysOnSurface
++                     : ui::kColorSysOnSurfaceSubtle);
++  }
+   return color_utils::GetColorWithMaxContrast(GetBackgroundColor());
+ }
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_group_line_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_group_line_view.cc
+@@ -58,7 +58,8 @@ void TabGroupLineView::OnPaint(gfx::Canv
+           tab_group_view_->GetWidget()->ShouldPaintAsActive()));
+ 
+   if (tab_group_view_->orientation() == TabStripOrientation::kVertical) {
+-    PaintVertical(canvas, color);
++    // Hydrogen: a quieter line, like the group's header.
++    PaintVertical(canvas, SkColorSetA(color, 0x80));
+   } else {
+     PaintHorizontal(canvas, color);
+   }
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -17,7 +17,13 @@
+ #include "chrome/browser/glic/browser_ui/tab_underline_controller.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
+ #include "chrome/browser/glic/public/glic_enabling.h"
++#include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/title_badge.h"
++#include "chrome/browser/profiles/profile.h"
++#include "base/i18n/rtl.h"
++#include "base/numerics/safe_conversions.h"
++#include "ui/base/cursor/cursor.h"
++#include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -649,9 +655,35 @@ bool TabView::OnKeyReleased(const ui::Ke
+   return false;
+ }
+ 
++bool TabView::IsOnResizeCorner(const gfx::Point& point) const {
++  constexpr int kCorner = 12;
++  return IsTile() && !collapsed_ && !split_ &&
++         GetMirroredXInView(point.x()) >= width() - kCorner &&
++         point.y() >= height() - kCorner;
++}
++
++ui::Cursor TabView::GetCursor(const ui::MouseEvent& event) {
++  if (resize_press_ || IsOnResizeCorner(event.location())) {
++    return base::i18n::IsRTL() ? ui::mojom::CursorType::kSouthWestResize
++                               : ui::mojom::CursorType::kSouthEastResize;
++  }
++  return views::View::GetCursor(event);
++}
++
+ bool TabView::OnMousePressed(const ui::MouseEvent& event) {
+   CHECK(collection_node_);
+ 
++  // Hydrogen: the bottom corner of a tile resizes it.
++  resize_press_.reset();
++  if (event.IsOnlyLeftMouseButton() && IsOnResizeCorner(event.location())) {
++    resize_press_ = event.root_location();
++    resize_from_ = helium_pins::GetTileSize(GetTabInterface());
++    constexpr int kPadding = 2;  // PinnedTabContainerView::kTabPadding
++    resize_cell_ = gfx::Size((width() + kPadding) / resize_from_,
++                             (height() + kPadding) / resize_from_);
++    return true;
++  }
++
+   auto* controller = collection_node_->GetController();
+   shift_pressed_on_mouse_down_ = event.IsShiftDown();
+   return_to_pin_press_.reset();
+@@ -707,6 +739,10 @@ bool TabView::OnMousePressed(const ui::M
+ 
+ void TabView::OnMouseReleased(const ui::MouseEvent& event) {
+   CHECK(collection_node_);
++  if (resize_press_) {
++    resize_press_.reset();
++    return;
++  }
+ 
+   auto* controller = collection_node_->GetController();
+   base::WeakPtr<TabView> self = weak_ptr_factory_.GetWeakPtr();
+@@ -788,6 +824,22 @@ bool TabView::OnMouseDragged(const ui::M
+     return false;
+   }
+ 
++  if (resize_press_) {
++    const gfx::Vector2d moved = event.root_location() - *resize_press_;
++    const int dx = base::i18n::IsRTL() ? -moved.x() : moved.x();
++    // Whole cells, whichever way the pointer went further.
++    const float cells =
++        std::max(static_cast<float>(dx) / std::max(resize_cell_.width(), 1),
++                 static_cast<float>(moved.y()) /
++                     std::max(resize_cell_.height(), 1));
++    const int size = resize_from_ + base::ClampRound(cells);
++    if (size != helium_pins::GetTileSize(GetTabInterface())) {
++      helium_pins::SetTileSize(
++          const_cast<tabs::TabInterface*>(GetTabInterface()), size);
++    }
++    return true;
++  }
++
+   auto* controller = collection_node_->GetController();
+   CHECK(controller);
+   return controller->GetDragHandler().ContinueDrag(*this, event);
+@@ -949,6 +1001,19 @@ void TabView::AddedToWidget() {
+   paint_as_active_subscription_ =
+       GetWidget()->RegisterPaintAsActiveChangedCallback(base::BindRepeating(
+           &TabView::OnFrameActiveStateChanged, base::Unretained(this)));
++  auto* const tab = const_cast<tabs::TabInterface*>(GetTabInterface());
++  if (tab && tab->GetBrowserWindowInterface() &&
++      !tile_sizes_.prefs()) {
++    tile_sizes_.Init(tab->GetBrowserWindowInterface()->GetProfile()->GetPrefs());
++    tile_sizes_.Add(hydrogen::kTileSizesPref,
++                    base::BindRepeating(
++                        [](TabView* view) {
++                          if (view->parent()) {
++                            view->parent()->InvalidateLayout();
++                          }
++                        },
++                        base::Unretained(this)));
++  }
+ 
+   OnTabStateChanged();
+   UpdateClipPathAndRoundedCorners();
+@@ -965,6 +1030,7 @@ void TabView::AddedToWidget() {
+ 
+ void TabView::RemovedFromWidget() {
+   paint_as_active_subscription_ = {};
++  tile_sizes_.Reset();
+   UpdateHovered(false);
+ }
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -21,6 +21,7 @@
+ #include "chrome/browser/ui/views/tabs/tab/tab_context_menu_controller.h"
+ #include "chrome/common/buildflags.h"
+ #include "components/performance_manager/public/freezing/freezing.h"
++#include "components/prefs/pref_change_registrar.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "third_party/skia/include/core/SkScalar.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+@@ -151,6 +152,7 @@ class TabView : public views::View,
+   void OnMouseEntered(const ui::MouseEvent& event) override;
+   void OnMouseExited(const ui::MouseEvent& event) override;
+   bool OnMouseDragged(const ui::MouseEvent& event) override;
++  ui::Cursor GetCursor(const ui::MouseEvent& event) override;
+   void OnGestureEvent(ui::GestureEvent* event) override;
+   void PaintChildren(const views::PaintInfo& info) override;
+   void OnPaint(gfx::Canvas* canvas) override;
+@@ -260,6 +262,14 @@ class TabView : public views::View,
+   bool pinned_ = false;
+   // Hydrogen: where the mouse went down on the pin that was already showing.
+   std::optional<gfx::Point> return_to_pin_press_;
++  // Hydrogen: resizing a tile by dragging its bottom corner. Where the drag
++  // started, the tile's size then and the size of one grid cell.
++  bool IsOnResizeCorner(const gfx::Point& point) const;
++  std::optional<gfx::Point> resize_press_;
++  int resize_from_ = 1;
++  gfx::Size resize_cell_;
++  // Lays the tiles out again when a tile's size changes.
++  PrefChangeRegistrar tile_sizes_;
+   bool shift_pressed_on_mouse_down_ = false;
+   bool should_fill_background_tab_color_ = false;
+ 
+--- a/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
+@@ -7,7 +7,15 @@
+ #include <optional>
+ #include <string>
+ 
++#include "base/containers/lru_cache.h"
++#include "base/no_destructor.h"
++#include "base/numerics/safe_conversions.h"
+ #include "cc/paint/paint_shader.h"
++#include "chrome/browser/hydrogen/color_math.h"
++#include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "components/prefs/pref_service.h"
+ #include "chrome/browser/ui/views/helium/native_frame_materials.h"
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/ui/layout_constants.h"
+@@ -28,6 +36,55 @@
+ #include "ui/views/view_utils.h"
+ #include "ui/views/widget/widget.h"
+ 
++namespace {
++
++// Hydrogen: the soft colour of a tab's favicon, if it has a colourful one.
++std::optional<SkColor> FaviconTint(const views::View* view) {
++  const TabView* const tab = views::AsViewClass<TabView>(view);
++  if (!tab || !tab->data().favicon.IsImage()) {
++    return std::nullopt;
++  }
++  const gfx::ImageSkia image = tab->data().favicon.GetImage().AsImageSkia();
++  const SkBitmap* const bitmap = image.bitmap();
++  if (!bitmap || bitmap->drawsNothing()) {
++    return std::nullopt;
++  }
++  // Tabs repaint far more often than favicons change.
++  static base::NoDestructor<base::LRUCache<uint32_t, std::optional<SkColor>>>
++      cache(64);
++  const uint32_t id = bitmap->getGenerationID();
++  if (auto it = cache->Get(id); it != cache->end()) {
++    return it->second;
++  }
++  const int step = std::max(1, std::max(bitmap->width(), bitmap->height()) / 32);
++  std::vector<hydrogen::Argb> pixels;
++  for (int y = 0; y < bitmap->height(); y += step) {
++    for (int x = 0; x < bitmap->width(); x += step) {
++      pixels.push_back(bitmap->getColor(x, y));
++    }
++  }
++  std::optional<SkColor> color = hydrogen::DominantColor(pixels);
++  if (color) {
++    color = hydrogen::SoftenForTint(*color);
++  }
++  cache->Put(id, color);
++  return color;
++}
++
++// How strongly site colours tint, from 0 to 1.
++float TintAmount(const TabStyleViewDelegate& delegate) {
++  BrowserWindowInterface* const browser = delegate.GetBrowserWindowInterface();
++  if (!browser || !browser->GetProfile()) {
++    return 0.4f;
++  }
++  return std::clamp(browser->GetProfile()->GetPrefs()->GetInteger(
++                        hydrogen::kTintAmountPref),
++                    0, 100) /
++         100.0f;
++}
++
++}  // namespace
++
+ VerticalTabStyleViews::VerticalTabStyleViews(
+     std::unique_ptr<TabStyleViewDelegate> delegate)
+     : delegate_(std::move(delegate)) {
+@@ -170,11 +227,36 @@ void VerticalTabStyleViews::PaintTabBack
+                      flags);
+   }
+ 
+-  // Hydrogen: the showing tab wears a soft wash of the brand gradient.
+-  if (selection_state == TabStyle::TabSelectionState::kActive &&
+-      !fill_id.has_value() &&
+-      helium::ShouldUseNativeFrameMaterials(
+-          delegate_->GetBrowserWindowInterface())) {
++  // Hydrogen: each tab wears a soft wash of its favicon's colour, the showing
++  // one more strongly and with an outline. A showing tab without a colourful
++  // favicon wears the brand gradient.
++  const bool hydrogen_wash =
++      !fill_id.has_value() && helium::ShouldUseNativeFrameMaterials(
++                                  delegate_->GetBrowserWindowInterface());
++  const bool showing =
++      selection_state == TabStyle::TabSelectionState::kActive;
++  const float amount = hydrogen_wash ? TintAmount(*delegate_) : 0.0f;
++  const std::optional<SkColor> favicon_tint =
++      amount > 0 ? FaviconTint(delegate_->GetView()) : std::nullopt;
++  if (favicon_tint) {
++    const gfx::Rect area = gfx::ScaleToEnclosingRect(
++        delegate_->GetView()->GetLocalBounds(), scale);
++    cc::PaintFlags wash;
++    wash.setAntiAlias(true);
++    wash.setColor(SkColorSetA(
++        *favicon_tint,
++        base::ClampRound<SkAlpha>((showing ? 0.5f : 0.3f) * amount * 0xFF)));
++    canvas->DrawRect(area, wash);
++    if (showing) {
++      cc::PaintFlags outline;
++      outline.setAntiAlias(true);
++      outline.setStyle(cc::PaintFlags::kStroke_Style);
++      outline.setStrokeWidth(2 * scale);
++      outline.setColor(SkColorSetA(
++          *favicon_tint, base::ClampRound<SkAlpha>(0.9f * amount * 0xFF)));
++      canvas->DrawPath(fill_path, outline);
++    }
++  } else if (showing && hydrogen_wash) {
+     const gfx::Rect area = gfx::ScaleToEnclosingRect(
+         delegate_->GetView()->GetLocalBounds(), scale);
+     const SkPoint ends[] = {

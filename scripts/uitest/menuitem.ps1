@@ -11,7 +11,12 @@ foreach ($try in 1..20) {
     foreach ($window in $automation::RootElement.FindAll('Children', $byProcess)) {
         $item = $window.FindFirst('Descendants', $byName)
         if ($item) {
-            $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            $submenu = $null
+            if ($item.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$submenu)) {
+                $submenu.Expand()
+            } else {
+                $item.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke()
+            }
             "chose $Name"
             exit 0
         }

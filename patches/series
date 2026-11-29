@@ -49,3 +49,8 @@ hydrogen/grouprules.patch
 hydrogen/accessibility.patch
 hydrogen/barmotion.patch
 hydrogen/pinlistdrag.patch
+hydrogen/loginsettings.patch
+hydrogen/logingroups.patch
+hydrogen/redesign.patch
+hydrogen/toolbar.patch
+hydrogen/home.patch

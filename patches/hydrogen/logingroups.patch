@@ -1,0 +1,351 @@
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -19,6 +19,7 @@
+   registry->RegisterStringPref(kCustomColorsPref, "#3554e6,#d95f86,#ff8e3c");
+   // The names of the separate logins that have data.
+   registry->RegisterListPref(kSeparateLoginsPref);
++  registry->RegisterDictionaryPref(kSavedTabLoginsPref);
+   registry->RegisterIntegerPref(kAutoCloseHoursPref, 0);
+   registry->RegisterBooleanPref(kAutoGroupPref, true);
+   registry->RegisterStringPref(kGroupRulesPref, std::string());
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -43,6 +43,9 @@
+ 
+ inline constexpr char kSeparateLoginsPref[] = "hydrogen.separate_logins";
+ 
++// The separate login of each saved tab that had one, by the saved tab's ID.
++inline constexpr char kSavedTabLoginsPref[] = "hydrogen.saved_tab_logins";
++
+ inline constexpr char kAiDestinationPref[] = "hydrogen.ai.destination";
+ enum class AiDestination { kTab = 0, kBeside = 1 };
+ 
+--- a/chrome/browser/hydrogen/separate_login.cc
++++ b/chrome/browser/hydrogen/separate_login.cc
+@@ -11,6 +11,7 @@
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/time/time.h"
++#include "base/uuid.h"
+ #include "base/values.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/site.h"
+@@ -129,6 +130,36 @@
+   return contents;
+ }
+ 
++// shortcut: entries stay after their saved tab is deleted, a few dozen bytes
++// each; drop them with the tab if the list ever matters.
++void RememberSavedTabLogin(content::WebContents* contents,
++                           const base::Uuid& saved_tab) {
++  content::BrowserContext* const context = contents->GetBrowserContext();
++  if (context->IsOffTheRecord()) {
++    return;
++  }
++  const std::string login = GetSeparateLogin(contents);
++  if (login == SavedTabLogin(context, saved_tab)) {
++    return;
++  }
++  ScopedDictPrefUpdate update(user_prefs::UserPrefs::Get(context),
++                              kSavedTabLoginsPref);
++  if (login.empty()) {
++    update->Remove(saved_tab.AsLowercaseString());
++  } else {
++    update->Set(saved_tab.AsLowercaseString(), login);
++  }
++}
++
++std::string SavedTabLogin(content::BrowserContext* context,
++                          const base::Uuid& saved_tab) {
++  const std::string* const login =
++      user_prefs::UserPrefs::Get(context)
++          ->GetDict(kSavedTabLoginsPref)
++          .FindString(saved_tab.AsLowercaseString());
++  return login ? *login : std::string();
++}
++
+ void ClearSeparateLogins(content::BrowserContext* context,
+                          base::Time begin,
+                          base::Time end,
+--- a/chrome/browser/hydrogen/separate_login.h
++++ b/chrome/browser/hydrogen/separate_login.h
+@@ -18,6 +18,7 @@
+ 
+ namespace base {
+ class Time;
++class Uuid;
+ }  // namespace base
+ 
+ namespace content {
+@@ -67,6 +68,14 @@
+     const GURL& url,
+     const std::string& name);
+ 
++// Saved tab groups keep only a tab's address, so its login is kept here, to
++// open it with again. If that login's data has been deleted since, the tab
++// starts signed out.
++void RememberSavedTabLogin(content::WebContents* contents,
++                           const base::Uuid& saved_tab);
++std::string SavedTabLogin(content::BrowserContext* context,
++                          const base::Uuid& saved_tab);
++
+ // Applies a removal of browsing data to the separate logins too: the same
+ // time range, data types and sites. Call it for removals that name no storage
+ // partition.
+--- a/chrome/browser/ui/navigator/browser_navigator.cc
++++ b/chrome/browser/ui/navigator/browser_navigator.cc
+@@ -652,9 +652,11 @@
+     if (scoped_refptr<content::SiteInstance> separate =
+             hydrogen::SeparateLoginSiteInstance(
+                 params.browser->GetProfile(), url,
+-                hydrogen::SeparateLoginForNewTab(
+-                    params.source_contents, params.source_site_instance.get(),
+-                    url))) {
++                params.hydrogen_login.empty()
++                    ? hydrogen::SeparateLoginForNewTab(
++                          params.source_contents,
++                          params.source_site_instance.get(), url)
++                    : params.hydrogen_login)) {
+       initial_site_instance_for_new_contents = std::move(separate);
+     }
+   }
+--- a/chrome/browser/ui/navigator/browser_navigator_params.h
++++ b/chrome/browser/ui/navigator/browser_navigator_params.h
+@@ -305,6 +305,9 @@
+   // ping-pong issue. They will still be allowed to load locally like a normal
+   // navigation.
+   bool navigation_initiated_from_sync = false;
++
++  // Hydrogen: the separate login of a new tab, if the caller knows it.
++  std::string hydrogen_login;
+ #endif
+ 
+   // If true, opening a new window for this navigation can trigger session
+--- a/chrome/browser/ui/tabs/saved_tab_groups/BUILD.gn
++++ b/chrome/browser/ui/tabs/saved_tab_groups/BUILD.gn
+@@ -87,6 +87,7 @@
+     "//base",
+     "//chrome/app:generated_resources",
+     "//chrome/app/vector_icons",
++    "//chrome/browser/hydrogen:separate_login",
+     "//chrome/browser:browser_process",
+     "//chrome/browser/collaboration",
+     "//chrome/browser/collaboration/messaging",
+--- a/chrome/browser/ui/tabs/saved_tab_groups/local_tab_group_listener.cc
++++ b/chrome/browser/ui/tabs/saved_tab_groups/local_tab_group_listener.cc
+@@ -9,6 +9,8 @@
+ #include "base/feature_list.h"
+ #include "base/token.h"
+ #include "base/types/pass_key.h"
++#include "chrome/browser/hydrogen/separate_login.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_utils.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/tabs/public/tab_features.h"
+@@ -45,6 +47,7 @@
+   for (const auto& [local_tab, saved_tab_guid] : tab_guid_mapping) {
+     const LocalTabID local_tab_id = local_tab->GetHandle().raw_value();
+     service_->UpdateLocalTabId(local_id, saved_tab_guid, local_tab_id);
++    hydrogen::RememberSavedTabLogin(local_tab->GetContents(), saved_tab_guid);
+   }
+ }
+ 
+@@ -137,6 +140,12 @@
+ 
+   service_->AddTab(local_id_, local_tab_id, tab.title(), tab.url(),
+                    relative_index_of_tab_in_group);
++  if (std::optional<SavedTabGroup> group = service_->GetGroup(saved_guid_)) {
++    if (const SavedTabGroupTab* const added = group->GetTab(local_tab_id)) {
++      hydrogen::RememberSavedTabLogin(local_tab->GetContents(),
++                                      added->saved_tab_guid());
++    }
++  }
+ 
+   MostRecentSharedTabUpdateStore* most_recent_shared_tab_update_store =
+       MostRecentSharedTabUpdateStore::From(
+@@ -372,7 +381,9 @@
+       SavedTabGroupUtils::OpenTabInBrowser(
+           url_to_open, browser, browser->GetProfile(),
+           WindowOpenDisposition::kNewBackgroundTab, index_in_tabstrip,
+-          local_id_);
++          local_id_,
++          hydrogen::SavedTabLogin(browser->GetProfile(),
++                                  tab.saved_tab_guid()));
+   content::WebContents* opened_contents =
+       navigation_handle ? navigation_handle->GetWebContents() : nullptr;
+ 
+--- a/chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.cc
++++ b/chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.cc
+@@ -433,8 +433,10 @@
+ // static
+ void SavedTabGroupUtils::OpenUrlInNewUngroupedTab(
+     BrowserWindowInterface* browser,
+-    const GURL& url) {
++    const GURL& url,
++    const std::string& hydrogen_login) {
+   NavigateParams params(browser, url, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++  params.hydrogen_login = hydrogen_login;
+   params.disposition = WindowOpenDisposition::kNewForegroundTab;
+   params.started_from_context_menu = true;
+   Navigate(&params);
+@@ -538,8 +540,10 @@
+     Profile* profile,
+     WindowOpenDisposition disposition,
+     std::optional<int> tabstrip_index,
+-    std::optional<tab_groups::TabGroupId> local_group_id) {
++    std::optional<tab_groups::TabGroupId> local_group_id,
++    const std::string& hydrogen_login) {
+   NavigateParams params(profile, url, ui::PAGE_TRANSITION_AUTO_BOOKMARK);
++  params.hydrogen_login = hydrogen_login;
+   params.disposition = disposition;
+   params.browser = browser;
+   params.tabstrip_index = tabstrip_index.value_or(params.tabstrip_index);
+@@ -866,7 +870,7 @@
+ 
+   if (type == TabGroupMenuAction::Type::OPEN_URL) {
+     SavedTabGroupUtils::OpenUrlInNewUngroupedTab(
+-        browser, std::get<GURL>(action.element));
++        browser, std::get<GURL>(action.element), action.hydrogen_login);
+     return;
+   }
+ 
+--- a/chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h
++++ b/chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h
+@@ -64,8 +64,12 @@
+                                const base::Uuid& saved_group_guid);
+ 
+   // Open the `url` to the end of `browser` tab strip as a new ungrouped tab.
+-  static void OpenUrlInNewUngroupedTab(BrowserWindowInterface* browser,
+-                                       const GURL& url);
++  // Hydrogen: `hydrogen_login` is the separate login to open it with, empty
++  // for the normal one.
++  static void OpenUrlInNewUngroupedTab(
++      BrowserWindowInterface* browser,
++      const GURL& url,
++      const std::string& hydrogen_login = std::string());
+ 
+   static void OpenOrMoveSavedGroupToNewWindow(
+       BrowserWindowInterface* browser,
+@@ -109,7 +113,8 @@
+       Profile* profile,
+       WindowOpenDisposition disposition,
+       std::optional<int> tabstrip_index = std::nullopt,
+-      std::optional<tab_groups::TabGroupId> local_group_id = std::nullopt);
++      std::optional<tab_groups::TabGroupId> local_group_id = std::nullopt,
++      const std::string& hydrogen_login = std::string());
+ 
+   // Returns whether a navigation was initiated from sync.
+   static bool WasNavigationInitiatedFromSync(
+--- a/chrome/browser/ui/tabs/saved_tab_groups/tab_group_menu_utils.h
++++ b/chrome/browser/ui/tabs/saved_tab_groups/tab_group_menu_utils.h
+@@ -49,6 +49,9 @@
+   // The action needs either a UUID (e.g. Open group in new window) or a URL
+   // (e.g. Open tab) to perform.
+   std::variant<base::Uuid, GURL> element;
++
++  // Hydrogen: the separate login to open the URL of an OPEN_URL action with.
++  std::string hydrogen_login;
+ };
+ 
+ enum class TabGroupMenuContext {
+--- a/chrome/browser/ui/tabs/saved_tab_groups/tab_group_sync_delegate_desktop.cc
++++ b/chrome/browser/ui/tabs/saved_tab_groups/tab_group_sync_delegate_desktop.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "base/containers/flat_set.h"
+ #include "base/uuid.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+@@ -125,7 +126,10 @@
+   content::NavigationHandle* navigation_handle =
+       SavedTabGroupUtils::OpenTabInBrowser(
+           saved_tab.url(), browser, browser->GetProfile(),
+-          WindowOpenDisposition::kNewBackgroundTab);
++          WindowOpenDisposition::kNewBackgroundTab,
++          /*tabstrip_index=*/std::nullopt, /*local_group_id=*/std::nullopt,
++          hydrogen::SavedTabLogin(browser->GetProfile(),
++                                  saved_tab.saved_tab_guid()));
+   if (!navigation_handle) {
+     return nullptr;
+   }
+--- a/chrome/browser/ui/views/app_menu/BUILD.gn
++++ b/chrome/browser/ui/views/app_menu/BUILD.gn
+@@ -88,6 +88,7 @@
+     "//chrome/app:command_ids",
+     "//chrome/app:generated_resources",
+     "//chrome/app/vector_icons",
++    "//chrome/browser/hydrogen:separate_login",
+     "//chrome/browser:browser_process",
+     "//chrome/browser:command_updater_impl",
+     "//chrome/browser:defaults",
+--- a/chrome/browser/ui/views/app_menu/tab_group_dynamic_menu.cc
++++ b/chrome/browser/ui/views/app_menu/tab_group_dynamic_menu.cc
+@@ -15,6 +15,8 @@
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/favicon/favicon_utils.h"
++#include "chrome/browser/hydrogen/separate_login.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -369,18 +371,20 @@
+         .SetImage(tab_icon)
+         .SetInvokeActionCallback(base::BindRepeating(
+             [](base::WeakPtr<TabGroupDynamicMenu> self, GURL url,
+-               actions::ActionItem* item,
++               base::Uuid saved_tab, actions::ActionItem* item,
+                actions::ActionInvocationContext context) {
+               if (!self || !self->browser_window_interface_) {
+                 return;
+               }
+               tab_groups::TabGroupMenuAction action(
+                   tab_groups::TabGroupMenuAction::Type::OPEN_URL, url);
++              action.hydrogen_login = hydrogen::SavedTabLogin(
++                  self->browser_window_interface_->GetProfile(), saved_tab);
+               tab_groups::SavedTabGroupUtils::PerformTabGroupMenuAction(
+                   action, tab_groups::TabGroupMenuContext::APP_MENU,
+                   self->browser_window_interface_, nullptr);
+             },
+-            GetWeakPtr(), tab_url));
++            GetWeakPtr(), tab_url, tab.saved_tab_guid()));
+ 
+     auto built_tab_action = std::move(tab_builder).Build();
+     if (i == 0) {
+--- a/chrome/browser/ui/views/bookmarks/saved_tab_groups/BUILD.gn
++++ b/chrome/browser/ui/views/bookmarks/saved_tab_groups/BUILD.gn
+@@ -50,6 +50,7 @@
+     "//chrome/app:command_ids",
+     "//chrome/app/vector_icons",
+     "//chrome/browser/favicon",
++    "//chrome/browser/hydrogen:separate_login",
+     "//chrome/browser/tab_group_sync",
+     "//chrome/browser/tab_group_sync:factories",
+     "//chrome/browser/ui:browser_command_controller",
+--- a/chrome/browser/ui/views/bookmarks/saved_tab_groups/saved_tab_group_tabs_menu_model.cc
++++ b/chrome/browser/ui/views/bookmarks/saved_tab_groups/saved_tab_group_tabs_menu_model.cc
+@@ -9,6 +9,8 @@
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/favicon/favicon_service_factory.h"
+ #include "chrome/browser/favicon/favicon_utils.h"
++#include "chrome/browser/hydrogen/separate_login.h"
++#include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tabs/saved_tab_groups/saved_tab_group_utils.h"
+@@ -226,9 +228,10 @@
+           &cancelable_task_tracker_);
+     }
+ 
+-    command_id_to_action_.emplace(
+-        latest_command_id,
+-        TabGroupMenuAction{TabGroupMenuAction::Type::OPEN_URL, tab.url()});
++    TabGroupMenuAction open_tab{TabGroupMenuAction::Type::OPEN_URL, tab.url()};
++    open_tab.hydrogen_login = hydrogen::SavedTabLogin(browser_->GetProfile(),
++                                                      tab.saved_tab_guid());
++    command_id_to_action_.emplace(latest_command_id, std::move(open_tab));
+     // Assign an element identifier to the first tab.
+     if (i == 0) {
+       SetElementIdentifierAt(GetIndexOfCommandId(latest_command_id).value(),

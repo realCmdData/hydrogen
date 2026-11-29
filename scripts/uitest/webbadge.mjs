@@ -1,6 +1,8 @@
 // Badges that a pinned site sets with the web Badging API, from its page and
 // from its service worker.
-// Usage: node webbadge.mjs <port> <pid>
+// Usage: node webbadge.mjs <port> <pid> [logins]
+// "logins" needs --hydrogen-separate-login=http://localhost:8765/badge.html?separate
+// and http://localhost:8765/badge.html?normal as the first tab.
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,13 +20,47 @@ const check = (name, ok, detail) => {
 };
 // How much of the badge colour the sidebar shows.
 let shot = 0;
-function pink() {
+function pink(...range) {
   const file = join(tmpdir(), 'hydrogen-uitest', `badge-${shot++}.png`);
   execFileSync('python', ['win.py', 'shot', pid, file]);
-  return +execFileSync('python', ['badgepixels.py', file]).toString();
+  return +execFileSync('python', ['badgepixels.py', file, ...range]).toString();
 }
 
 await sleep(2000);
+if (process.argv[4] === 'logins') {
+  // Two Essentials of one address, the left one with the normal login.
+  const all = await ext(`(await chrome.tabs.query({})).map(t => ({id: t.id, url: t.url}))`);
+  const pins = ['normal', 'separate'].map((name) => all.find((t) => t.url === `${SITE}?${name}`));
+  for (const pin of pins) await ext(`await chrome.tabs.update(${pin.id}, {pinned: true})`);
+  await ext(`await chrome.tabs.create({url: 'about:blank'})`);
+  await sleep(1500);
+  const sides = () => [pink('0', '108'), pink('108', '220')];
+  const pages = {};
+  for (const name of ['normal', 'separate']) {
+    pages[name] = await c.open((t) => t.type === 'page' && t.url === `${SITE}?${name}`);
+    await pages[name].evaluate(`navigator.serviceWorker.register('/badge-worker.js').then(() => navigator.serviceWorker.ready).then(() => true)`);
+  }
+  const post = async (name, count) => {
+    await pages[name].evaluate(`navigator.serviceWorker.ready.then((r) => r.active.postMessage(${count}))`);
+    await sleep(1200);
+    return sides();
+  };
+  check('no badge to begin with', sides().every((n) => n === 0), sides());
+  for (const [name, side] of [['normal', 0], ['separate', 1]]) {
+    const shown = await post(name, 7);
+    check(`a service worker of the ${name} login badges only its own Essential`, shown[side] > 40 && shown[1 - side] === 0, shown);
+    check('and clears it', (await post(name, 0)).every((n) => n === 0), sides());
+    await pages[name].evaluate(`navigator.setAppBadge(3)`);
+    await sleep(1200);
+    const own = sides();
+    check(`so does the page of the ${name} login`, own[side] > 40 && own[1 - side] === 0, own);
+    await pages[name].evaluate(`navigator.clearAppBadge()`);
+    await sleep(800);
+  }
+  for (const page of Object.values(pages)) page.close();
+  console.log(failures ? `${failures} failed` : 'all badge login checks pass');
+  process.exit(failures ? 1 : 0);
+}
 const tab = (await ext(`(await chrome.tabs.query({})).map(t => ({id: t.id, url: t.url}))`)).find((t) => t.url === SITE);
 await ext(`await chrome.tabs.update(${tab.id}, {pinned: true})`);
 await ext(`await chrome.tabs.create({url: 'about:blank'})`);

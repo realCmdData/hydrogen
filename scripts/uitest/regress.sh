@@ -43,8 +43,23 @@ sleep 2; start r8 '{}' --keep $S --restore-last-session; sleep 4; timeout 60 nod
 sleep 2; python logindisk.py "$(cygpath -w "$LOGINS")" kept || status=1
 start r8 '{}' --keep $S about:blank; timeout 60 node logindata.mjs "$(port r8)" closed || status=1; stop
 sleep 2; python logindisk.py "$(cygpath -w "$LOGINS")" gone || status=1
+echo "== separate login data in Settings"
+start r15 '{}' --hydrogen-separate-login=http://shop.test:8765/switch "http://shop.test:8765/links.html"; timeout 220 node loginsettings.mjs "$(port r15)" "$PID" || status=1; stop
+echo "== separate login data in site information"
+start r17 '{}' --hydrogen-separate-login=http://shop.test:8765/switch about:blank; timeout 150 node siteinfo.mjs "$(port r17)" "$PID" || status=1; stop
+echo "== separate logins in saved tab groups, then after restarts"
+G=--hydrogen-login-sweep-seconds=600
+start r16 '{}' $G --hydrogen-separate-login=http://app.test:8765/switch about:blank; timeout 150 node logingroups.mjs "$(port r16)" "$PID" first || status=1; stop
+sleep 2; start r16 '{}' --keep $G --restore-last-session; sleep 4; timeout 60 node logingroups.mjs "$(port r16)" "$PID" restored || status=1; stop
+sleep 2; start r16 '{}' --keep $G about:blank; sleep 4; timeout 60 node logingroups.mjs "$(port r16)" "$PID" restarted || status=1; stop
+sleep 2; start r16 '{}' --keep --hydrogen-login-sweep-seconds=5 about:blank; sleep 12; timeout 60 node logingroups.mjs "$(port r16)" "$PID" deleted || status=1; stop
 echo "== command bar"
 start r6 '{}' "http://idle.test:8765/idle" "http://shop.test:8765/links.html"; timeout 220 node commandbar.mjs "$(port r6)" "$PID" || status=1; stop
+echo "== new tab page"
+# The profile asks for zen mode, which Hydrogen doesn't have.
+start r19 '{"helium":{"browser":{"zen_mode":true}}}' "http://shop.test:8765/links.html"; timeout 150 node newtab.mjs "$(port r19)" "$PID" || status=1; stop
+echo "== home screen and assistants"
+start r20 '{"hydrogen":{"home":{"summaries":"00:00 claude, daily news"}}}' "--hydrogen-assistant-url=http://claude.test:8765/assistant?q={searchTerms}"; timeout 150 node home.mjs "$(port r20)" "$PID" || status=1; stop
 echo "== command bar motion"
 for m in moves fades reopen; do
   M=--ui-slow-animations; [ $m = fades ] && M="$M --force-prefers-reduced-motion"
@@ -58,8 +73,8 @@ start r13 '{"vertical_tabs":{"collapsed_state":true}}' "http://shop.test:8765/li
 start r14 '{"helium":{"browser":{"layout":0,"zen_mode":false}}}' "http://shop.test:8765/links.html"; timeout 90 node pinlist.mjs "$(port r14)" "$PID" horizontal || status=1; stop
 echo "== badges from the Badging API"
 start r10 '{}' http://localhost:8765/badge.html; timeout 90 node webbadge.mjs "$(port r10)" "$PID" || status=1; stop
-echo "== snap layouts on the maximize button"
-start r9 '{}' about:blank; timeout 60 python snapflyout.py "$PID" || status=1; stop
+B=http://localhost:8765/badge.html
+start r18 '{}' "--hydrogen-separate-login=$B?separate" "$B?normal"; timeout 90 node webbadge.mjs "$(port r18)" "$PID" logins || status=1; stop
 echo "== frame palettes"
 TMPW="$(python -c 'import tempfile;print(tempfile.gettempdir())')"
 mkdir -p "$TMPW/hydrogen-uitest"
@@ -78,7 +93,7 @@ a11y reduced $BG --force-prefers-reduced-motion; stop
 a11y glass $BG; stop
 a11y opaque $BG --force-prefers-reduced-transparency; stop
 a11y contrast $BG --force-high-contrast; stop
-a11y rtl $BG --force-ui-direction=rtl; timeout 60 python snapflyout.py "$PID" || status=1; stop
+a11y rtl $BG --force-ui-direction=rtl; stop
 a11y names http://shop.test:8765/links.html; stop
 a11y toast http://shop.test:8765/links.html; stop
 echo "== crash dumps"

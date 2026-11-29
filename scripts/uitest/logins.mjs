@@ -70,7 +70,7 @@ if (!pin) done();
 // Chooses `item` in the menu of the Essential's tile.
 async function menu(item) {
   const pid = process.argv[4];
-  execFileSync('python', ['win.py', 'pclick', pid, '108', '103', 'right']);
+  execFileSync('python', ['win.py', 'pclick', pid, '108', '50', 'right']);
   execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', 'menuitem.ps1', pid, item]);
   await sleep(2000);
   pin = await essential();

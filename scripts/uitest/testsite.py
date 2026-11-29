@@ -1,7 +1,10 @@
 """Local test site. Any host name works; Hydrogen maps *.test here."""
+import html
 import http.server
 import io
 import sys
+import time
+import urllib.parse
 
 from PIL import Image
 
@@ -53,6 +56,22 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     + f'<button id=popup onclick="window.w=window.open(\'http://shop.test:{port}/landed.html?popup\',\'p\',\'width=400,height=300\')">popup</button>'
                     + f'<p><a id=redirect href="/redirect">redirect</a></p>')
             return self.page('Links', body, '<link rel=icon href=/green.png>')
+        if path == '/assistant':
+            # A stand-in for an AI assistant's page: Enter in its box sends, and the
+            # answer shows like ChatGPT's. With `prefill`, the box takes ?q= itself.
+            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            prefill = query.get('q', [''])[0] if 'prefill' in query else ''
+            script = ('<script>const box = document.getElementById("box");'
+                      'box.addEventListener("keydown", e => {'
+                      ' if (e.key !== "Enter" || e.shiftKey) return;'
+                      ' e.preventDefault(); const text = box.value; box.value = "";'
+                      ' document.title = "SENT " + text;'
+                      ' const answer = document.createElement("div");'
+                      ' answer.setAttribute("data-message-author-role", "assistant");'
+                      ' answer.textContent = "Answer to: " + text;'
+                      ' document.body.append(answer); });</script>')
+            return self.page('Assistant', '<textarea id=box style="width:600px;height:80px">'
+                             f'{html.escape(prefill)}</textarea>' + script)
         if path == '/redirect':
             self.send_response(302)
             self.send_header('Location', f'http://other.test:{port}/landed.html?redirected')
@@ -68,6 +87,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.page('Badge', '<h1>Badging API</h1>', '<link rel=icon href=/grey.png>')
         if path == '/badge-worker.js':
             return self.send("onmessage = e => e.waitUntil(e.data === 0 ? navigator.clearAppBadge() : navigator.setAppBadge(e.data))", 'text/javascript')
+        if path == '/stamp':
+            # The one response browsers may cache.
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/plain')
+            self.send_header('Cache-Control', 'max-age=3600')
+            self.end_headers()
+            return self.wfile.write(str(time.time_ns()).encode())
         if path == '/form.html':
             return self.page('Unsaved', '<textarea id=t></textarea>')
         name = path.strip('/') or 'index'

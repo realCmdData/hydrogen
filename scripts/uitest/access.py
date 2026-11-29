@@ -101,15 +101,10 @@ elif mode in ('reduced', 'contrast', 'rtl'):
     shot(f'window-{mode}')
     if mode == 'rtl':
         image = shot()
-        buttons = [c for c in controls('Close') if 'WindowButton' in c[2]]
-        check('the sidebar and its window buttons are on the right', buttons and buttons[0][0][0] > image.width / 2, buttons)
+        buttons = [c for c in controls('New Tab') if 'Button' in c[2]]
+        check('the sidebar is on the right', buttons and buttons[0][0][0] > image.width / 2, buttons)
 
 elif mode == 'names':
-    wanted = {'Minimize': 'WindowButton', 'Maximize': 'WindowButton', 'Close': 'WindowButton',
-              'Back': 'ImageButton', 'Forward': 'ImageButton', 'Reload': 'ImageButton', 'shop.test': 'UrlPill'}
-    for name, kind in wanted.items():
-        found = [c for c in controls(name) if kind in c[2]]
-        check(f'the sidebar header names "{name}"', len(found) > 0, controls(name))
     post('ctrl+t')
     time.sleep(1.5)
     check('the field is "Command bar"', field() is not None)

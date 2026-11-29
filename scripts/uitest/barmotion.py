@@ -46,7 +46,9 @@ def capture(keys, seconds=1.8):
 def measure(frames, closed, opened):
     """(how strongly the box shows, its left edge) for each frame, taken on a row
     inside the box below its text."""
-    left, top = ImageChops.difference(closed, opened).getbbox()[:2]
+    # The box itself, not the faint shadow and blur around it.
+    strong = ImageChops.difference(closed, opened).convert('L').point(lambda v: 255 if v > 40 else 0)
+    left, top = strong.getbbox()[:2]
     y = top + 62
 
     def differs(image, x):

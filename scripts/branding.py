@@ -13,8 +13,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'helium-chromium
 import name_substitution  # pylint: disable=wrong-import-position
 import name_substitution_utils as util  # pylint: disable=wrong-import-position
 
-# Case-sensitive, so that helium:// URLs keep working.
-util.REPLACEMENT_REGEXES[:] = [(re.compile(r'\bHelium\b'), 'Hydrogen')]
+# Case-sensitive. Browser pages are hydrogen:// (content::kHeliumUIScheme).
+util.REPLACEMENT_REGEXES[:] = [(re.compile(r'\bHelium\b'), 'Hydrogen'),
+                               (re.compile(r'\bhelium://'), 'hydrogen://')]
 
 _replace_grit_tree = util.replace_grit_tree
 
@@ -29,7 +30,7 @@ def _replace_without_new_header(text):
 
 util.replace_grit_tree = _replace_without_new_header
 
-assert util.replace_text("Helium's helium://flags")[0] == "Hydrogen's helium://flags"
+assert util.replace_text("Helium's helium://flags")[0] == "Hydrogen's hydrogen://flags"
 
 
 def main():

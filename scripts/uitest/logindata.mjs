@@ -40,7 +40,7 @@ const essential = async () => (await tabs()).find((t) => t.pinned);
 const ui = (script, name) => execFileSync('powershell', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, pid, name]).toString().trim();
 // Chooses `item` in the menu of the Essential's tile.
 async function menu(item) {
-  execFileSync('python', ['win.py', 'pclick', pid, '108', '103', 'right']);
+  execFileSync('python', ['win.py', 'pclick', pid, '108', '50', 'right']);
   ui('menuitem.ps1', item);
   await sleep(2000);
   const pin = await essential();
