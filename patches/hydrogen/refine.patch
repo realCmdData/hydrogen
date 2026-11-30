@@ -1,0 +1,351 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -24,6 +24,7 @@ source_set("prefs") {
+ 
+ source_set("site") {
+   sources = [
++    "pin_site.h",
+     "site.cc",
+     "site.h",
+   ]
+--- a/chrome/browser/hydrogen/color_math.cc
++++ b/chrome/browser/hydrogen/color_math.cc
+@@ -176,6 +176,21 @@ std::optional<Argb> DominantColor(const
+   return colors.empty() ? std::nullopt : std::optional<Argb>(colors.front());
+ }
+ 
++std::optional<Argb> NeutralTone(const std::vector<Argb>& pixels) {
++  float sum = 0;
++  size_t count = 0;
++  for (const Argb pixel : pixels) {
++    if ((pixel >> 24) >= 0x80) {
++      sum += ToOklab(pixel).L;
++      ++count;
++    }
++  }
++  if (!count) {
++    return std::nullopt;
++  }
++  return FromOklab({sum / static_cast<float>(count), 0, 0});
++}
++
+ std::optional<Palette3> ThreeColors(const std::vector<Argb>& pixels) {
+   const std::vector<Argb> colors = RankedColors(pixels);
+   if (colors.empty()) {
+@@ -220,7 +235,10 @@ Argb SoftenForTint(Argb color) {
+     lab.a *= scale;
+     lab.b *= scale;
+   }
+-  lab.L = std::clamp(lab.L, 0.45f, 0.75f);
++  // A grey keeps more of its lightness, so that black stays dark and white
++  // light; a colour too dark or too light would look muddy or washed out.
++  lab.L = chroma < kMinChroma ? std::clamp(lab.L, 0.2f, 0.9f)
++                              : std::clamp(lab.L, 0.45f, 0.75f);
+   return FromOklab(lab);
+ }
+ 
+--- a/chrome/browser/hydrogen/color_math.h
++++ b/chrome/browser/hydrogen/color_math.h
+@@ -34,6 +34,10 @@ Argb FromOklab(const Oklab& lab);
+ // colourful area, such as a black or white logo.
+ std::optional<Argb> DominantColor(const std::vector<Argb>& pixels);
+ 
++// The grey of an image without colour, such as a black or white logo: the
++// average lightness of its opaque pixels. nullopt if it has none.
++std::optional<Argb> NeutralTone(const std::vector<Argb>& pixels);
++
+ // Limits saturation and lightness, so that a tint stays soft.
+ Argb SoftenForTint(Argb color);
+ 
+--- a/chrome/browser/hydrogen/color_math_test.cc
++++ b/chrome/browser/hydrogen/color_math_test.cc
+@@ -12,6 +12,7 @@
+ #include "chrome/browser/hydrogen/ai_prompt.h"
+ #include "chrome/browser/hydrogen/color_math.h"
+ #include "chrome/browser/hydrogen/group_rules.h"
++#include "chrome/browser/hydrogen/pin_site.h"
+ #include "chrome/browser/hydrogen/title_badge.h"
+ 
+ namespace {
+@@ -57,6 +58,15 @@ int main() {
+   grey.resize(128, 0xFF202020u);
+   CHECK_TRUE(!DominantColor(grey));
+ 
++  // A black or white logo gives its grey instead, which stays dark or light.
++  CHECK_TRUE(!NeutralTone(std::vector<Argb>(8, 0x00FFFFFFu)));
++  const Argb black = *NeutralTone(std::vector<Argb>(8, 0xFF000000u));
++  const Argb white = *NeutralTone(std::vector<Argb>(8, 0xFFFFFFFFu));
++  CHECK_TRUE(Near(black, 0xFF000000u, 1));
++  CHECK_TRUE(ToOklab(SoftenForTint(black)).L < 0.25f);
++  CHECK_TRUE(ToOklab(SoftenForTint(white)).L > 0.85f);
++  CHECK_TRUE(ToOklab(*NeutralTone(grey)).L > 0.5f);
++
+   // A coloured glyph on a larger white field wins over the white.
+   std::vector<Argb> logo(200, 0xFFFFFFFFu);
+   logo.resize(256, 0xFF3554E6u);
+@@ -175,6 +185,18 @@ int main() {
+     CHECK_TRUE(ParseGroupRules("").empty());
+   }
+ 
++  // Essentials: Google services are sites of their own; sign-in hosts.
++  CHECK_TRUE(PinSiteKey("smile.amazon.com", "amazon.com") == "amazon.com");
++  CHECK_TRUE(PinSiteKey("mail.google.com", "google.com") == "mail.google.com");
++  CHECK_TRUE(PinSiteKey("www.google.de", "google.de") == "google.de");
++  CHECK_TRUE(PinSiteKey("localhost", "") == "localhost");
++  CHECK_TRUE(PinSiteKey("googleusercontent.com", "googleusercontent.com") ==
++             "googleusercontent.com");
++  CHECK_TRUE(IsSignInHost("login.microsoftonline.com"));
++  CHECK_TRUE(IsSignInHost("acme.okta.com"));
++  CHECK_TRUE(!IsSignInHost("okta.com.evil.test"));
++  CHECK_TRUE(!IsSignInHost("mail.google.com"));
++
+   std::printf(failures ? "%d checks failed\n" : "color_math: all checks pass\n",
+               failures);
+   return failures ? 1 : 0;
+--- /dev/null
++++ b/chrome/browser/hydrogen/pin_site.h
+@@ -0,0 +1,60 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// Standard library only, so that color_math_test.cc can check it on its own.
++
++#ifndef CHROME_BROWSER_HYDROGEN_PIN_SITE_H_
++#define CHROME_BROWSER_HYDROGEN_PIN_SITE_H_
++
++#include <array>
++#include <string>
++#include <string_view>
++
++namespace hydrogen {
++
++// The site an Essential keeps, from a page's host and registrable domain:
++// the registrable domain, except that each Google service (mail.google.com,
++// calendar.google.com) is a site of its own. www.google.com is google.com.
++inline std::string PinSiteKey(std::string_view host, std::string_view domain) {
++  if (domain.empty()) {
++    return std::string(host);
++  }
++  if (!domain.starts_with("google.")) {
++    return std::string(domain);
++  }
++  if (host.starts_with("www.")) {
++    host.remove_prefix(4);
++  }
++  return std::string(host);
++}
++
++// Whether host serves the sign-in pages of a common identity provider. An
++// Essential follows a sign-in there and back again, whatever the user clicks.
++// shortcut: a fixed list; add providers here as they turn up.
++inline bool IsSignInHost(std::string_view host) {
++  static constexpr std::array<std::string_view, 9> kHosts = {
++      "accounts.google.com",   "login.microsoftonline.com",
++      "login.microsoft.com",   "login.live.com",
++      "account.live.com",      "appleid.apple.com",
++      "idmsa.apple.com",       "login.windows.net",
++      "sts.windows.net",
++  };
++  static constexpr std::array<std::string_view, 4> kSuffixes = {
++      ".okta.com", ".auth0.com", ".onelogin.com", ".b2clogin.com"};
++  for (std::string_view known : kHosts) {
++    if (host == known) {
++      return true;
++    }
++  }
++  for (std::string_view suffix : kSuffixes) {
++    if (host.ends_with(suffix)) {
++      return true;
++    }
++  }
++  return false;
++}
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_PIN_SITE_H_
+--- a/chrome/browser/hydrogen/site.cc
++++ b/chrome/browser/hydrogen/site.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/hydrogen/site.h"
+ 
++#include "chrome/browser/hydrogen/pin_site.h"
++
+ #include "net/base/registry_controlled_domains/registry_controlled_domain.h"
+ #include "url/gurl.h"
+ 
+@@ -20,4 +22,24 @@ bool IsSameSite(const GURL& a, const GUR
+          SiteOf(a) == SiteOf(b);
+ }
+ 
++namespace {
++
++std::string PinSiteOf(const GURL& url) {
++  return PinSiteKey(
++      url.host(),
++      net::registry_controlled_domains::GetDomainAndRegistry(
++          url, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES));
++}
++
++}  // namespace
++
++bool IsSamePinSite(const GURL& a, const GURL& b) {
++  return a.SchemeIsHTTPOrHTTPS() && b.SchemeIsHTTPOrHTTPS() &&
++         PinSiteOf(a) == PinSiteOf(b);
++}
++
++bool IsSignInPage(const GURL& url) {
++  return url.SchemeIsHTTPOrHTTPS() && IsSignInHost(url.host());
++}
++
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/site.h
++++ b/chrome/browser/hydrogen/site.h
+@@ -18,6 +18,13 @@ std::string SiteOf(const GURL& url);
+ // Whether both are web pages of one site, over either scheme.
+ bool IsSameSite(const GURL& a, const GURL& b);
+ 
++// Like IsSameSite(), for what an Essential keeps: each Google service is a
++// site of its own (see PinSiteKey()).
++bool IsSamePinSite(const GURL& a, const GURL& b);
++
++// Whether url is a web page of a common identity provider's sign-in.
++bool IsSignInPage(const GURL& url);
++
+ }  // namespace hydrogen
+ 
+ #endif  // CHROME_BROWSER_HYDROGEN_SITE_H_
+--- a/chrome/browser/hydrogen/tint_controller.cc
++++ b/chrome/browser/hydrogen/tint_controller.cc
+@@ -50,15 +50,15 @@ std::optional<SkColor> Colorful(std::opt
+   return color;
+ }
+ 
+-std::optional<SkColor> FaviconColor(content::WebContents* contents) {
++std::vector<Argb> FaviconPixels(content::WebContents* contents) {
+   auto* const driver =
+       favicon::ContentFaviconDriver::FromWebContents(contents);
+   if (!driver || !driver->FaviconIsValid()) {
+-    return std::nullopt;
++    return {};
+   }
+   const SkBitmap bitmap = driver->GetFavicon().AsBitmap();
+   if (bitmap.drawsNothing()) {
+-    return std::nullopt;
++    return {};
+   }
+   // Large icons are sampled on a grid of at most 48 by 48.
+   const int step = std::max(1, std::max(bitmap.width(), bitmap.height()) / 48);
+@@ -68,7 +68,7 @@ std::optional<SkColor> FaviconColor(cont
+       pixels.push_back(bitmap.getColor(x, y));
+     }
+   }
+-  return DominantColor(pixels);
++  return pixels;
+ }
+ 
+ void RepaintTree(views::View* view) {
+@@ -160,10 +160,15 @@ std::optional<SkColor> TintController::P
+   if (auto color = Colorful(contents->GetThemeColor())) {
+     return color;
+   }
+-  if (auto color = FaviconColor(contents)) {
++  const std::vector<Argb> icon = FaviconPixels(contents);
++  if (auto color = DominantColor(icon)) {
++    return color;
++  }
++  if (auto color = Colorful(contents->GetBackgroundColor())) {
+     return color;
+   }
+-  return Colorful(contents->GetBackgroundColor());
++  // Last, a black or white favicon gives its grey.
++  return NeutralTone(icon);
+ }
+ 
+ void TintController::Update() {
+--- a/chrome/browser/net/profile_network_context_service.cc
++++ b/chrome/browser/net/profile_network_context_service.cc
+@@ -4,6 +4,7 @@
+ 
+ #include "chrome/browser/net/profile_network_context_service.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -1451,6 +1452,16 @@ void ProfileNetworkContextService::Confi
+       network_context_params->restore_old_session_cookies =
+           profile_->ShouldRestoreOldSessionCookies();
+       network_context_params->persist_session_cookies =
++          profile_->ShouldPersistSessionCookies();
++    } else if (std::ranges::contains(relative_partition_path.GetComponents(),
++                                     FILE_PATH_LITERAL("hydrogenlogin"))) {
++      // Hydrogen: a separate login (hydrogen::kSeparateLoginDomain; a literal,
++      // as //chrome/browser/net can't depend on it) keeps session cookies
++      // across restarts like the normal one, or sites that sign in with
++      // session cookies, as Microsoft's do, sign it out at each start.
++      network_context_params->restore_old_session_cookies =
++          profile_->ShouldRestoreOldSessionCookies();
++      network_context_params->persist_session_cookies =
+           profile_->ShouldPersistSessionCookies();
+     } else {
+       // Copy behavior of ProfileImplIOData::InitializeAppRequestContext.
+--- a/chrome/browser/ui/tabs/helium_pins_util.cc
++++ b/chrome/browser/ui/tabs/helium_pins_util.cc
+@@ -338,14 +338,20 @@ bool IsOutsidePin(tabs::TabInterface* ta
+     return false;
+   }
+   // Hydrogen: a pin keeps the site (registrable domain) it is showing, so that
+-  // for example a sign-in on another site can be completed in it.
++  // for example a sign-in on another site can be completed in it. It also
++  // always takes its own site back, and follows a sign-in at a common identity
++  // provider there and out again (login.microsoftonline.com and back, even
++  // when the way back is a click).
+   content::WebContents* const contents = tab->GetContents();
+   GURL showing =
+       contents ? GetPageUrl(contents->GetLastCommittedURL()) : GURL();
+   if (!showing.SchemeIsHTTPOrHTTPS()) {
+     showing = GetPageUrl(controller->pinned_url());
+   }
+-  return !hydrogen::IsSameSite(showing, page_url);
++  return !hydrogen::IsSamePinSite(showing, page_url) &&
++         !hydrogen::IsSamePinSite(GetPageUrl(controller->pinned_url()),
++                                  page_url) &&
++         !hydrogen::IsSignInPage(showing) && !hydrogen::IsSignInPage(page_url);
+ }
+ 
+ bool LoadNewWindowInPin(content::RenderFrameHost* opener,
+@@ -367,7 +373,7 @@ bool LoadNewWindowInPin(content::RenderF
+       tab ? GetPersistentPinController(tab) : nullptr;
+   if (!controller || controller->list_pin() ||
+       !controller->pinned_url().is_valid() ||
+-      !hydrogen::IsSameSite(contents->GetLastCommittedURL(), url)) {
++      !hydrogen::IsSamePinSite(contents->GetLastCommittedURL(), url)) {
+     return false;
+   }
+ 
+--- a/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
+@@ -38,7 +38,7 @@
+ 
+ namespace {
+ 
+-// Hydrogen: the soft colour of a tab's favicon, if it has a colourful one.
++// Hydrogen: the soft colour of a tab's favicon, or its grey.
+ std::optional<SkColor> FaviconTint(const views::View* view) {
+   const TabView* const tab = views::AsViewClass<TabView>(view);
+   if (!tab || !tab->data().favicon.IsImage()) {
+@@ -63,7 +63,11 @@ std::optional<SkColor> FaviconTint(const
+       pixels.push_back(bitmap->getColor(x, y));
+     }
+   }
++  // A black or white favicon shades its tab grey.
+   std::optional<SkColor> color = hydrogen::DominantColor(pixels);
++  if (!color) {
++    color = hydrogen::NeutralTone(pixels);
++  }
+   if (color) {
+     color = hydrogen::SoftenForTint(*color);
+   }
