@@ -26,6 +26,8 @@ echo "== grouping rules"
 start r12 '{}' about:blank; timeout 120 node grouprules.mjs "$(port r12)" || status=1; stop
 echo "== auto-close"
 start r3 '{}' --hydrogen-auto-close-seconds=40 --autoplay-policy=no-user-gesture-required "http://shop.test:8765/theme.html"; timeout 160 node autoclose.mjs "$(port r3)" || status=1; stop
+start r13 '{}' about:blank; timeout 100 node autogroup.mjs "$(port r13)" "$PID" first || status=1; stop
+sleep 2; start r13 '{}' --keep --hydrogen-auto-close-seconds=10 about:blank; timeout 60 node autogroup.mjs "$(port r13)" "$PID" again || status=1; stop
 echo "== separate login"
 L=--hydrogen-separate-login=http://app.test:8765/login.html
 start r4 '{}' $L about:blank; sleep 8; timeout 120 node partition.mjs "$(port r4)" || status=1; stop

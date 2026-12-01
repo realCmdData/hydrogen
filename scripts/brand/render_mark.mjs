@@ -19,7 +19,13 @@ const guideCode = vm.runInNewContext(
 if (!guideCode.HYBRIDS[hybrid]) {
   throw new Error(`no hybrid ${hybrid}`);
 }
-const svg = (uid) => guideCode.buildVolumetricSVG(hybrid, mark, 'transparent', { uid });
+// The guide's highlight (near white) and shadow (navy) at half strength: at full
+// strength the two ends clash on a dark taskbar, where the navy disappears.
+const soften = (svg) => svg.replace(
+    /(<radialGradient id="[^"]*-(?:spec|shad)"[\s\S]*?<\/radialGradient>)/g,
+    (block) => block.replace(/stop-opacity="([\d.]+)"/g,
+                             (_, o) => `stop-opacity="${(+o / 2).toFixed(2)}"`));
+const svg = (uid) => soften(guideCode.buildVolumetricSVG(hybrid, mark, 'transparent', { uid }));
 
 mkdirSync(out, { recursive: true });
 const icon = svg('h2');

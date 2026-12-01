@@ -84,6 +84,26 @@ await ext(`await chrome.tabs.update(${now[1].id}, {active: true})`);
 await sleep(1500);
 check('switching back shows the box alone', !barOpen() && (await boxShows()), null);
 
+// The bar's window reaches past its box, for the shadow; the assistant buttons
+// just below the box must still get the pointer.
+await clickBox();
+const assistant = await page.evaluate(`(() => {
+  const root = document.querySelector('ntp-app').shadowRoot;
+  const button = root.querySelector('.hydrogen-assistant');
+  if (!button) return null;
+  button.addEventListener('mousedown', () => window.assistantHit = true);
+  const r = button.getBoundingClientRect();
+  return [r.x + r.width / 2, r.y + r.height / 2,
+          r.y - root.querySelector('#hydrogenSearch').getBoundingClientRect().bottom];
+})()`);
+if (assistant) {
+  win('pclick', pid, String(Math.round(assistant[0] + 700 - hitX)), String(Math.round(assistant[1] + 700 - hitY)));
+  await sleep(1000);
+}
+check(`an assistant button below the open bar takes a click (${assistant?.[2]} px below the box)`, !!assistant && await page.evaluate('!!window.assistantHit'), assistant);
+win('pkey', pid, 'esc');
+await sleep(800);
+
 await clickBox();
 win('ptype', pid, 'other.test:8765/typed');
 await sleep(800);

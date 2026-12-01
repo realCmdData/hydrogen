@@ -54,6 +54,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     + link('othernew', 'other.test', 'target=_blank')
                     + f'<form id=form method=post target=_blank action="http://shop.test:{port}/posted"><input name=q value=kept><button id=submit>post</button></form>'
                     + f'<button id=popup onclick="window.w=window.open(\'http://shop.test:{port}/landed.html?popup\',\'p\',\'width=400,height=300\')">popup</button>'
+                    # As fusion.sophos.com does: open a window, then send it on.
+                    + f'<button id=scripted onclick="const w=window.open(\'/landed.html?loading\',\'managed\');setTimeout(()=>{{w.location=\'http://shop.test:{port}/landed.html?scripted\'}},300)">scripted</button>'
+                    + f'<button id=noopener onclick="window.open(\'http://www.shop.test:{port}/landed.html?noopener\',\'_blank\',\'noopener\')">noopener</button>'
                     + f'<p><a id=redirect href="/redirect">redirect</a></p>')
             return self.page('Links', body, '<link rel=icon href=/green.png>')
         if path == '/assistant':

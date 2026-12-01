@@ -77,6 +77,10 @@ await reset();
 }
 r = await act('#redirect');
 check('server redirect to another site stays in the pin', r.added.length === 0 && r.pin.url.includes('other.test') && r.pin.url.includes('redirected'), r);
+r = await act('#scripted');
+check('a window the page sends on opens as a tab (fusion.sophos.com)', r.added.length === 1 && r.added[0].url.includes('?scripted') && r.pin.url === SITE, r);
+r = await act('#noopener');
+check('same-site window.open with noopener loads in the pin', r.added.length === 0 && r.pin.url.includes('?noopener'), r);
 
 console.log(failures ? `${failures} failed` : 'all essentials checks pass');
 process.exit(failures ? 1 : 0);
