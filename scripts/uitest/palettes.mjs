@@ -43,7 +43,9 @@ for (const [index, colour] of ['#00c000', '#00c000', '#00c000'].entries()) {
 await sleep(1000);
 check('picked colours are saved', (await pref('hydrogen.theme.colors')) === '#00c000,#00c000,#00c000', await pref('hydrogen.theme.colors'));
 const green = frame('palette-green');
-check('the frame takes the picked colour', green.every((p, i) => p[1] - p[0] > brand[i][1] - brand[i][0] + 4), { brand, green });
+// How much green leads red and blue: the brand palette is cyan, high in green too.
+const greenness = (p) => p[1] - Math.max(p[0], p[2]);
+check('the frame takes the picked colour', green.every((p, i) => greenness(p) > greenness(brand[i]) + 4), { brand, green });
 
 const input = await page.send('Runtime.evaluate', { expression: find('hydrogenImage') });
 await page.send('DOM.setFileInputFiles', { objectId: input.result.objectId, files: [image] });

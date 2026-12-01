@@ -12,9 +12,9 @@
       <stop offset="100%" stop-color="#06B6D4" stop-opacity="0" />
     </radialGradient>
     <radialGradient id="{uid}-spec" cx="22%" cy="18%" r="54%">
-      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.50" />
-      <stop offset="48%" stop-color="#E0F2FE" stop-opacity="0.31" />
-      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0.00" />
+      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="1" />
+      <stop offset="48%" stop-color="#E0F2FE" stop-opacity="0.62" />
+      <stop offset="100%" stop-color="#E0F2FE" stop-opacity="0" />
     </radialGradient>
     <radialGradient id="{uid}-shad" cx="85%" cy="88%" r="65%">
       <stop offset="0%" stop-color="#1E3A8A" stop-opacity="0.48" />

@@ -19,10 +19,10 @@ const guideCode = vm.runInNewContext(
 if (!guideCode.HYBRIDS[hybrid]) {
   throw new Error(`no hybrid ${hybrid}`);
 }
-// The guide's highlight (near white) and shadow (navy) at half strength: at full
-// strength the two ends clash on a dark taskbar, where the navy disappears.
+// The guide's shadow (navy) at half strength: at full strength it disappears on
+// a dark taskbar. The highlight stays as the guide draws it.
 const soften = (svg) => svg.replace(
-    /(<radialGradient id="[^"]*-(?:spec|shad)"[\s\S]*?<\/radialGradient>)/g,
+    /(<radialGradient id="[^"]*-shad"[\s\S]*?<\/radialGradient>)/g,
     (block) => block.replace(/stop-opacity="([\d.]+)"/g,
                              (_, o) => `stop-opacity="${(+o / 2).toFixed(2)}"`));
 const svg = (uid) => soften(guideCode.buildVolumetricSVG(hybrid, mark, 'transparent', { uid }));

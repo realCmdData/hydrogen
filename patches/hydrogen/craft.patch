@@ -1,0 +1,1423 @@
+--- a/chrome/installer/setup/BUILD.gn
++++ b/chrome/installer/setup/BUILD.gn
+@@ -151,6 +151,13 @@ if (is_win) {
+         "channel_override_work_item.h",
+       ]
+     }
++
++    # Hydrogen's progress window (hydrogen_progress_window.cc).
++    libs = [
++      "d2d1.lib",
++      "dwmapi.lib",
++      "dwrite.lib",
++    ]
+   }
+ 
+   process_version_rc_template("setup_exe_version") {
+--- a/chrome/installer/setup/hydrogen_progress_window.cc
++++ b/chrome/installer/setup/hydrogen_progress_window.cc
+@@ -6,87 +6,369 @@
+ 
+ #include <windows.h>
+ 
++#include <d2d1_1.h>
++#include <dwmapi.h>
++#include <dwrite.h>
+ #include <stdio.h>
++#include <wrl/client.h>
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cmath>
++#include <initializer_list>
++#include <numbers>
+ 
+ namespace installer {
+ 
+ namespace {
+ 
++using Microsoft::WRL::ComPtr;
++
+ constexpr wchar_t kClassName[] = L"HydrogenInstallProgress";
+-constexpr UINT kProgressChanged = WM_APP + 1;
+-// Subzero Cherenkov: dark surface, Abyssal Navy track, Arc Cyan bar, Glacial
+-// Ice text.
+-constexpr COLORREF kPage = RGB(0x10, 0x13, 0x1C);
+-constexpr COLORREF kTrack = RGB(0x1E, 0x3A, 0x8A);
+-constexpr COLORREF kBar = RGB(0x06, 0xB6, 0xD4);
+-constexpr COLORREF kText = RGB(0xE0, 0xF2, 0xFE);
+-// Client area, in pixels at 100%.
+-constexpr int kWidth = 400;
+-constexpr int kHeight = 104;
+-constexpr int kMargin = 24;
++constexpr UINT_PTR kFrameTimer = 1;
++// The card, in device-independent pixels.
++constexpr float kWidth = 400;
++constexpr float kHeight = 264;
++constexpr float kBarWidth = 264;
++
++// Subzero Cherenkov, on the setup pages' dark surface.
++constexpr D2D1_COLOR_F Rgb(uint32_t rgb, float alpha = 1) {
++  return {((rgb >> 16) & 0xff) / 255.f, ((rgb >> 8) & 0xff) / 255.f,
++          (rgb & 0xff) / 255.f, alpha};
++}
++constexpr D2D1_COLOR_F kSurface = Rgb(0x090b10);
++constexpr D2D1_COLOR_F kCyan = Rgb(0x06b6d4);
++constexpr D2D1_COLOR_F kNavy = Rgb(0x1e3a8a);
++constexpr D2D1_COLOR_F kIce = Rgb(0xe0f2fe);
++constexpr D2D1_COLOR_F kText = Rgb(0xf8fafc);
++constexpr D2D1_COLOR_F kMuted = Rgb(0xa7b4c9);
++constexpr D2D1_COLOR_F kTrack = Rgb(0xb8c4e0, 0.12f);
+ 
+ std::atomic<int> g_percent{0};
+-std::atomic<HWND> g_window{nullptr};
+ 
+-int Scale(HWND hwnd, int value) {
+-  return MulDiv(value, GetDpiForWindow(hwnd), USER_DEFAULT_SCREEN_DPI);
+-}
++// A critically damped spring (Apple's damping 1.0): it settles on its target
++// without overshoot, from wherever it is, at whatever speed it has.
++struct Spring {
++  float value = 0;
++  float velocity = 0;
++
++  // `response`: about how long it takes, in seconds.
++  void Step(float target, float response, float dt) {
++    const float omega = 2 * std::numbers::pi_v<float> / response;
++    velocity += (-omega * omega * (value - target) - 2 * omega * velocity) * dt;
++    value += velocity * dt;
++  }
++  bool Settled(float target) const {
++    return std::abs(value - target) < 0.001f && std::abs(velocity) < 0.01f;
++  }
++};
+ 
+-void Fill(HDC dc, const RECT& rect, COLORREF color) {
+-  HBRUSH brush = CreateSolidBrush(color);
+-  FillRect(dc, &rect, brush);
+-  DeleteObject(brush);
+-}
++class ProgressWindow {
++ public:
++  explicit ProgressWindow(HWND hwnd) : hwnd_(hwnd) {
++    BOOL animate = TRUE;
++    SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animate, 0);
++    motion_ = animate;
++    D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED,
++                      factory_.GetAddressOf());
++    DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
++                        reinterpret_cast<IUnknown**>(write_.GetAddressOf()));
++    if (write_) {
++      for (const wchar_t* family : {L"Segoe UI Variable Display", L"Segoe UI"}) {
++        if (SUCCEEDED(write_->CreateTextFormat(
++                family, nullptr, DWRITE_FONT_WEIGHT_SEMI_BOLD,
++                DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 26,
++                L"", title_format_.GetAddressOf()))) {
++          write_->CreateTextFormat(family, nullptr, DWRITE_FONT_WEIGHT_NORMAL,
++                                   DWRITE_FONT_STYLE_NORMAL,
++                                   DWRITE_FONT_STRETCH_NORMAL, 13, L"",
++                                   status_format_.GetAddressOf());
++          break;
++        }
++      }
++      for (IDWriteTextFormat* format : {title_format_.Get(),
++                                        status_format_.Get()}) {
++        if (format) {
++          format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
++        }
++      }
++    }
++    QueryPerformanceFrequency(&frequency_);
++    QueryPerformanceCounter(&last_);
++    if (!motion_) {
++      appear_.value = 1;
++    }
++    SetTimer(hwnd_, kFrameTimer, 16, nullptr);
++  }
+ 
+-void Paint(HWND hwnd) {
+-  PAINTSTRUCT paint;
+-  HDC dc = BeginPaint(hwnd, &paint);
+-  RECT client;
+-  GetClientRect(hwnd, &client);
+-  Fill(dc, client, kPage);
+-
+-  const int margin = Scale(hwnd, kMargin);
+-  const int percent = g_percent.load();
+-  wchar_t label[64];
+-  swprintf_s(label, L"Installing Hydrogen…  %d%%", percent);
+-  HFONT font = CreateFontW(-Scale(hwnd, 15), 0, 0, 0, FW_SEMIBOLD, FALSE,
+-                           FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
+-                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+-                           DEFAULT_PITCH, L"Segoe UI");
+-  HGDIOBJ old_font = SelectObject(dc, font);
+-  SetBkMode(dc, TRANSPARENT);
+-  SetTextColor(dc, kText);
+-  RECT text = {margin, margin, client.right - margin,
+-               margin + Scale(hwnd, 24)};
+-  DrawTextW(dc, label, -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+-  SelectObject(dc, old_font);
+-  DeleteObject(font);
+-
+-  const RECT track = {margin, client.bottom - margin - Scale(hwnd, 6),
+-                      client.right - margin, client.bottom - margin};
+-  Fill(dc, track, kTrack);
+-  RECT bar = track;
+-  bar.right = track.left + (track.right - track.left) * percent / 100;
+-  Fill(dc, bar, kBar);
+-  EndPaint(hwnd, &paint);
+-}
++  void Tick() {
++    LARGE_INTEGER now;
++    QueryPerformanceCounter(&now);
++    const float dt = std::min(
++        0.05f, float(now.QuadPart - last_.QuadPart) / frequency_.QuadPart);
++    last_ = now;
++
++    const float target = g_percent.load() / 100.f;
++    if (motion_) {
++      appear_.Step(1, 0.45f, dt);
++      bar_.Step(target, 0.5f, dt);
++      // One turn every 2.4 s while it works.
++      orbit_ += dt * 360 / 2.4f;
++    } else {
++      bar_.value = target;
++    }
++    SetLayeredWindowAttributes(
++        hwnd_, 0, BYTE(std::clamp(appear_.value, 0.f, 1.f) * 255), LWA_ALPHA);
++    InvalidateRect(hwnd_, nullptr, FALSE);
++  }
++
++  void Paint() {
++    PAINTSTRUCT paint;
++    BeginPaint(hwnd_, &paint);
++    if (factory_ && Target()) {
++      target_->BeginDraw();
++      Draw();
++      if (target_->EndDraw() == D2DERR_RECREATE_TARGET) {
++        target_.Reset();
++      }
++    }
++    EndPaint(hwnd_, &paint);
++  }
++
++  void Resize() {
++    if (target_) {
++      RECT client;
++      GetClientRect(hwnd_, &client);
++      target_->Resize(D2D1::SizeU(client.right, client.bottom));
++      const float dpi = float(GetDpiForWindow(hwnd_));
++      target_->SetDpi(dpi, dpi);
++    }
++  }
++
++ private:
++  ID2D1HwndRenderTarget* Target() {
++    if (!target_) {
++      RECT client;
++      GetClientRect(hwnd_, &client);
++      const float dpi = float(GetDpiForWindow(hwnd_));
++      factory_->CreateHwndRenderTarget(
++          D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
++                                       D2D1::PixelFormat(), dpi, dpi),
++          D2D1::HwndRenderTargetProperties(
++              hwnd_, D2D1::SizeU(client.right, client.bottom)),
++          target_.GetAddressOf());
++    }
++    return target_.Get();
++  }
++
++  ComPtr<ID2D1SolidColorBrush> Solid(D2D1_COLOR_F color) {
++    ComPtr<ID2D1SolidColorBrush> brush;
++    target_->CreateSolidColorBrush(color, brush.GetAddressOf());
++    return brush;
++  }
++
++  ComPtr<ID2D1RadialGradientBrush> Glow(
++      D2D1_POINT_2F centre,
++      float rx,
++      float ry,
++      std::initializer_list<D2D1_GRADIENT_STOP> stops) {
++    ComPtr<ID2D1GradientStopCollection> collection;
++    target_->CreateGradientStopCollection(stops.begin(), UINT32(stops.size()),
++                                          collection.GetAddressOf());
++    ComPtr<ID2D1RadialGradientBrush> brush;
++    if (collection) {
++      target_->CreateRadialGradientBrush(
++          D2D1::RadialGradientBrushProperties(centre, {0, 0}, rx, ry),
++          collection.Get(), brush.GetAddressOf());
++    }
++    return brush;
++  }
++
++  void Draw() {
++    const D2D1_RECT_F card = {0, 0, kWidth, kHeight};
++    target_->Clear(kSurface);
++    // The setup pages' ambient light: cyan above left, navy to the right.
++    D2D1_COLOR_F clear = kCyan;
++    clear.a = 0;
++    if (auto glow = Glow({70, 30}, 240, 170, {{0, Rgb(0x06b6d4, 0.20f)}, {1, clear}})) {
++      target_->FillRectangle(card, glow.Get());
++    }
++    clear = kNavy;
++    clear.a = 0;
++    if (auto glow = Glow({370, 150}, 230, 180, {{0, Rgb(0x1e3a8a, 0.40f)}, {1, clear}})) {
++      target_->FillRectangle(card, glow.Get());
++    }
++
++    // The mark rises a little as the window appears.
++    const float rise = (1 - std::clamp(appear_.value, 0.f, 1.f)) * 10;
++    DrawMark({kWidth / 2, 76 + rise}, 34);
++
++    if (title_format_) {
++      auto text = Solid(kText);
++      target_->DrawText(L"Hydrogen", 8, title_format_.Get(),
++                        {0, 124 + rise, kWidth, 160 + rise}, text.Get());
++    }
++    if (status_format_) {
++      const int percent = g_percent.load();
++      wchar_t status[48];
++      if (percent >= 100) {
++        swprintf_s(status, L"Finishing…");
++      } else {
++        swprintf_s(status, L"Installing…  %d%%", percent);
++      }
++      auto muted = Solid(kMuted);
++      target_->DrawText(status, UINT32(wcslen(status)), status_format_.Get(),
++                        {0, 166, kWidth, 186}, muted.Get());
++    }
++
++    const float left = (kWidth - kBarWidth) / 2;
++    const float top = 210;
++    auto track = Solid(kTrack);
++    target_->FillRoundedRectangle(
++        {{left, top, left + kBarWidth, top + 6}, 3, 3}, track.Get());
++    const float filled = kBarWidth * std::clamp(bar_.value, 0.f, 1.f);
++    if (filled >= 6) {
++      const D2D1_GRADIENT_STOP stops[] = {{0, kNavy}, {0.55f, kCyan},
++                                          {1, kIce}};
++      ComPtr<ID2D1GradientStopCollection> collection;
++      target_->CreateGradientStopCollection(stops, 3,
++                                            collection.GetAddressOf());
++      ComPtr<ID2D1LinearGradientBrush> fill;
++      if (collection) {
++        target_->CreateLinearGradientBrush(
++            D2D1::LinearGradientBrushProperties({left, 0},
++                                                {left + kBarWidth, 0}),
++            collection.Get(), fill.GetAddressOf());
++      }
++      if (fill) {
++        target_->FillRoundedRectangle(
++            {{left, top, left + filled, top + 6}, 3, 3}, fill.Get());
++      }
++    }
++  }
++
++  // The Orbital mark of app_icon.svg (its 120-unit box, scaled 1.3 about the
++  // middle): a ring with a gap, the electron in the gap and the proton in the
++  // middle. The ring and electron orbit; the light stays where it is.
++  void DrawMark(D2D1_POINT_2F centre, float radius) {
++    const float unit = radius / 42.9f;
++    const float stroke = 11.7f * unit;
++    // app_icon.svg's layers: Arc Cyan over navy from the middle (70% of the
++    // box), and Glacial Ice from above left (54%). Its navy shadow is left
++    // out at this size.
++    const float box = 120 * unit;
++    auto body = Glow({centre.x + 2.4f * unit, centre.y + 2.4f * unit},
++                     0.7f * box, 0.7f * box,
++                     {{0, kCyan}, {0.56f, Rgb(0x0d93bf)}, {1, kNavy}});
++    auto light = Glow({centre.x - 33.6f * unit, centre.y - 38.4f * unit},
++                      0.54f * box, 0.54f * box,
++                      {{0, kIce}, {0.48f, Rgb(0xe0f2fe, 0.62f)},
++                       {1, Rgb(0xe0f2fe, 0)}});
++    if (!body || !light) {
++      return;
++    }
++    const D2D1_MATRIX_3X2_F turn =
++        D2D1::Matrix3x2F::Rotation(orbit_, centre);
++
++    // The ring, from 13° above the right round to 77° above it.
++    ComPtr<ID2D1PathGeometry> ring;
++    factory_->CreatePathGeometry(ring.GetAddressOf());
++    ComPtr<ID2D1GeometrySink> sink;
++    if (ring && SUCCEEDED(ring->Open(sink.GetAddressOf()))) {
++      auto at = [&](float degrees) {
++        const float r = degrees * std::numbers::pi_v<float> / 180;
++        return D2D1::Point2F(centre.x + radius * std::cos(r),
++                             centre.y + radius * std::sin(r));
++      };
++      sink->BeginFigure(at(-13), D2D1_FIGURE_BEGIN_HOLLOW);
++      sink->AddArc({at(-77), {radius, radius}, 0, D2D1_SWEEP_DIRECTION_CLOCKWISE,
++                    D2D1_ARC_SIZE_LARGE});
++      sink->EndFigure(D2D1_FIGURE_END_OPEN);
++      sink->Close();
++    }
++    ComPtr<ID2D1StrokeStyle> round;
++    factory_->CreateStrokeStyle(
++        D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
++                                    D2D1_CAP_STYLE_ROUND),
++        nullptr, 0, round.GetAddressOf());
++    ComPtr<ID2D1TransformedGeometry> turned_ring;
++    factory_->CreateTransformedGeometry(ring.Get(), turn,
++                                        turned_ring.GetAddressOf());
++
++    const float e = 23.3f * 1.3f * unit;
++    ComPtr<ID2D1EllipseGeometry> electron;
++    factory_->CreateEllipseGeometry(
++        D2D1::Ellipse({centre.x + e, centre.y - e}, 11.44f * unit,
++                      11.44f * unit),
++        electron.GetAddressOf());
++    ComPtr<ID2D1TransformedGeometry> turned_electron;
++    factory_->CreateTransformedGeometry(electron.Get(), turn,
++                                        turned_electron.GetAddressOf());
++    const D2D1_ELLIPSE proton =
++        D2D1::Ellipse(centre, 16.25f * unit, 16.25f * unit);
++
++    for (ID2D1Brush* brush : {static_cast<ID2D1Brush*>(body.Get()),
++                              static_cast<ID2D1Brush*>(light.Get())}) {
++      if (turned_ring) {
++        target_->DrawGeometry(turned_ring.Get(), brush, stroke, round.Get());
++      }
++      if (turned_electron) {
++        target_->FillGeometry(turned_electron.Get(), brush);
++      }
++      target_->FillEllipse(proton, brush);
++    }
++  }
++
++  const HWND hwnd_;
++  bool motion_ = true;
++  ComPtr<ID2D1Factory> factory_;
++  ComPtr<ID2D1HwndRenderTarget> target_;
++  ComPtr<IDWriteFactory> write_;
++  ComPtr<IDWriteTextFormat> title_format_;
++  ComPtr<IDWriteTextFormat> status_format_;
++  LARGE_INTEGER frequency_ = {};
++  LARGE_INTEGER last_ = {};
++  Spring appear_;
++  Spring bar_;
++  float orbit_ = 0;
++};
+ 
+ LRESULT CALLBACK WindowProc(HWND hwnd,
+                             UINT message,
+                             WPARAM wparam,
+                             LPARAM lparam) {
++  auto* window =
++      reinterpret_cast<ProgressWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+   switch (message) {
+-    case kProgressChanged:
+-      InvalidateRect(hwnd, nullptr, FALSE);
++    case WM_TIMER:
++      if (window) {
++        window->Tick();
++      }
+       return 0;
+     case WM_ERASEBKGND:
+       return 1;  // Paint() fills it all.
+     case WM_PAINT:
+-      Paint(hwnd);
++      if (window) {
++        window->Paint();
++      } else {
++        ValidateRect(hwnd, nullptr);
++      }
+       return 0;
++    case WM_SIZE:
++      if (window) {
++        window->Resize();
++      }
++      return 0;
++    case WM_NCHITTEST:
++      return HTCAPTION;  // The whole card moves the window.
++    case WM_DPICHANGED: {
++      const RECT* suggested = reinterpret_cast<RECT*>(lparam);
++      SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
++                   suggested->right - suggested->left,
++                   suggested->bottom - suggested->top,
++                   SWP_NOZORDER | SWP_NOACTIVATE);
++      return 0;
++    }
+   }
+   return DefWindowProcW(hwnd, message, wparam, lparam);
+ }
+@@ -100,26 +382,32 @@ DWORD WINAPI RunWindow(void* ready) {
+   window_class.lpszClassName = kClassName;
+   RegisterClassExW(&window_class);
+ 
+-  // A caption without a close button: an install can't be stopped halfway.
+-  constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION;
++  // A card without a frame or a close button: an install can't be stopped
++  // halfway. It shows on the taskbar, named.
++  const UINT dpi = GetDpiForSystem();
++  const int width = MulDiv(int(kWidth), dpi, USER_DEFAULT_SCREEN_DPI);
++  const int height = MulDiv(int(kHeight), dpi, USER_DEFAULT_SCREEN_DPI);
+   RECT work;
+   SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+-  const UINT dpi = GetDpiForSystem();
+-  RECT frame = {0, 0, MulDiv(kWidth, dpi, USER_DEFAULT_SCREEN_DPI),
+-                MulDiv(kHeight, dpi, USER_DEFAULT_SCREEN_DPI)};
+-  AdjustWindowRectExForDpi(&frame, kStyle, FALSE, 0, dpi);
+-  const int width = frame.right - frame.left;
+-  const int height = frame.bottom - frame.top;
+   HWND hwnd = CreateWindowExW(
+-      0, kClassName, L"Hydrogen", kStyle,
+-      work.left + (work.right - work.left - width) / 2,
++      WS_EX_LAYERED | WS_EX_APPWINDOW, kClassName, L"Installing Hydrogen",
++      WS_POPUP, work.left + (work.right - work.left - width) / 2,
+       work.top + (work.bottom - work.top - height) / 2, width, height, nullptr,
+       nullptr, window_class.hInstance, nullptr);
+-  g_window = hwnd;
+   SetEvent(ready);
+   if (!hwnd) {
+     return 1;
+   }
++  // Rounded corners and the system shadow, as Windows 11 windows have.
++  const DWM_WINDOW_CORNER_PREFERENCE corners = DWMWCP_ROUND;
++  DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners,
++                        sizeof(corners));
++  const MARGINS shadow = {1, 1, 1, 1};
++  DwmExtendFrameIntoClientArea(hwnd, &shadow);
++
++  ProgressWindow window(hwnd);
++  SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&window));
++  window.Tick();
+   ShowWindow(hwnd, SW_SHOWNORMAL);
+   MSG message;
+   while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+@@ -145,9 +433,6 @@ void ShowInstallProgress(int percent) {
+     CloseHandle(ready);
+     return true;
+   }();
+-  if (HWND hwnd = g_window.load()) {
+-    PostMessageW(hwnd, kProgressChanged, 0, 0);
+-  }
+ }
+ 
+ }  // namespace installer
+--- a/chrome/browser/resources/settings/BUILD.gn
++++ b/chrome/browser/resources/settings/BUILD.gn
+@@ -210,6 +210,8 @@ build_webui("build") {
+     "appearance_page/appearance_page_index.ts",
+     "appearance_page/home_url_input.html.ts",
+     "appearance_page/home_url_input.ts",
++    "appearance_page/hydrogen_explainer.html.ts",
++    "appearance_page/hydrogen_explainer.ts",
+     "autofill_page/account_card.html.ts",
+     "autofill_page/account_card.ts",
+     "autofill_page/autofill_ai_add_or_edit_dialog.html.ts",
+@@ -600,6 +602,7 @@ build_webui("build") {
+     "appearance_page/appearance_page.css",
+     "appearance_page/appearance_page_index.css",
+     "appearance_page/home_url_input.css",
++    "appearance_page/hydrogen_explainer.css",
+     "autofill_page/account_card.css",
+     "autofill_page/autofill_ai_add_or_edit_dialog.css",
+     "autofill_page/autofill_ai_entries_list.css",
+--- a/chrome/browser/resources/settings/settings.html
++++ b/chrome/browser/resources/settings/settings.html
+@@ -34,6 +34,113 @@
+       background: var(--color-settings-webui-page-background);
+     }
+ 
++    /* Hydrogen: the setup pages' look. The same surface and ambient light,
++     * soft translucent cards, and the brand accent (navy in light, cyan in
++     * dark) on every control. The selector outranks html:not(#z) of
++     * Chromium's colour sheet, chrome://theme/colors.css. */
++    html:not(#z):not(#z) {
++      --hydrogen-surface: #f8fafc;
++      --hydrogen-text: #0f172a;
++      --hydrogen-muted: #475569;
++      --hydrogen-elevated: #1e2a4a;
++      --hydrogen-accent: #1e3a8a;
++      --hydrogen-on-accent: #ffffff;
++      --hydrogen-ambient:
++          radial-gradient(ellipse 60% 52% at 18% 8%,
++              rgba(6, 182, 212, 0.18), transparent 70%),
++          radial-gradient(ellipse 56% 48% at 88% 48%,
++              rgba(30, 58, 138, 0.16), transparent 70%),
++          radial-gradient(ellipse 58% 48% at 50% 100%,
++              rgba(224, 242, 254, 0.5), transparent 68%);
++
++      --color-settings-webui-page-background: transparent;
++      --color-webui-page-background: transparent;
++      --color-settings-section-background:
++          color-mix(in srgb, #ffffff 72%, transparent);
++      --color-webui-card-background: var(--color-settings-section-background);
++      --cr-card-background-color: var(--color-settings-section-background);
++      --cr-card-border-radius: 18px;
++      --cr-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04),
++          0 8px 24px rgba(15, 23, 42, 0.05);
++      --color-settings-title-text: var(--hydrogen-text);
++      --color-primary-foreground: var(--hydrogen-text);
++      --color-secondary-foreground: var(--hydrogen-muted);
++      --color-settings-row-background-hovered:
++          color-mix(in srgb, var(--hydrogen-elevated) 5%, transparent);
++      --color-settings-row-background-active:
++          color-mix(in srgb, var(--hydrogen-elevated) 9%, transparent);
++      --color-settings-nav-menu-item-background:
++          color-mix(in srgb, var(--hydrogen-accent) 12%, transparent);
++      --color-settings-nav-menu-item-foreground-selected: var(--hydrogen-accent);
++      --color-settings-radio-card-selected: var(--hydrogen-accent);
++      --color-nav-menu-item-background-selected:
++          color-mix(in srgb, var(--hydrogen-accent) 14%, transparent);
++      --color-nav-menu-item-background-hover:
++          color-mix(in srgb, var(--hydrogen-elevated) 7%, transparent);
++      --color-nav-menu-item-selected: var(--hydrogen-accent);
++      --color-toolbar-search-field-background:
++          color-mix(in srgb, var(--hydrogen-elevated) 9%, transparent);
++
++      --color-sys-primary: var(--hydrogen-accent);
++      --color-sys-on-primary: var(--hydrogen-on-accent);
++      --color-sys-state-focus-ring: var(--hydrogen-accent);
++      --color-link-foreground-default: var(--hydrogen-accent);
++      --color-link-foreground: var(--hydrogen-accent);
++      --color-toggle-button-track-on: var(--hydrogen-accent);
++      --color-toggle-button-thumb-on: var(--hydrogen-on-accent);
++      --color-toggle-button-track-off:
++          color-mix(in srgb, var(--hydrogen-elevated) 16%, transparent);
++      --color-toggle-button-thumb-off: var(--hydrogen-muted);
++      --color-radio-button-foreground-checked: var(--hydrogen-accent);
++      --color-checkbox-container: var(--hydrogen-accent);
++      --color-checkbox-foreground-checked: var(--hydrogen-accent);
++      --color-slider-active: var(--hydrogen-accent);
++      --color-slider-thumb: var(--hydrogen-accent);
++      --color-slider-track:
++          color-mix(in srgb, var(--hydrogen-elevated) 16%, transparent);
++      --color-button-background-prominent: var(--hydrogen-accent);
++      --color-button-foreground-prominent: var(--hydrogen-on-accent);
++      --color-textfield-filled-background:
++          color-mix(in srgb, var(--hydrogen-elevated) 6%, transparent);
++      --color-textfield-filled-underline-focused: var(--hydrogen-accent);
++      --cr-focus-outline-color: var(--hydrogen-accent);
++    }
++
++    @media (prefers-color-scheme: dark) {
++      html:not(#z):not(#z) {
++        --hydrogen-surface: #090b10;
++        --hydrogen-text: #f8fafc;
++        --hydrogen-muted: #a7b4c9;
++        --hydrogen-elevated: #b8c4e0;
++        --hydrogen-accent: #06b6d4;
++        --hydrogen-on-accent: #04161b;
++        --hydrogen-ambient:
++            radial-gradient(ellipse 60% 52% at 18% 8%,
++                rgba(6, 182, 212, 0.16), transparent 70%),
++            radial-gradient(ellipse 56% 48% at 88% 48%,
++                rgba(30, 58, 138, 0.28), transparent 70%),
++            radial-gradient(ellipse 58% 48% at 50% 100%,
++                rgba(224, 242, 254, 0.05), transparent 68%);
++        --color-settings-section-background:
++            color-mix(in srgb, #b8c4e0 7%, transparent);
++        --cr-card-shadow: none;
++        --color-toggle-button-thumb-on: #ffffff;
++      }
++    }
++
++    /* The light stays put while the page scrolls. */
++    html:not(#z):not(#z) {
++      background: var(--hydrogen-ambient), var(--hydrogen-surface);
++      background-attachment: fixed;
++    }
++
++    @media (prefers-contrast: more), (forced-colors: active) {
++      html:not(#z):not(#z) {
++        --hydrogen-ambient: none;
++        --color-settings-section-background: var(--hydrogen-surface);
++      }
++    }
++
+ <if expr="is_chromeos">
+     html[settings-refresh-2026] body {
+       font-family: 'Google Sans', Roboto, sans-serif;
+--- a/components/signin/public/base/signin_switches.cc
++++ b/components/signin/public/base/signin_switches.cc
+@@ -484,13 +484,12 @@ BASE_FEATURE(kEnableASWebAuthenticationS
+ 
+ #if BUILDFLAG(ENABLE_BOUND_SESSION_CREDENTIALS)
+ // Enable experimental binding session credentials to the device.
++// Hydrogen: off everywhere. Google's bound cookies live minutes, and Chrome
++// holds Google requests back until they are refreshed; ungoogled-chromium
++// removed that (GoogleURLLoaderThrottle), so after a restart or sleep Google
++// got an expired cookie and signed the user out.
+ BASE_FEATURE(kEnableBoundSessionCredentials,
+-#if BUILDFLAG(IS_WIN)
+-             base::FEATURE_ENABLED_BY_DEFAULT
+-#else
+-             base::FEATURE_DISABLED_BY_DEFAULT
+-#endif
+-);
++             base::FEATURE_DISABLED_BY_DEFAULT);
+ bool IsBoundSessionCredentialsEnabled(const PrefService* profile_prefs) {
+   return base::FeatureList::IsEnabled(kEnableBoundSessionCredentials);
+ }
+--- a/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
++++ b/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
+@@ -42,7 +42,11 @@
+       sub-label="$i18n{keepPinsDescription}">
+   </settings-toggle-button>
+ 
+-  <settings-toggle-button class="hr" id="hydrogenAutoGroup"
++  <hydrogen-explainer class="hr" kind="group" heading="Grouping"
++      text="Tabs of one site come together in a group named after it. Your own rules below come first.">
++  </hydrogen-explainer>
++
++  <settings-toggle-button id="hydrogenAutoGroup"
+       pref-key="hydrogen.tabs.auto_group"
+       label="Group tabs by site"
+       sub-label="Once three tabs are from one site. Tabs you move or group yourself stay where you put them.">
+@@ -64,6 +68,10 @@
+     </div>
+   </div>
+ 
++  <hydrogen-explainer class="hr" kind="close" heading="Closing unused tabs"
++      text="A tab you haven't looked at for the time you choose closes by itself. Essentials, pinned tabs and tabs playing sound stay.">
++  </hydrogen-explainer>
++
+   <div class="cr-row">
+     <div class="flex cr-padded-text" aria-hidden="true">
+       Close tabs that haven't been used for
+--- a/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.ts
+@@ -6,6 +6,7 @@ import 'chrome://resources/cr_elements/c
+ import '../controls/settings_dropdown_menu.js';
+ import '../controls/settings_toggle_button.js';
+ import '../settings_page/settings_section.js';
++import './hydrogen_explainer.js';
+ 
+ import {PolymerElement} from 'chrome://resources/polymer/v3_0/polymer/polymer_bundled.min.js';
+ 
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.css
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.css
+@@ -46,3 +46,38 @@
+ .indented-rows .cr-row {
+   padding-inline-start: 0;
+ }
++
++/* Hydrogen: its text fields as the setup pages draw them. */
++#hydrogenHomeMessage,
++#hydrogenHomePlace,
++#hydrogenSummaries {
++  background: color-mix(in srgb, var(--hydrogen-elevated) 8%, transparent);
++  border: 1px solid transparent;
++  border-radius: 10px;
++  color: var(--hydrogen-text);
++  font: inherit;
++  outline: none;
++  padding: 8px 12px;
++  transition: border-color 120ms ease-out, background-color 120ms ease-out;
++}
++
++#hydrogenHomeMessage:hover,
++#hydrogenHomePlace:hover,
++#hydrogenSummaries:hover {
++  background: color-mix(in srgb, var(--hydrogen-elevated) 12%, transparent);
++}
++
++#hydrogenHomeMessage:focus-visible,
++#hydrogenHomePlace:focus-visible,
++#hydrogenSummaries:focus-visible {
++  border-color: var(--hydrogen-accent);
++}
++
++#hydrogenColors input[type=color] {
++  background: none;
++  block-size: 32px;
++  border: 0;
++  border-radius: 8px;
++  inline-size: 40px;
++  padding: 0;
++}
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -76,6 +76,11 @@ export function getHtml(this: SettingsAp
+         label="$i18n{nativeFrameMaterials}"
+         sub-label="$i18n{nativeFrameMaterialsDescription}">
+     </settings-toggle-button>
++    <hydrogen-explainer class="hr" kind="colours"
++        heading="Colours that follow the page"
++        text="The window takes each site's colour, and every tab is shaded after its icon. The slider sets how strongly."
++        .amount="${this.hydrogenTintPref_?.value ?? 40}">
++    </hydrogen-explainer>
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">
+         Colour the browser after the page
+@@ -115,6 +120,9 @@ export function getHtml(this: SettingsAp
+       <input type="file" id="hydrogenImage" accept="image/*" hidden
+           @change="${this.onHydrogenImageChange_}">
+     </div>
++    <hydrogen-explainer class="hr" kind="command" heading="Command bar"
++        text="Ctrl+T opens one box for search, open tabs, history and commands. Type &quot;claude, …&quot; to ask an assistant.">
++    </hydrogen-explainer>
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">
+         Ctrl+T opens
+@@ -155,12 +163,10 @@ export function getHtml(this: SettingsAp
+           .menuOptions="${this.hydrogenAiDefaultOptions_}">
+       </settings-dropdown-menu>
+     </div>
+-    <div class="cr-row hr" id="hydrogenHomeScreen">
+-      <div class="flex cr-padded-text">
+-        <strong>Home screen</strong>
+-        <div class="secondary">The New Tab page</div>
+-      </div>
+-    </div>
++    <hydrogen-explainer class="hr" id="hydrogenHomeScreen" kind="home"
++        heading="Home screen"
++        text="The New Tab page: a clock, the assistants, weather, a picture and daily answers.">
++    </hydrogen-explainer>
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">Font</div>
+       <settings-dropdown-menu id="hydrogenHomeFont" label="Home screen font"
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -11,6 +11,7 @@ import '../controls/settings_radio_group
+ import '../controls/settings_toggle_button.js';
+ import '../settings_page/settings_section.js';
+ import './home_url_input.js';
++import './hydrogen_explainer.js';
+ import '../controls/settings_dropdown_menu.js';
+ import '../controls/settings_slider.js';
+ 
+@@ -228,6 +229,7 @@ export class SettingsAppearancePageEleme
+       hydrogenHomeSummariesPref_: {type: Object},
+       hydrogenPaletteOptions_: {type: Array},
+       hydrogenPalettePref_: {type: Object},
++      hydrogenTintPref_: {type: Object},
+       hydrogenColorsPref_: {type: Object},
+       hydrogenAiDestinationOptions_: {type: Array},
+       glassEffectOptions_: {type: Array},
+@@ -373,6 +375,8 @@ export class SettingsAppearancePageEleme
+ 
+   protected accessor hydrogenPalettePref_: PrefObject<number>|undefined =
+       undefined;
++  protected accessor hydrogenTintPref_: PrefObject<number>|undefined =
++      undefined;
+   protected accessor hydrogenColorsPref_: PrefObject<string>|undefined =
+       undefined;
+ 
+@@ -468,6 +472,7 @@ export class SettingsAppearancePageEleme
+       'extensions.theme.id': 'themeIdPref_',
+       'hydrogen.theme.colors': 'hydrogenColorsPref_',
+       'hydrogen.theme.palette': 'hydrogenPalettePref_',
++      'hydrogen.theme.tint_amount': 'hydrogenTintPref_',
+       'hydrogen.home.message': 'hydrogenHomeMessagePref_',
+       'hydrogen.home.weather': 'hydrogenHomeWeatherPref_',
+       'hydrogen.home.weather_place': 'hydrogenHomePlacePref_',
+--- /dev/null
++++ b/chrome/browser/resources/settings/appearance_page/hydrogen_explainer.css
+@@ -0,0 +1,373 @@
++/* Copyright 2026 The Hydrogen Authors
++ * You can use, redistribute, and/or modify this source code under
++ * the terms of the GPL-3.0 license that can be found in the LICENSE file. */
++
++/* #css_wrapper_metadata_start
++ * #type=style-lit
++ * #css_wrapper_metadata_end */
++
++/* Colours come from settings.html: --hydrogen-accent, --hydrogen-elevated,
++ * --hydrogen-text and --hydrogen-muted. */
++:host {
++  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
++  --slot: 26px;
++
++  align-items: center;
++  display: flex;
++  gap: 18px;
++  padding: 18px 20px 14px;
++}
++
++.art {
++  align-items: center;
++  background: color-mix(in srgb, var(--hydrogen-elevated) 10%, transparent);
++  border-radius: 14px;
++  display: flex;
++  flex-direction: column;
++  flex-shrink: 0;
++  gap: 6px;
++  height: 76px;
++  justify-content: center;
++  overflow: hidden;
++  padding: 0 12px;
++  width: 136px;
++}
++
++.words {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++}
++
++h3 {
++  color: var(--hydrogen-text);
++  font-size: 15px;
++  font-weight: 600;
++  letter-spacing: -0.01em;
++  margin: 0;
++}
++
++p {
++  color: var(--hydrogen-muted);
++  font-size: 13px;
++  line-height: 1.4;
++  margin: 0;
++  text-wrap: pretty;
++}
++
++kbd {
++  background: color-mix(in srgb, var(--hydrogen-elevated) 12%, transparent);
++  border-radius: 5px;
++  color: var(--hydrogen-muted);
++  font: inherit;
++  font-size: 10px;
++  margin-inline-start: auto;
++  padding: 1px 5px;
++}
++
++/* Colours: the frame and the tabs take the site's colour, as strongly as the
++ * slider says. */
++.window {
++  background: color-mix(in srgb, var(--hydrogen-elevated) 6%, transparent);
++  border-radius: 9px;
++  box-shadow: inset 0 0 0 1px
++      color-mix(in srgb, var(--hydrogen-elevated) 14%, transparent);
++  height: 52px;
++  overflow: hidden;
++  width: 100%;
++}
++
++/* Moving the slider changes it at once; the delay is for the first showing. */
++.frame {
++  background: color-mix(in srgb, #d95f86 calc(var(--amount) * 1%),
++      color-mix(in srgb, var(--hydrogen-elevated) 12%, transparent));
++  height: 14px;
++  transition: background-color 200ms var(--ease);
++}
++
++:host([playing]) .frame {
++  animation: tint-in 500ms var(--ease) 300ms backwards;
++}
++
++@keyframes tint-in {
++  from {
++    background-color:
++        color-mix(in srgb, var(--hydrogen-elevated) 12%, transparent);
++  }
++}
++
++.tabs {
++  display: flex;
++  gap: 4px;
++  padding: 6px;
++}
++
++.tabs span {
++  background: color-mix(in srgb, var(--c) calc(var(--amount) * 0.5%),
++      color-mix(in srgb, var(--hydrogen-elevated) 12%, transparent));
++  border-radius: 4px;
++  flex: 1;
++  height: 10px;
++  transition: background-color 200ms var(--ease);
++}
++
++.tabs span:first-child {
++  box-shadow: 0 0 0 1px color-mix(in srgb, var(--c) calc(var(--amount) * 1%),
++      transparent);
++}
++
++/* Command bar: a question is typed in, and the assistant's row comes up. */
++.bar,
++.answer {
++  align-items: center;
++  border-radius: 8px;
++  box-sizing: border-box;
++  display: flex;
++  font-size: 10px;
++  gap: 6px;
++  padding: 0 8px;
++  width: 100%;
++}
++
++.bar {
++  background: var(--hydrogen-surface);
++  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
++  color: var(--hydrogen-text);
++  height: 26px;
++}
++
++.glass {
++  border: 1.5px solid var(--hydrogen-muted);
++  border-radius: 50%;
++  flex-shrink: 0;
++  height: 6px;
++  width: 6px;
++}
++
++.typed {
++  border-inline-end: 1px solid var(--hydrogen-accent);
++  overflow: hidden;
++  white-space: nowrap;
++  width: 0;
++}
++
++:host([playing]) .typed {
++  /* 18 characters. */
++  animation: type 0.9s steps(18, end) 300ms forwards;
++}
++
++@keyframes type {
++  to {
++    width: 18ch;
++  }
++}
++
++.answer {
++  background: color-mix(in srgb, var(--hydrogen-accent) 16%, transparent);
++  color: var(--hydrogen-text);
++  height: 22px;
++  opacity: 0;
++  translate: 0 6px;
++}
++
++:host([playing]) .answer {
++  animation: rise 320ms var(--ease) 1.45s forwards;
++}
++
++@keyframes rise {
++  to {
++    opacity: 1;
++    translate: 0 0;
++  }
++}
++
++/* Home screen: the clock and the assistants under it. */
++.clock {
++  color: var(--hydrogen-text);
++  font-size: 24px;
++  font-variant-numeric: tabular-nums;
++  font-weight: 600;
++  letter-spacing: -0.03em;
++  line-height: 1;
++}
++
++.chips {
++  display: flex;
++  gap: 5px;
++}
++
++.chips i,
++.chips b {
++  border-radius: 50%;
++  height: 10px;
++  width: 10px;
++}
++
++.chips i {
++  background: color-mix(in srgb, var(--hydrogen-accent) 70%, transparent);
++}
++
++.chips b {
++  border: 1.5px solid var(--hydrogen-muted);
++  box-sizing: border-box;
++  margin-inline-start: 3px;
++}
++
++.clock,
++.chips i,
++.chips b {
++  opacity: 0;
++  translate: 0 6px;
++}
++
++:host([playing]) .clock {
++  animation: rise 420ms var(--ease) 100ms forwards;
++}
++
++:host([playing]) .chips i,
++:host([playing]) .chips b {
++  animation: rise 320ms var(--ease) forwards;
++}
++
++:host([playing]) .chips i:nth-child(1) {
++  animation-delay: 380ms;
++}
++
++:host([playing]) .chips i:nth-child(2) {
++  animation-delay: 440ms;
++}
++
++:host([playing]) .chips i:nth-child(3) {
++  animation-delay: 500ms;
++}
++
++:host([playing]) .chips b {
++  animation-delay: 600ms;
++}
++
++/* Grouping: the tabs of one site come together under its name. */
++.strip {
++  align-items: center;
++  display: flex;
++  gap: 4px;
++  position: relative;
++}
++
++.tab {
++  background: color-mix(in srgb, var(--hydrogen-elevated) 16%, transparent);
++  border-radius: 5px;
++  flex-shrink: 0;
++  height: 14px;
++  transition: background-color 300ms var(--ease) 700ms,
++      translate 500ms var(--ease) 200ms;
++  width: 22px;
++}
++
++.label {
++  background: color-mix(in srgb, var(--hydrogen-accent) 22%, transparent);
++  border-radius: 6px;
++  color: var(--hydrogen-text);
++  font-size: 9px;
++  font-weight: 600;
++  inset-inline-start: 0;
++  line-height: 14px;
++  opacity: 0;
++  padding: 0 5px;
++  position: absolute;
++  scale: 0.6;
++  top: -20px;
++  transform-origin: left center;
++  transition: opacity 300ms var(--ease) 700ms, scale 300ms var(--ease) 700ms;
++}
++
++:host([playing]) .label {
++  opacity: 1;
++  scale: 1;
++}
++
++:host([playing]) .tab.site {
++  background: color-mix(in srgb, var(--hydrogen-accent) 45%, transparent);
++}
++
++/* The other site's tab moves past the two that join the group. */
++:host([playing]) .tab.other {
++  translate: calc(var(--slot) * 2) 0;
++}
++
++:host([playing]) .tab.other ~ .tab.site {
++  translate: calc(var(--slot) * -1) 0;
++}
++
++/* Auto-close: a tab's time runs out and it goes. */
++.list {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  width: 100%;
++}
++
++.list .tab {
++  align-items: center;
++  box-sizing: border-box;
++  display: flex;
++  gap: 6px;
++  height: 14px;
++  padding: 0 4px;
++  transition: none;
++  width: 100%;
++}
++
++.list .tab i {
++  background: color-mix(in srgb, var(--hydrogen-elevated) 30%, transparent);
++  border-radius: 3px;
++  height: 6px;
++  width: 50%;
++}
++
++.list svg {
++  height: 10px;
++  margin-inline-start: auto;
++  rotate: -90deg;
++  width: 10px;
++}
++
++.list circle {
++  fill: none;
++  stroke: var(--hydrogen-accent);
++  stroke-dasharray: 28.3;
++  stroke-dashoffset: 28.3;
++  stroke-width: 2;
++}
++
++:host([playing]) .list circle {
++  animation: run-out 1.2s linear 200ms forwards;
++}
++
++@keyframes run-out {
++  to {
++    stroke-dashoffset: 0;
++  }
++}
++
++:host([playing]) .list .tab.old {
++  animation: leave 360ms var(--ease) 1.5s forwards;
++}
++
++@keyframes leave {
++  to {
++    height: 0;
++    margin-block: -2px;
++    opacity: 0;
++    scale: 0.9;
++  }
++}
++
++/* Each shows where it ends, without moving. */
++@media (prefers-reduced-motion: reduce) {
++  :host([playing]) * {
++    animation-duration: 1ms !important;
++    animation-delay: 0ms !important;
++    transition-delay: 0ms !important;
++    transition-duration: 0ms !important;
++  }
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/appearance_page/hydrogen_explainer.html.ts
+@@ -0,0 +1,55 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++import {html} from '//resources/lit/v3_0/lit.rollup.js';
++
++import type {HydrogenExplainerElement} from './hydrogen_explainer.js';
++
++export function getHtml(this: HydrogenExplainerElement) {
++  // clang-format off
++  return html`<!--_html_template_start_-->
++<div class="art" aria-hidden="true">
++${this.kind === 'colours' ? html`
++  <div class="window" style="--amount: ${this.amount}">
++    <div class="frame"></div>
++    <div class="tabs">
++      <span style="--c: #d95f86"></span>
++      <span style="--c: #3554e6"></span>
++      <span style="--c: #ff8e3c"></span>
++    </div>
++  </div>
++` : ''}
++${this.kind === 'command' ? html`
++  <div class="bar"><span class="glass"></span>
++    <span class="typed">claude, what's on?</span></div>
++  <div class="answer">Ask Claude<kbd>Enter</kbd></div>
++` : ''}
++${this.kind === 'home' ? html`
++  <div class="clock">09:41</div>
++  <div class="chips"><i></i><i></i><i></i><b></b></div>
++` : ''}
++${this.kind === 'group' ? html`
++  <div class="strip">
++    <span class="label">Shop</span>
++    <span class="tab site"></span><span class="tab other"></span>
++    <span class="tab site"></span><span class="tab site"></span>
++  </div>
++` : ''}
++${this.kind === 'close' ? html`
++  <div class="list">
++    <span class="tab"><i></i></span>
++    <span class="tab old"><i></i>
++      <svg viewBox="0 0 12 12"><circle cx="6" cy="6" r="4.5"></circle></svg>
++    </span>
++    <span class="tab"><i></i></span>
++  </div>
++` : ''}
++</div>
++<div class="words">
++  <h3>${this.heading}</h3>
++  <p>${this.text}</p>
++</div>
++<!--_html_template_end_-->`;
++  // clang-format on
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/appearance_page/hydrogen_explainer.ts
+@@ -0,0 +1,85 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++/**
++ * @fileoverview
++ * `hydrogen-explainer` heads a group of Hydrogen's settings, as the setup's
++ * "What Hydrogen adds" page does: a small animation of what the feature does,
++ * a title and a line of text. The animation plays once when the group comes
++ * into view and again when the pointer comes onto it.
++ */
++
++import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import {getCss} from './hydrogen_explainer.css.js';
++import {getHtml} from './hydrogen_explainer.html.js';
++
++export type ExplainerKind = 'colours'|'command'|'home'|'group'|'close';
++
++export class HydrogenExplainerElement extends CrLitElement {
++  static get is() {
++    return 'hydrogen-explainer';
++  }
++
++  static override get styles() {
++    return getCss();
++  }
++
++  override render() {
++    return getHtml.bind(this)();
++  }
++
++  static override get properties() {
++    return {
++      kind: {type: String, reflect: true},
++      heading: {type: String},
++      text: {type: String},
++      // How strongly the colours preview takes the site's colour, 0 to 100.
++      amount: {type: Number},
++      playing_: {type: Boolean, reflect: true, attribute: 'playing'},
++    };
++  }
++
++  accessor kind: ExplainerKind = 'colours';
++  accessor heading: string = '';
++  accessor text: string = '';
++  accessor amount: number = 40;
++  protected accessor playing_: boolean = false;
++
++  private observer_: IntersectionObserver|null = null;
++
++  override connectedCallback() {
++    super.connectedCallback();
++    this.observer_ = new IntersectionObserver(entries => {
++      if (entries.some(entry => entry.isIntersecting)) {
++        this.play_();
++        this.observer_?.disconnect();
++      }
++    }, {threshold: 0.6});
++    this.observer_.observe(this);
++    this.addEventListener('pointerenter', () => this.play_());
++  }
++
++  override disconnectedCallback() {
++    super.disconnectedCallback();
++    this.observer_?.disconnect();
++    this.observer_ = null;
++  }
++
++  // Starts the animation from the beginning.
++  private play_() {
++    this.playing_ = false;
++    requestAnimationFrame(() => {
++      requestAnimationFrame(() => this.playing_ = true);
++    });
++  }
++}
++
++declare global {
++  interface HTMLElementTagNameMap {
++    'hydrogen-explainer': HydrogenExplainerElement;
++  }
++}
++
++customElements.define(HydrogenExplainerElement.is, HydrogenExplainerElement);
+--- a/chrome/browser/resources/settings/settings_menu/settings_menu.css
++++ b/chrome/browser/resources/settings/settings_menu/settings_menu.css
+@@ -19,6 +19,18 @@
+   padding-top: 8px;
+ }
+ 
++/* Hydrogen: rounded rows, as the setup pages' buttons are; the colours come
++ * from settings.html. Hover and press answer at once. */
++.cr-nav-menu-item {
++  border-radius: 12px;
++  margin-inline: 8px;
++  transition: background-color 120ms ease-out, scale 100ms ease-out;
++}
++
++.cr-nav-menu-item:active {
++  scale: 0.98;
++}
++
+ :host-context([settings-refresh-2026]) .cr-nav-menu-item {
+   --cr-nav-menu-item-content-height: 20px;
+   border-radius: 100px;
+--- a/chrome/browser/resources/settings/settings_page/settings_section.css
++++ b/chrome/browser/resources/settings/settings_page/settings_section.css
+@@ -22,12 +22,15 @@
+     padding: 0;
+   }
+ 
++  /* Hydrogen: titles as on the setup pages, large with tight letters. */
+   #title {
+-    font-size: 16px;
+-    font-weight: 500;
+-    line-height: 24px;
++    color: var(--hydrogen-text, inherit);
++    font-size: 22px;
++    font-weight: 600;
++    letter-spacing: -0.02em;
++    line-height: 28px;
+     margin: 0;
+-    padding: 16px 20px;
++    padding: 24px 4px 12px;
+   }
+ 
+   #card {
+@@ -37,22 +40,45 @@
+   }
+ }
+ 
++/* Hydrogen: a section rises into place as it shows, as setup pages do. */
++:host(:not([hidden])) {
++  animation: hydrogen-section-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
++}
++
++@keyframes hydrogen-section-in {
++  from {
++    opacity: 0;
++    translate: 0 12px;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  @keyframes hydrogen-section-in {
++    from {
++      opacity: 0;
++    }
++  }
++}
++
+ #header {
+   display: flex;
+   justify-content: space-between;
+   padding-inline-end: var(--cr-section-padding);
+ }
+ 
++/* Hydrogen: titles as on the setup pages, large with tight letters. */
+ #header .title {
+-  color: var(--cr-primary-text-color);
+-  font-size: 108%;
+-  font-weight: 400;
+-  letter-spacing: .25px;
++  color: var(--hydrogen-text, var(--cr-primary-text-color));
++  font-size: 22px;
++  font-weight: 600;
++  letter-spacing: -0.02em;
++  line-height: 28px;
+   margin-bottom: 12px;
+   margin-top: var(--cr-section-vertical-margin);
+   outline: none;
+-  padding-bottom: 4px;
+-  padding-top: 8px;
++  padding-bottom: 0;
++  padding-inline-start: 4px;
++  padding-top: 12px;
+ }
+ 
+ #feedback {
