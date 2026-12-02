@@ -22,6 +22,7 @@ from _common import USE_REGISTRY, ExtractorEnum
 PATCHES_DIR = ROOT_DIR / 'patches'
 SUBS_CACHE = BUILD_DIR / 'subs.tar.gz'
 NAMESUBS_CACHE = BUILD_DIR / 'namesubs.tar'
+BRANDSUBS_CACHE = BUILD_DIR / 'brandsubs.tar'
 ARM = platform.machine().lower() in ('arm64', 'aarch64')
 
 
@@ -100,6 +101,12 @@ def patches_op(command, check=True):
     python(HELIUM_REPO / 'devutils/update_platform_patches.py', command, PATCHES_DIR,
            check=check)
 
+    # unmerge writes both series files with CRLF on Windows, which rewrites every line.
+    if command == 'unmerge':
+        for series in (PATCHES_DIR / 'series', HELIUM_REPO / 'patches/series'):
+            if series.is_file():
+                series.write_bytes(series.read_bytes().replace(b'\r\n', b'\n'))
+
 
 def setup(*args):
     """[-c] - sets up the dev environment, optionally cloning chromium"""
@@ -147,8 +154,8 @@ def build(*args):
 
 
 def run(*args):
-    """[args] - runs a development build of helium with dev data dir & ui devtools enabled"""
-    profile = Path(os.environ['LOCALAPPDATA']) / 'net.imput.helium.dev'
+    """[args] - runs a development build of hydrogen with dev data dir & ui devtools enabled"""
+    profile = Path(os.environ['LOCALAPPDATA']) / 'net.hydrogen.dev'
 
     # .git is a file in linked worktrees, and a directory in the main checkout.
     # Name a worktree's profile by its whole path under the .wt folder, since
@@ -192,10 +199,17 @@ def namesub():
 
     python(HELIUM_REPO / 'utils/name_substitution.py', '--sub', '-t', SOURCE_TREE,
            '--backup-path', NAMESUBS_CACHE)
+    # shortcut: `he translate` after this leaves renamed strings in English, since its
+    # message IDs use the Helium name. Release builds translate first (scripts/source.py).
+    python(ROOT_DIR / 'scripts/branding.py', '--sub', '-t', SOURCE_TREE,
+           '--backup-path', BRANDSUBS_CACHE)
 
 
 def nameunsub():
     """- undo name substitutions"""
+    if BRANDSUBS_CACHE.exists():
+        python(ROOT_DIR / 'scripts/branding.py', '--unsub', '-t', SOURCE_TREE,
+               '--backup-path', BRANDSUBS_CACHE)
     python(HELIUM_REPO / 'utils/name_substitution.py', '--unsub', '-t', SOURCE_TREE,
            '--backup-path', NAMESUBS_CACHE)
 
@@ -262,6 +276,7 @@ def reset():
     patches_op('unmerge', check=False)
     SUBS_CACHE.unlink(missing_ok=True)
     NAMESUBS_CACHE.unlink(missing_ok=True)
+    BRANDSUBS_CACHE.unlink(missing_ok=True)
 
     if SOURCE_TREE.exists():
         doomed = SOURCE_TREE.with_name(f'src.deleting-{os.getpid()}')

@@ -1,0 +1,136 @@
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -132,6 +132,13 @@
+     {u"Task manager", IDC_TASK_MANAGER},
+ };
+ 
++// Whether the box may move, and not only fade. PrefersReducedMotion() also
++// honours Chromium's --force-prefers-reduced-motion.
++bool Moves() {
++  return gfx::Animation::ShouldRenderRichAnimation() &&
++         !gfx::Animation::PrefersReducedMotion();
++}
++
+ bool HighContrast() {
+   return ui::NativeTheme::GetInstanceForNativeUi()->forced_colors() !=
+          ui::ColorProviderKey::ForcedColors::kNone;
+@@ -408,10 +415,7 @@
+     : browser_view_(browser_view) {}
+ 
+ CommandBar::~CommandBar() {
+-  if (open_) {
+-    browser_view_->GetWidget()->RemoveObserver(this);
+-    browser_view_->GetFocusManager()->RemoveFocusChangeListener(this);
+-  }
++  StopWatchingWindow();
+   if (autocomplete_) {
+     autocomplete_->RemoveObserver(this);
+   }
+@@ -420,6 +424,16 @@
+   widget_.reset();
+ }
+ 
++// When the window closes with the bar open, the view is no longer in it, so
++// the window and its focus manager are kept from when the bar opened.
++void CommandBar::StopWatchingWindow() {
++  window_observation_.Reset();
++  if (focus_manager_) {
++    focus_manager_->RemoveFocusChangeListener(this);
++    focus_manager_ = nullptr;
++  }
++}
++
+ void CommandBar::Toggle() {
+   if (open_) {
+     Close(/*focus_page=*/true);
+@@ -466,7 +480,7 @@
+   Update();
+ 
+   // A bar that is still fading out comes back from where it is.
+-  const bool moves = gfx::Animation::ShouldRenderRichAnimation();
++  const bool moves = Moves();
+   if (appearing) {
+     panel_->layer()->SetOpacity(0);
+     shadow->layer()->SetOpacity(0);
+@@ -478,8 +492,9 @@
+   widget_->Show();
+   widget_->StackAtTop();
+   panel_->field()->RequestFocus();
+-  browser_view_->GetWidget()->AddObserver(this);
+-  browser_view_->GetFocusManager()->AddFocusChangeListener(this);
++  window_observation_.Observe(browser_view_->GetWidget());
++  focus_manager_ = browser_view_->GetFocusManager();
++  focus_manager_->AddFocusChangeListener(this);
+ 
+   views::AnimationBuilder()
+       .SetPreemptionStrategy(
+@@ -497,8 +512,7 @@
+     return;
+   }
+   open_ = false;
+-  browser_view_->GetWidget()->RemoveObserver(this);
+-  browser_view_->GetFocusManager()->RemoveFocusChangeListener(this);
++  StopWatchingWindow();
+   autocomplete_->Stop(AutocompleteStopReason::kClobbered);
+   panel_->SetCanProcessEventsWithinSubtree(false);
+   if (focus_page) {
+@@ -513,7 +527,7 @@
+   // It leaves the way it came.
+   views::View* const shadow = widget_->GetContentsView()->children().front();
+   const gfx::Transform away =
+-      gfx::Animation::ShouldRenderRichAnimation()
++      Moves()
+           ? gfx::GetScaleTransform(gfx::Point(panel_->width() / 2, 0),
+                                    kEnterScale)
+           : gfx::Transform();
+--- a/chrome/browser/hydrogen/command_bar.h
++++ b/chrome/browser/hydrogen/command_bar.h
+@@ -15,6 +15,7 @@
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/raw_ref.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/scoped_observation.h"
+ #include "components/omnibox/browser/autocomplete_controller.h"
+ #include "ui/views/controls/textfield/textfield_controller.h"
+ #include "ui/views/focus/focus_manager.h"
+@@ -82,6 +83,7 @@
+   void Open();
+   void Close(bool focus_page);
+   void CreateWidget();
++  void StopWatchingWindow();
+   // Puts the bar over the page, sized to its list.
+   void Position();
+ 
+@@ -103,6 +105,10 @@
+   const raw_ref<BrowserView> browser_view_;
+   std::unique_ptr<AutocompleteController> autocomplete_;
+   std::unique_ptr<views::Widget> widget_;
++  // The browser window, while the bar is open.
++  base::ScopedObservation<views::Widget, views::WidgetObserver>
++      window_observation_{this};
++  raw_ptr<views::FocusManager> focus_manager_ = nullptr;
+   raw_ptr<Panel> panel_ = nullptr;
+   std::vector<Item> items_;
+   std::vector<raw_ptr<Row>> rows_;
+--- a/chrome/browser/hydrogen/frame_surface.cc
++++ b/chrome/browser/hydrogen/frame_surface.cc
+@@ -7,6 +7,7 @@
+ #include <algorithm>
+ #include <optional>
+ 
++#include "base/command_line.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "build/build_config.h"
+ #include "cc/paint/paint_flags.h"
+@@ -129,7 +130,10 @@
+ 
+ bool GlassAllowed() {
+ #if BUILDFLAG(IS_WIN)
+-  if (!features::ShouldRemoveRedirectionBitmap()) {
++  // The switch is for tests: Chromium has none that reaches this setting.
++  if (!features::ShouldRemoveRedirectionBitmap() ||
++      base::CommandLine::ForCurrentProcess()->HasSwitch(
++          "force-prefers-reduced-transparency")) {
+     return false;
+   }
+   DWORD transparency = 1;

@@ -1,0 +1,536 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -195,6 +195,7 @@
+ 
+ source_set("window_features") {
+   sources = [
++    "group_rules.h",
+     "tab_housekeeper.cc",
+     "tab_housekeeper.h",
+     "tint_controller.cc",
+--- a/chrome/browser/hydrogen/color_math_test.cc
++++ b/chrome/browser/hydrogen/color_math_test.cc
+@@ -11,6 +11,7 @@
+ 
+ #include "chrome/browser/hydrogen/ai_prompt.h"
+ #include "chrome/browser/hydrogen/color_math.h"
++#include "chrome/browser/hydrogen/group_rules.h"
+ #include "chrome/browser/hydrogen/title_badge.h"
+ 
+ namespace {
+@@ -137,6 +138,30 @@
+     CHECK_TRUE(!TitleBadge(title));
+   }
+ 
++  {
++    const auto rules = ParseGroupRules(
++        "Work: GitHub.com/Chromium/, https://jira.example.com, title:stand*up\r\n"
++        "no colon\n: nameless.com\nEmpty:  , title:*, /path\n"
++        " Dev : github.com, localhost:8765\n");
++    CHECK_TRUE(rules.size() == 2 && rules[0].name == "Work" &&
++               rules[0].patterns.size() == 3 && rules[1].name == "Dev");
++    const auto match = [&](const char* host, const char* path,
++                           const char* title) {
++      return MatchGroupRule(rules, host, path, title);
++    };
++    CHECK_TRUE(match("github.com", "/chromium", "") == 0u);
++    CHECK_TRUE(match("gist.github.com", "/Chromium/src", "") == 0u);
++    CHECK_TRUE(match("github.com", "/chromiumos", "") == 1u);
++    CHECK_TRUE(match("notgithub.com", "/", "") == std::nullopt);
++    CHECK_TRUE(match("github.com.evil.test", "/", "") == std::nullopt);
++    CHECK_TRUE(match("jira.example.com", "/x", "") == 0u);
++    CHECK_TRUE(match("example.com", "/", "") == std::nullopt);
++    CHECK_TRUE(match("localhost", "/", "") == 1u);
++    CHECK_TRUE(match("a.test", "/", "Daily Stand-Up notes") == 0u);
++    CHECK_TRUE(match("a.test", "/", "up and stand") == std::nullopt);
++    CHECK_TRUE(ParseGroupRules("").empty());
++  }
++
+   std::printf(failures ? "%d checks failed\n" : "color_math: all checks pass\n",
+               failures);
+   return failures ? 1 : 0;
+--- /dev/null
++++ b/chrome/browser/hydrogen/group_rules.h
+@@ -0,0 +1,157 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// Standard library only, so that color_math_test.cc can check it on its own.
++
++#ifndef CHROME_BROWSER_HYDROGEN_GROUP_RULES_H_
++#define CHROME_BROWSER_HYDROGEN_GROUP_RULES_H_
++
++#include <optional>
++#include <string>
++#include <string_view>
++#include <vector>
++
++namespace hydrogen {
++
++// A grouping rule of the user, written as one line:
++//   Work: github.com/chromium, jira.example.com, title:stand-up
++// A tab matches if any of the patterns does. A pattern is a domain, which
++// covers its subdomains, optionally with the start of a path; or "title:" and
++// words of the page title, where "*" stands for any text. Letter case doesn't
++// matter (shortcut: only ASCII letters; internationalized domains have to be
++// written as punycode).
++struct GroupRule {
++  std::string name;
++  std::vector<std::string> patterns;
++};
++
++inline constexpr std::string_view kTitlePattern = "title:";
++
++inline std::string LowerAscii(std::string_view text) {
++  std::string lower(text);
++  for (char& c : lower) {
++    if (c >= 'A' && c <= 'Z') {
++      c += 'a' - 'A';
++    }
++  }
++  return lower;
++}
++
++inline std::string_view TrimSpaces(std::string_view text) {
++  const size_t first = text.find_first_not_of(" \t\r");
++  if (first == std::string_view::npos) {
++    return std::string_view();
++  }
++  return text.substr(first, text.find_last_not_of(" \t\r") - first + 1);
++}
++
++// The rules of `text`, in order. Lines without a name and a pattern are left
++// out.
++inline std::vector<GroupRule> ParseGroupRules(std::string_view text) {
++  std::vector<GroupRule> rules;
++  while (!text.empty()) {
++    const size_t end = text.find('\n');
++    const std::string_view line = text.substr(0, end);
++    text.remove_prefix(end == std::string_view::npos ? text.size() : end + 1);
++    const size_t colon = line.find(':');
++    if (colon == std::string_view::npos) {
++      continue;
++    }
++    GroupRule rule{std::string(TrimSpaces(line.substr(0, colon))), {}};
++    std::string_view rest = line.substr(colon + 1);
++    while (!rest.empty()) {
++      const size_t comma = rest.find(',');
++      std::string pattern = LowerAscii(TrimSpaces(rest.substr(0, comma)));
++      rest.remove_prefix(comma == std::string_view::npos ? rest.size()
++                                                         : comma + 1);
++      if (pattern.starts_with(kTitlePattern)) {
++        // Something besides wildcards, which would match every tab.
++        if (pattern.find_first_not_of("* ", kTitlePattern.size()) !=
++            std::string::npos) {
++          rule.patterns.push_back(std::move(pattern));
++        }
++        continue;
++      }
++      for (std::string_view prefix : {"https://", "http://", "*."}) {
++        if (pattern.starts_with(prefix)) {
++          pattern.erase(0, prefix.size());
++        }
++      }
++      if (!pattern.empty() && pattern[0] != '/') {
++        rule.patterns.push_back(std::move(pattern));
++      }
++    }
++    if (!rule.name.empty() && !rule.patterns.empty()) {
++      rules.push_back(std::move(rule));
++    }
++  }
++  return rules;
++}
++
++// Whether the parts of `pattern` between its "*" occur in `text` in order.
++inline bool ContainsParts(std::string_view text, std::string_view pattern) {
++  size_t at = 0;
++  while (!pattern.empty()) {
++    const size_t star = pattern.find('*');
++    const std::string_view part = TrimSpaces(pattern.substr(0, star));
++    pattern.remove_prefix(star == std::string_view::npos ? pattern.size()
++                                                         : star + 1);
++    at = text.find(part, at);
++    if (at == std::string_view::npos) {
++      return false;
++    }
++    at += part.size();
++  }
++  return true;
++}
++
++// `host`, `path` and `title` in lower case.
++inline bool MatchesPattern(std::string_view pattern,
++                           std::string_view host,
++                           std::string_view path,
++                           std::string_view title) {
++  if (pattern.starts_with(kTitlePattern)) {
++    return ContainsParts(title, pattern.substr(kTitlePattern.size()));
++  }
++  const size_t slash = pattern.find('/');
++  std::string_view domain = pattern.substr(0, slash);
++  domain = domain.substr(0, domain.find(':'));
++  if (!host.ends_with(domain) ||
++      (host.size() > domain.size() &&
++       host[host.size() - domain.size() - 1] != '.')) {
++    return false;
++  }
++  std::string_view start =
++      slash == std::string_view::npos ? "" : pattern.substr(slash);
++  while (start.ends_with('/')) {
++    start.remove_suffix(1);
++  }
++  // Whole segments: "/a" covers "/a/b" but not "/ab".
++  return path.starts_with(start) &&
++         (start.empty() || path.size() == start.size() ||
++          path[start.size()] == '/');
++}
++
++// The first rule that the tab matches.
++inline std::optional<size_t> MatchGroupRule(
++    const std::vector<GroupRule>& rules,
++    std::string_view host,
++    std::string_view path,
++    std::string_view title) {
++  const std::string lower_host = LowerAscii(host);
++  const std::string lower_path = LowerAscii(path);
++  const std::string lower_title = LowerAscii(title);
++  for (size_t i = 0; i < rules.size(); ++i) {
++    for (const std::string& pattern : rules[i].patterns) {
++      if (MatchesPattern(pattern, lower_host, lower_path, lower_title)) {
++        return i;
++      }
++    }
++  }
++  return std::nullopt;
++}
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_GROUP_RULES_H_
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -21,6 +21,7 @@
+   registry->RegisterListPref(kSeparateLoginsPref);
+   registry->RegisterIntegerPref(kAutoCloseHoursPref, 0);
+   registry->RegisterBooleanPref(kAutoGroupPref, true);
++  registry->RegisterStringPref(kGroupRulesPref, std::string());
+   registry->RegisterBooleanPref(kAiKeywordsAddedPref, false);
+   registry->RegisterIntegerPref(kAiDestinationPref,
+                                 std::to_underlying(AiDestination::kTab));
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -38,6 +38,9 @@
+ 
+ // Where the command bar opens a question to an assistant: an AiDestination.
+ // Alt+Enter opens it in the other place.
++// The user's grouping rules, one per line (see group_rules.h).
++inline constexpr char kGroupRulesPref[] = "hydrogen.tabs.group_rules";
++
+ inline constexpr char kSeparateLoginsPref[] = "hydrogen.separate_logins";
+ 
+ inline constexpr char kAiDestinationPref[] = "hydrogen.ai.destination";
+--- a/chrome/browser/hydrogen/tab_housekeeper.cc
++++ b/chrome/browser/hydrogen/tab_housekeeper.cc
+@@ -13,6 +13,7 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/hydrogen/group_rules.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/site.h"
+ #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+@@ -104,6 +105,12 @@
+       FROM_HERE, test.is_positive() ? test : kCloseCheckInterval,
+       base::BindRepeating(&TabHousekeeper::CloseUnusedTabs,
+                           base::Unretained(this)));
++  pref_changes_.Init(prefs);
++  for (const char* pref : {kAutoGroupPref, kGroupRulesPref}) {
++    pref_changes_.Add(pref,
++                      base::BindRepeating(&TabHousekeeper::ScheduleGrouping,
++                                          base::Unretained(this)));
++  }
+   ScheduleGrouping();
+ }
+ 
+@@ -249,7 +256,29 @@
+   return std::nullopt;
+ }
+ 
+-bool TabHousekeeper::GroupOnce() {
++tab_groups::TabGroupId TabHousekeeper::MakeGroup(
++    const std::vector<int>& tabs,
++    const std::u16string& name) {
++  const tab_groups::TabGroupId group = model_->AddToNewGroup(tabs);
++  // One of the colours after grey, the same each time for a name.
++  const auto color = static_cast<tab_groups::TabGroupColorId>(
++      1 + base::PersistentHash(base::UTF16ToUTF8(name)) %
++              (static_cast<int>(tab_groups::TabGroupColorId::kNumEntries) - 1));
++  model_->ChangeTabGroupVisuals(group,
++                                tab_groups::TabGroupVisualData(name, color),
++                                /*is_customized=*/true);
++  return group;
++}
++
++bool TabHousekeeper::GroupOnce(const std::vector<GroupRule>& rules) {
++  const bool by_site = prefs_->GetBoolean(kAutoGroupPref);
++  const bool by_title = std::ranges::any_of(rules, [](const GroupRule& rule) {
++    return std::ranges::any_of(rule.patterns, [](const std::string& pattern) {
++      return pattern.starts_with(kTitlePattern);
++    });
++  });
++  // The tabs that each rule takes, and the others by site.
++  std::map<size_t, std::vector<int>> ruled;
+   std::map<std::string, std::vector<int>> loose;
+   for (int i = 0; i < model_->count(); ++i) {
+     content::WebContents* const contents = model_->GetWebContentsAt(i);
+@@ -257,8 +286,34 @@
+     if (url.SchemeIsHTTPOrHTTPS() && !model_->IsTabPinned(i) &&
+         !model_->GetTabGroupForTab(i) && !model_->GetSplitForTab(i) &&
+         !PlacedByHand::FromWebContents(contents)) {
+-      loose[SiteOf(url)].push_back(i);
++      if (const auto rule = MatchGroupRule(
++              rules, url.host(), url.path(),
++              base::UTF16ToUTF8(contents->GetTitle()))) {
++        ruled[*rule].push_back(i);
++      } else if (by_site && !(by_title && contents->IsLoading())) {
++        // A page that is loading may yet get a title that a rule matches.
++        loose[SiteOf(url)].push_back(i);
++      }
++    }
++  }
++
++  // The first rule first. Its group is the one with its name, however many tabs
++  // it has.
++  if (!ruled.empty()) {
++    const auto& [rule, indices] = *ruled.begin();
++    const std::u16string name = base::UTF8ToUTF16(rules[rule].name);
++    for (int i = 0; i < model_->count(); ++i) {
++      const auto group = model_->GetTabGroupForTab(i);
++      if (group && model_->group_model()
++                           ->GetTabGroup(*group)
++                           ->visual_data()
++                           ->title() == name) {
++        model_->AddToExistingGroup(indices, *group);
++        return true;
++      }
+     }
++    MakeGroup(indices, name);
++    return true;
+   }
+ 
+   for (const auto& [site, indices] : loose) {
+@@ -270,28 +325,18 @@
+       continue;
+     }
+ 
+-    const tab_groups::TabGroupId group = model_->AddToNewGroup(indices);
+-    groups_.insert_or_assign(site, group);
+-    // One of the colours after grey, the same each time for a site.
+-    const auto color = static_cast<tab_groups::TabGroupColorId>(
+-        1 + base::PersistentHash(site) %
+-                (static_cast<int>(
+-                     tab_groups::TabGroupColorId::kNumEntries) -
+-                 1));
+-    model_->ChangeTabGroupVisuals(
+-        group,
+-        tab_groups::TabGroupVisualData(GroupName(site), color),
+-        /*is_customized=*/true);
++    groups_.insert_or_assign(site, MakeGroup(indices, GroupName(site)));
+     return true;
+   }
+   return false;
+ }
+ 
+ void TabHousekeeper::GroupTabs() {
+-  if (!model_ || !model_->SupportsTabGroups() ||
+-      !prefs_->GetBoolean(kAutoGroupPref) || model_->closing_all()) {
++  if (!model_ || !model_->SupportsTabGroups() || model_->closing_all()) {
+     return;
+   }
++  const std::vector<GroupRule> rules =
++      ParseGroupRules(prefs_->GetString(kGroupRulesPref));
+   // Tabs don't move while the mouse may be dragging one.
+   if (aura::Env::GetInstance()->IsMouseButtonDown()) {
+     ScheduleGrouping();
+@@ -300,7 +345,7 @@
+   // Grouping moves tabs, so each change starts from fresh indices. The bound
+   // only guards against a change that fails to take.
+   grouping_ = true;
+-  for (int i = 0; i < 100 && GroupOnce(); ++i) {
++  for (int i = 0; i < 100 && GroupOnce(rules); ++i) {
+   }
+   grouping_ = false;
+ }
+--- a/chrome/browser/hydrogen/tab_housekeeper.h
++++ b/chrome/browser/hydrogen/tab_housekeeper.h
+@@ -8,11 +8,13 @@
+ #include <map>
+ #include <optional>
+ #include <string>
++#include <vector>
+ 
+ #include "base/memory/raw_ptr.h"
+ #include "base/time/time.h"
+ #include "base/timer/timer.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "components/prefs/pref_change_registrar.h"
+ #include "components/tab_groups/tab_group_id.h"
+ 
+ class PrefService;
+@@ -24,8 +26,11 @@
+ 
+ namespace hydrogen {
+ 
++struct GroupRule;
++
+ // Keeps one window's tab list tidy: closes tabs unused for the time set in the
+-// preferences, and groups tabs of a site once there are three.
++// preferences, groups tabs by the user's rules, and tabs of a site once there
++// are three.
+ class TabHousekeeper : public TabStripModelObserver {
+  public:
+   TabHousekeeper(TabStripModel* model, PrefService* prefs);
+@@ -55,8 +60,11 @@
+   void ScheduleGrouping();
+   std::optional<tab_groups::TabGroupId> FindGroup(
+       const std::string& site) const;
++  // Makes a group of `tabs` with this name.
++  tab_groups::TabGroupId MakeGroup(const std::vector<int>& tabs,
++                                   const std::u16string& name);
+   // Makes at most one change, and returns whether it made one.
+-  bool GroupOnce();
++  bool GroupOnce(const std::vector<GroupRule>& rules);
+   void GroupTabs();
+ 
+   raw_ptr<TabStripModel> model_;
+@@ -66,6 +74,7 @@
+   // The groups made here, by the site they hold.
+   std::map<std::string, tab_groups::TabGroupId> groups_;
+   bool grouping_ = false;
++  PrefChangeRegistrar pref_changes_;
+ };
+ 
+ }  // namespace hydrogen
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -247,6 +247,8 @@
+       settings_api::PrefType::kString;
+   (*s_allowlist)[::hydrogen::kAutoCloseHoursPref] =
+       settings_api::PrefType::kNumber;
++  (*s_allowlist)[::hydrogen::kGroupRulesPref] =
++      settings_api::PrefType::kString;
+   (*s_allowlist)[::hydrogen::kAutoGroupPref] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kAiDestinationPref] =
+--- a/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
++++ b/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
+@@ -49,6 +49,22 @@
+   </settings-toggle-button>
+ 
+   <div class="cr-row">
++    <div class="flex cr-padded-text">
++      <div class="secondary">
++        One group per line: its name, a colon, then sites or title words,
++        separated by commas. The first line that matches a tab wins, even for a
++        single tab.
++      </div>
++      <cr-textarea id="hydrogenGroupRules" label="Your grouping rules"
++          placeholder="Work: github.com/chromium, jira.example.com, title:stand-up"
++          rows="4" autogrow on-input="onGroupRulesInput_"
++          on-focusout="saveGroupRules_">
++      </cr-textarea>
++      <div class="secondary" role="status">[[groupRulesProblem_]]</div>
++    </div>
++  </div>
++
++  <div class="cr-row">
+     <div class="flex cr-padded-text" aria-hidden="true">
+       Close tabs that haven't been used for
+       <div class="secondary">
+--- a/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.ts
+@@ -2,12 +2,15 @@
+ // You can use, redistribute, and/or modify this source code under
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
++import 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
+ import '../controls/settings_dropdown_menu.js';
+ import '../controls/settings_toggle_button.js';
+ import '../settings_page/settings_section.js';
+ 
+ import {PolymerElement} from 'chrome://resources/polymer/v3_0/polymer/polymer_bundled.min.js';
+ 
++import type {CrTextareaElement} from 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
++
+ import type {DropdownMenuOptionList} from '../controls/settings_dropdown_menu.js';
+ 
+ import {getTemplate} from './appearance_behavior_page.html.js';
+@@ -23,6 +26,8 @@
+ 
+   static get properties() {
+     return {
++      groupRulesProblem_: String,
++
+       autoCloseOptions: {
+         type: Array,
+         value: (): DropdownMenuOptionList => [
+@@ -36,6 +41,57 @@
+   }
+ 
+   declare autoCloseOptions: DropdownMenuOptionList;
++  declare private groupRulesProblem_: string;
++  private groupRulesEdited_: boolean = false;
++  private saveOnLeave_ = () => this.saveGroupRules_();
++
++  override connectedCallback() {
++    super.connectedCallback();
++    window.addEventListener('pagehide', this.saveOnLeave_);
++    chrome.settingsPrivate.getPref('hydrogen.tabs.group_rules').then(pref => {
++      if (!this.groupRulesEdited_) {
++        this.groupRulesField_().value = pref.value;
++        this.onGroupRulesInput_();
++        this.groupRulesEdited_ = false;
++      }
++    });
++  }
++
++  override disconnectedCallback() {
++    super.disconnectedCallback();
++    window.removeEventListener('pagehide', this.saveOnLeave_);
++    this.saveGroupRules_();
++  }
++
++  private groupRulesField_(): CrTextareaElement {
++    return this.shadowRoot!.querySelector<CrTextareaElement>(
++        '#hydrogenGroupRules')!;
++  }
++
++  // Names the lines that make no rule, so that none is ignored unnoticed.
++  private onGroupRulesInput_() {
++    this.groupRulesEdited_ = true;
++    const ignored =
++        (this.groupRulesField_().value || '')
++            .split('\n')
++            .map((line, index) => ({line: line.trim(), number: index + 1}))
++            .filter(
++                ({line}) => line && !/^[^:]*[^:\s][^:]*:.*[^\s,*]/.test(line))
++            .map(({number}) => number);
++    this.groupRulesProblem_ = ignored.length ?
++        `Not a rule yet: line ${ignored.join(', ')}. ` +
++            'A rule needs a name, a colon and a site or title.' :
++        '';
++  }
++
++  // Saved on leaving the field, so that half a rule doesn't group tabs.
++  private saveGroupRules_() {
++    if (this.groupRulesEdited_) {
++      this.groupRulesEdited_ = false;
++      chrome.settingsPrivate.setPref(
++          'hydrogen.tabs.group_rules', this.groupRulesField_().value || '');
++    }
++  }
+ }
+ 
+ declare global {

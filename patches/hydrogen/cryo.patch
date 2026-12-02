@@ -1,0 +1,260 @@
+--- a/chrome\browser\hydrogen\command_bar.cc
++++ b/chrome\browser\hydrogen\command_bar.cc
+@@ -106,7 +106,8 @@ constexpr size_t kMatchingCommands = 3;
+ constexpr float kEnterScale = 0.97f;
+ constexpr base::TimeDelta kEnterTime = base::Milliseconds(180);
+ constexpr base::TimeDelta kExitTime = base::Milliseconds(120);
+-constexpr SkColor kCobalt = SkColorSetRGB(0x35, 0x54, 0xE6);
++// Subzero Cherenkov's Arc Cyan.
++constexpr SkColor kArcCyan = SkColorSetRGB(0x06, 0xB6, 0xD4);
+ 
+ struct Command {
+   const char16_t* name;
+@@ -305,7 +306,7 @@ class CommandBar::Row : public views::Bu
+       const int alpha = (IsDarkTheme(*this) ? 0x59 : 0x2E) +
+                         (GetState() == STATE_PRESSED ? 0x33 : 0);
+       SetBackground(views::CreateRoundedRectBackground(
+-          SkColorSetA(kCobalt, alpha), kRowRadius));
++          SkColorSetA(kArcCyan, alpha), kRowRadius));
+     }
+     SchedulePaint();
+   }
+--- a/chrome\browser\hydrogen\frame_surface.cc
++++ b/chrome\browser\hydrogen\frame_surface.cc
+@@ -45,15 +45,15 @@ namespace hydrogen {
+ namespace {
+ 
+ // Brand neutrals from the design guide.
+-constexpr SkColor kDarkSurface = SkColorSetRGB(0x13, 0x18, 0x22);
++constexpr SkColor kDarkSurface = SkColorSetRGB(0x10, 0x13, 0x1C);
+ constexpr SkColor kLightSurface = SkColorSetRGB(0xF1, 0xF5, 0xF9);
+ // The faintest text drawn on the surface, which the tint keeps readable.
+ constexpr SkColor kDarkSecondaryText = SkColorSetRGB(0x94, 0xA3, 0xB8);
+ constexpr SkColor kLightSecondaryText = SkColorSetRGB(0x47, 0x55, 0x69);
+-// Brand gradient stops: cobalt, nebula pink, solar orange.
+-constexpr SkColor kCobalt = SkColorSetRGB(0x35, 0x54, 0xE6);
+-constexpr SkColor kPink = SkColorSetRGB(0xD9, 0x5F, 0x86);
+-constexpr SkColor kOrange = SkColorSetRGB(0xFF, 0x8E, 0x3C);
++// Brand washes, Subzero Cherenkov: Arc Cyan, Abyssal Navy, Glacial Ice.
++constexpr SkColor kArcCyan = SkColorSetRGB(0x06, 0xB6, 0xD4);
++constexpr SkColor kAbyssalNavy = SkColorSetRGB(0x1E, 0x3A, 0x8A);
++constexpr SkColor kGlacialIce = SkColorSetRGB(0xE0, 0xF2, 0xFE);
+ 
+ // How opaque the surface is over glass. Dark text on a light surface needs more
+ // of it to stay readable over a busy desktop.
+@@ -223,8 +223,8 @@ void PaintFrameSurface(gfx::Canvas* canv
+   const std::optional<Palette3> own = OwnPalette(*prefs);
+   const Palette3 washes =
+       own ? *own
+-          : Palette3{accent.value_or(kCobalt), accent.value_or(kPink),
+-                     accent.value_or(kOrange)};
++          : Palette3{accent.value_or(kArcCyan), accent.value_or(kAbyssalNavy),
++                     accent.value_or(kGlacialIce)};
+   PaintWash(canvas, bounds, {x(0.18f), height * 0.12f}, radius, washes[0],
+             0.20f * strength);
+   PaintWash(canvas, bounds, {x(0.84f), height * 0.50f}, radius * 0.85f,
+--- a/chrome\browser\hydrogen\prefs.cc
++++ b/chrome\browser\hydrogen\prefs.cc
+@@ -20,7 +20,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterIntegerPref(kPalettePref,
+                                 std::to_underlying(Palette::kHydrogen));
+   // The brand colours, as a start for editing.
+-  registry->RegisterStringPref(kCustomColorsPref, "#3554e6,#d95f86,#ff8e3c");
++  registry->RegisterStringPref(kCustomColorsPref, "#06b6d4,#1e3a8a,#e0f2fe");
+   // The names of the separate logins that have data.
+   registry->RegisterListPref(kSeparateLoginsPref);
+   registry->RegisterDictionaryPref(kSavedTabLoginsPref);
+--- a/components\helium_onboarding\src\app.css
++++ b/components\helium_onboarding\src\app.css
+@@ -21,15 +21,15 @@
+     --tooltip-bg: #ffffff;
+     --tooltip-shadow: rgba(15, 23, 42, 0.16);
+     --helium-elevated: #1e2a4a;
+-    --helium-blue: #3554e6;
+-    --helium-blue-hover: #4361ea;
+-    --helium-blue-press: #2c47c4;
++    --helium-blue: #1e3a8a;
++    --helium-blue-hover: #23449f;
++    --helium-blue-press: #172e6e;
+     --mid-border-radius: 16px;
+     --card-border-radius: 24px;
+     --ambient:
+-        radial-gradient(ellipse 60% 52% at 18% 18%, rgba(53, 84, 230, 0.24), transparent 70%),
+-        radial-gradient(ellipse 56% 48% at 84% 48%, rgba(217, 95, 134, 0.2), transparent 70%),
+-        radial-gradient(ellipse 58% 48% at 50% 90%, rgba(255, 142, 60, 0.22), transparent 68%);
++        radial-gradient(ellipse 60% 52% at 18% 18%, rgba(6, 182, 212, 0.22), transparent 70%),
++        radial-gradient(ellipse 56% 48% at 84% 48%, rgba(30, 58, 138, 0.3), transparent 70%),
++        radial-gradient(ellipse 58% 48% at 50% 90%, rgba(224, 242, 254, 0.1), transparent 68%);
+ }
+ 
+ @media (prefers-color-scheme: dark) {
+@@ -37,18 +37,19 @@
+         --primary: #f8fafc;
+         --secondary: #a7b4c9;
+         --tertiary: #7d8ba3;
+-        --bg-surface: #0b0e14;
+-        --bg-gradient-start: #0b0e14;
++        --bg-surface: #090b10;
++        --bg-gradient-start: #090b10;
+         --tooltip-bg: #1a2130;
+         --tooltip-shadow: rgba(0, 0, 0, 0.42);
+         --helium-elevated: #b8c4e0;
++        --helium-blue: #06b6d4;
+     }
+ }
+ 
+ button.primary,
+ .button.primary {
+     color: #ffffff;
+-    background-image: linear-gradient(135deg, #3554e6, #5d5ce6);
++    background-image: linear-gradient(135deg, #1e3a8a, #0e7490);
+ 
+     &:disabled {
+         background-image: none;
+--- a/chrome\browser\resources\new_tab_page\app.css
++++ b/chrome\browser\resources\new_tab_page\app.css
+@@ -568,6 +568,7 @@ ntp-lens-upload-dialog {
+   --hydrogen-edge: rgba(0, 0, 0, 0.12);
+   --hydrogen-text: #0f172a;
+   --hydrogen-muted: #475569;
++  --hydrogen-accent: #1e3a8a;
+   /* safe: children wider than this column are start-aligned instead of
+    * centered, so they can't spill over #lhsWrapper. */
+   align-items: safe center;
+@@ -583,11 +584,11 @@ ntp-lens-upload-dialog {
+ 
+ :host(:not([show-background-image_])) #rhsContent {
+   background:
+-      radial-gradient(ellipse 60% 52% at 18% 18%, rgba(53, 84, 230, 0.24),
++      radial-gradient(ellipse 60% 52% at 18% 18%, rgba(6, 182, 212, 0.22),
+           transparent 70%),
+-      radial-gradient(ellipse 56% 48% at 84% 48%, rgba(217, 95, 134, 0.2),
++      radial-gradient(ellipse 56% 48% at 84% 48%, rgba(30, 58, 138, 0.3),
+           transparent 70%),
+-      radial-gradient(ellipse 58% 48% at 50% 90%, rgba(255, 142, 60, 0.22),
++      radial-gradient(ellipse 58% 48% at 50% 90%, rgba(224, 242, 254, 0.1),
+           transparent 68%),
+       var(--hydrogen-canvas);
+ }
+@@ -652,7 +653,7 @@ ntp-lens-upload-dialog {
+ }
+ 
+ .hydrogen-assistant:hover {
+-  border-color: #3554e6;
++  border-color: var(--hydrogen-accent);
+ }
+ 
+ /* Feedback on press, not on release. */
+@@ -699,7 +700,7 @@ ntp-lens-upload-dialog {
+ }
+ 
+ #hydrogenSettings:focus-visible {
+-  outline: 2px solid #3554e6;
++  outline: 2px solid var(--hydrogen-accent);
+   outline-offset: 2px;
+ }
+ 
+@@ -719,7 +720,7 @@ ntp-lens-upload-dialog {
+ }
+ 
+ .hydrogen-assistant:focus-visible {
+-  outline: 2px solid #3554e6;
++  outline: 2px solid var(--hydrogen-accent);
+   outline-offset: 2px;
+ }
+ 
+@@ -823,7 +824,7 @@ ntp-lens-upload-dialog {
+ }
+ 
+ #hydrogenSearch:focus-visible {
+-  outline: 2px solid #3554e6;
++  outline: 2px solid var(--hydrogen-accent);
+   outline-offset: 2px;
+ }
+ 
+@@ -836,11 +837,12 @@ ntp-lens-upload-dialog {
+ 
+ @media (prefers-color-scheme: dark) {
+   #rhsContent {
+-    --hydrogen-canvas: #0b0e14;
+-    --hydrogen-box: #171d2a;
++    --hydrogen-canvas: #090b10;
++    --hydrogen-box: #161b28;
+     --hydrogen-edge: rgba(255, 255, 255, 0.17);
+     --hydrogen-text: #f8fafc;
+     --hydrogen-muted: #94a3b8;
++    --hydrogen-accent: #06b6d4;
+   }
+ }
+ 
+--- a/components\helium_onboarding\src\components\BrowserImportGraphic.svelte
++++ b/components\helium_onboarding\src\components\BrowserImportGraphic.svelte
+@@ -121,7 +121,7 @@
+         padding: calc(var(--size-px) * 0.14);
+         border: 1px solid rgba(255, 255, 255, 0.14);
+         border-radius: 26%;
+-        background: #131822;
++        background: #10131c;
+         box-shadow: 0 18px 40px rgba(53, 84, 230, 0.3);
+     }
+ 
+--- a/components\helium_onboarding\src\components\PageNavigation.svelte
++++ b/components\helium_onboarding\src\components\PageNavigation.svelte
+@@ -143,7 +143,7 @@
+ 
+         & span.current {
+             width: 28px;
+-            background: linear-gradient(90deg, #3554e6, #d95f86, #ff8e3c);
++            background: linear-gradient(90deg, #1e3a8a, #06b6d4);
+         }
+     }
+ 
+--- a/components\helium_onboarding\src\pages\Features.svelte
++++ b/components\helium_onboarding\src\pages\Features.svelte
+@@ -288,8 +288,8 @@
+             width: calc(var(--cell) * 2 + 6px);
+             height: calc(var(--cell) * 2 + 6px);
+             border-radius: 10px;
+-            background: linear-gradient(135deg, #3554e6, #d95f86 60%, #ff8e3c);
+-            box-shadow: 0 6px 18px rgba(53, 84, 230, 0.35);
++            background: linear-gradient(135deg, #e0f2fe, #06b6d4 55%, #1e3a8a);
++            box-shadow: 0 6px 18px rgba(6, 182, 212, 0.35);
+             transform-origin: top left;
+             scale: 0.47;
+         }
+--- a/chrome\browser\ui\views\tabs\common\vertical_tab_style_views.cc
++++ b/chrome\browser\ui\views\tabs\common\vertical_tab_style_views.cc
+@@ -232,8 +232,8 @@ void VerticalTabStyleViews::PaintTabBack
+   }
+ 
+   // Hydrogen: each tab wears a soft wash of its favicon's colour, the showing
+-  // one more strongly and with an outline. A showing tab without a colourful
+-  // favicon wears the brand gradient.
++  // one more strongly and with an outline; a black or white favicon gives grey.
++  // A showing tab without a favicon picture wears the brand gradient.
+   const bool hydrogen_wash =
+       !fill_id.has_value() && helium::ShouldUseNativeFrameMaterials(
+                                   delegate_->GetBrowserWindowInterface());
+@@ -267,9 +267,10 @@ void VerticalTabStyleViews::PaintTabBack
+         SkPoint::Make(area.x(), area.y()),
+         SkPoint::Make(area.right(), area.bottom())};
+     const SkColor4f stops[] = {
+-        SkColor4f::FromColor(SkColorSetARGB(0x2E, 0x35, 0x54, 0xE6)),
+-        SkColor4f::FromColor(SkColorSetARGB(0x29, 0xD9, 0x5F, 0x86)),
+-        SkColor4f::FromColor(SkColorSetARGB(0x2E, 0xFF, 0x8E, 0x3C))};
++        // Subzero Cherenkov: Glacial Ice, Arc Cyan, Abyssal Navy.
++        SkColor4f::FromColor(SkColorSetARGB(0x24, 0xE0, 0xF2, 0xFE)),
++        SkColor4f::FromColor(SkColorSetARGB(0x2E, 0x06, 0xB6, 0xD4)),
++        SkColor4f::FromColor(SkColorSetARGB(0x3A, 0x1E, 0x3A, 0x8A))};
+     cc::PaintFlags wash;
+     wash.setAntiAlias(true);
+     wash.setShader(cc::PaintShader::MakeLinearGradient(
+@@ -281,7 +282,7 @@ void VerticalTabStyleViews::PaintTabBack
+     outline.setAntiAlias(true);
+     outline.setStyle(cc::PaintFlags::kStroke_Style);
+     outline.setStrokeWidth(2 * scale);
+-    outline.setColor(SkColorSetARGB(0x5C, 0xD9, 0x5F, 0x86));
++    outline.setColor(SkColorSetARGB(0x5C, 0x06, 0xB6, 0xD4));
+     canvas->DrawPath(fill_path, outline);
+   }
+ 

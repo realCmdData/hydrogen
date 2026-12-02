@@ -1,3 +1,6 @@
-generated/app.ico chrome/app/theme/chromium/win/chromium.ico
+# Drawn from the brand guide at every size, so not generated from the PNG.
+hydrogen/app.ico chrome/app/theme/chromium/win/chromium.ico
+hydrogen/app.ico chrome/installer/mini_installer/mini_installer.ico
+hydrogen/app.ico chrome/installer/setup/setup.ico
 generated/document.ico chrome/app/theme/chromium/win/chromium_doc.ico
 generated/document.ico chrome/app/theme/chromium/win/chromium_pdf.ico

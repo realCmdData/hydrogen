@@ -1,0 +1,1859 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -104,35 +104,6 @@ source_set("surface") {
+   }
+ }
+ 
+-source_set("sidebar_header") {
+-  sources = [
+-    "sidebar_header.cc",
+-    "sidebar_header.h",
+-  ]
+-  public_deps = [
+-    "//chrome/browser/ui/tabs:tab_strip",
+-    "//content/public/browser",
+-    "//ui/views",
+-  ]
+-  deps = [
+-    "//base",
+-    "//chrome/app:command_ids",
+-    "//chrome/browser/ssl",
+-    "//chrome/browser/ui:browser_commands",
+-    "//chrome/browser/ui/browser_window",
+-    "//chrome/browser/ui/views/frame:browser_view_header",
+-    "//components/security_state/core",
+-    "//components/strings",
+-    "//components/url_formatter",
+-    "//components/vector_icons",
+-    "//ui/base",
+-    "//ui/color",
+-    "//ui/gfx",
+-    "//ui/strings",
+-    "//url",
+-  ]
+-}
+-
+ source_set("ai_keywords") {
+   sources = [
+     "ai_keywords.cc",
+@@ -190,6 +161,7 @@ source_set("command_bar") {
+     "//ui/gfx",
+     "//ui/gfx/geometry:geometry_skia",
+     "//ui/native_theme",
++    "//ui/views/controls/webview",
+   ]
+ }
+ 
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/i18n/case_conversion.h"
++#include "base/no_destructor.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -75,6 +76,7 @@
+ #include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/label.h"
+ #include "ui/views/controls/textfield/textfield.h"
++#include "ui/views/controls/webview/webview.h"
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/box_layout_view.h"
+ #include "ui/views/layout/fill_layout.h"
+@@ -427,7 +429,7 @@ CommandBar::~CommandBar() {
+ // When the window closes with the bar open, the view is no longer in it, so
+ // the window and its focus manager are kept from when the bar opened.
+ void CommandBar::StopWatchingWindow() {
+-  window_observation_.Reset();
++  anchor_observation_.Reset();
+   if (focus_manager_) {
+     focus_manager_->RemoveFocusChangeListener(this);
+     focus_manager_ = nullptr;
+@@ -442,6 +444,33 @@ void CommandBar::Toggle() {
+   }
+ }
+ 
++base::RepeatingCallbackList<void(content::WebContents*, bool)>&
++NewTabPageCoveredCallbacks() {
++  static base::NoDestructor<
++      base::RepeatingCallbackList<void(content::WebContents*, bool)>>
++      callbacks;
++  return *callbacks;
++}
++
++void CommandBar::Show() {
++  // The tab may have changed since the bar was asked for.
++  if (!IsOnNewTabPage()) {
++    return;
++  }
++  if (open_) {
++    panel_->field()->RequestFocus();
++  } else {
++    Open();
++  }
++}
++
++bool CommandBar::IsOnNewTabPage() const {
++  content::WebContents* const contents =
++      browser_view_->browser()->GetTabStripModel()->GetActiveWebContents();
++  return contents && !browser_view_->GetProfile()->IsOffTheRecord() &&
++         contents->GetVisibleURL() == GURL(chrome::kChromeUINewTabURL);
++}
++
+ void CommandBar::CreateWidget() {
+   Profile* const profile = browser_view_->GetProfile();
+   autocomplete_ = std::make_unique<AutocompleteController>(
+@@ -480,8 +509,12 @@ void CommandBar::Open() {
+   panel_->SetCanProcessEventsWithinSubtree(true);
+   Update();
+ 
++  // On the New Tab page it takes the place of the page's search box at once: a
++  // box that fades or grows in over another looks like two.
++  const bool in_place = IsOnNewTabPage();
++
+   // A bar that is still fading out comes back from where it is.
+-  const bool moves = Moves();
++  const bool moves = Moves() && !in_place;
+   if (appearing) {
+     panel_->layer()->SetOpacity(0);
+     shadow->layer()->SetOpacity(0);
+@@ -492,16 +525,24 @@ void CommandBar::Open() {
+   }
+   widget_->Show();
+   widget_->StackAtTop();
++  panel_->field()->SetFocusBehavior(views::View::FocusBehavior::ALWAYS);
+   panel_->field()->RequestFocus();
+-  window_observation_.Observe(browser_view_->GetWidget());
++  anchor_observation_.Observe(Anchor());
+   focus_manager_ = browser_view_->GetFocusManager();
+   focus_manager_->AddFocusChangeListener(this);
++  if (in_place) {
++    covered_page_ = browser_view_->browser()
++                        ->GetTabStripModel()
++                        ->GetActiveWebContents()
++                        ->GetWeakPtr();
++    NewTabPageCoveredCallbacks().Notify(covered_page_.get(), true);
++  }
+ 
+   views::AnimationBuilder()
+       .SetPreemptionStrategy(
+           ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
+       .Once()
+-      .SetDuration(kEnterTime)
++      .SetDuration(in_place ? base::TimeDelta() : kEnterTime)
+       .SetOpacity(panel_->layer(), 1.0f, gfx::Tween::EASE_OUT)
+       .SetOpacity(shadow->layer(), 1.0f, gfx::Tween::EASE_OUT)
+       .SetTransform(panel_->layer(), gfx::Transform(),
+@@ -524,6 +565,20 @@ void CommandBar::Close(bool focus_page)
+       contents->Focus();
+     }
+   }
++  // A closed bar must not get the focus back, which a tab that was left with
++  // the bar open would otherwise restore.
++  if (panel_->field()->HasFocus()) {
++    panel_->field()->GetFocusManager()->ClearFocus();
++  }
++  panel_->field()->SetFocusBehavior(views::View::FocusBehavior::NEVER);
++
++  if (covered_page_) {
++    // The page's own box takes its place again.
++    widget_->Hide();
++    NewTabPageCoveredCallbacks().Notify(covered_page_.get(), false);
++    covered_page_.reset();
++    return;
++  }
+ 
+   // It leaves the way it came.
+   views::View* const shadow = widget_->GetContentsView()->children().front();
+@@ -549,16 +604,29 @@ void CommandBar::Close(bool focus_page)
+       .SetTransform(panel_->layer(), away, gfx::Tween::FAST_OUT_LINEAR_IN);
+ }
+ 
++views::View* CommandBar::Anchor() const {
++  if (IsOnNewTabPage()) {
++    return browser_view_->GetActiveContentsWebView();
++  }
++  return browser_view_->contents_container();
++}
++
+ void CommandBar::Position() {
+-  views::View* const contents = browser_view_->contents_container();
++  views::View* const contents = Anchor();
+   const gfx::Rect area =
+       contents->ConvertRectToWidget(contents->GetLocalBounds());
+   const int width =
+       std::clamp(area.width() - 2 * kSideGap, kMinWidth, kMaxWidth);
+   const int height =
+       panel_->GetPreferredSize(views::SizeBounds(width, {})).height();
+-  gfx::Rect bounds(area.x() + (area.width() - width) / 2,
+-                   area.y() + std::min(96, area.height() / 6), width, height);
++  // On the New Tab page it sits on the page's search box: keep in step with
++  // #hydrogenSearch in new_tab_page/app.css.
++  const int top = IsOnNewTabPage()
++                      ? std::max(180, area.height() * 34 / 100)
++                      : std::min(96, area.height() / 6);
++  // Rounded up, as the page rounds the middle of its box.
++  gfx::Rect bounds(area.x() + (area.width() - width + 1) / 2, area.y() + top,
++                   width, height);
+   bounds.Inset(gfx::Insets::TLBR(-kShadowRoom.top(), -kShadowRoom.left(),
+                                  -kShadowRoom.bottom(), -kShadowRoom.right()));
+   widget_->SetBounds(bounds);
+@@ -630,17 +698,23 @@ void CommandBar::OnDidChangeFocus(views:
+   }
+ }
+ 
+-void CommandBar::OnWidgetBoundsChanged(views::Widget* widget,
+-                                       const gfx::Rect& new_bounds) {
++void CommandBar::OnViewBoundsChanged(views::View* view) {
+   Position();
+ }
+ 
++void CommandBar::OnViewIsDeleting(views::View* view) {
++  anchor_observation_.Reset();
++}
++
+ void CommandBar::Update() {
+   const std::u16string text(base::TrimWhitespace(
+       std::u16string_view(panel_->field()->GetText()), base::TRIM_ALL));
+   items_.clear();
+   if (text.empty()) {
+-    AddTabs(text, kRecentTabs);
++    // The New Tab page stays clear until something is typed.
++    if (!IsOnNewTabPage()) {
++      AddTabs(text, kRecentTabs);
++    }
+   } else if (!AddAssistant(text)) {
+     const std::u16string query = base::i18n::ToLower(text);
+     // The address bar's first suggestion stays first, so that Enter does what
+--- a/chrome/browser/hydrogen/command_bar.h
++++ b/chrome/browser/hydrogen/command_bar.h
+@@ -12,6 +12,7 @@
+ #include <string>
+ #include <vector>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/raw_ref.h"
+ #include "base/memory/weak_ptr.h"
+@@ -19,7 +20,7 @@
+ #include "components/omnibox/browser/autocomplete_controller.h"
+ #include "ui/views/controls/textfield/textfield_controller.h"
+ #include "ui/views/focus/focus_manager.h"
+-#include "ui/views/widget/widget_observer.h"
++#include "ui/views/view_observer.h"
+ #include "url/gurl.h"
+ 
+ class BrowserView;
+@@ -44,10 +45,14 @@ class Widget;
+ 
+ namespace hydrogen {
+ 
++// Told as a bar covers a New Tab page and as it leaves it.
++base::RepeatingCallbackList<void(content::WebContents*, bool)>&
++NewTabPageCoveredCallbacks();
++
+ class CommandBar : public views::TextfieldController,
+                    public AutocompleteController::Observer,
+                    public views::FocusChangeListener,
+-                   public views::WidgetObserver {
++                   public views::ViewObserver {
+  public:
+   explicit CommandBar(BrowserView& browser_view);
+   CommandBar(const CommandBar&) = delete;
+@@ -56,6 +61,11 @@ class CommandBar : public views::Textfie
+ 
+   // Opens the bar, or closes it if it's open.
+   void Toggle();
++  // Opens the bar on the New Tab page, or gives it the typing if it's open.
++  void Show();
++  // Whether the window shows the New Tab page, where the bar is the search box
++  // of the page. Not in incognito, whose page has its own text there.
++  bool IsOnNewTabPage() const;
+ 
+  private:
+   struct Item;
+@@ -76,14 +86,17 @@ class CommandBar : public views::Textfie
+   void OnDidChangeFocus(views::View* focused_before,
+                         views::View* focused_now) override;
+ 
+-  // views::WidgetObserver, of the browser window:
+-  void OnWidgetBoundsChanged(views::Widget* widget,
+-                             const gfx::Rect& new_bounds) override;
++  // views::ViewObserver, of the view the bar is placed over:
++  void OnViewBoundsChanged(views::View* view) override;
++  void OnViewIsDeleting(views::View* view) override;
+ 
+   void Open();
+   void Close(bool focus_page);
+   void CreateWidget();
+   void StopWatchingWindow();
++  // The view the bar is placed over: on the New Tab page the page itself, which
++  // its container surrounds with a border.
++  views::View* Anchor() const;
+   // Puts the bar over the page, sized to its list.
+   void Position();
+ 
+@@ -105,15 +118,18 @@ class CommandBar : public views::Textfie
+   const raw_ref<BrowserView> browser_view_;
+   std::unique_ptr<AutocompleteController> autocomplete_;
+   std::unique_ptr<views::Widget> widget_;
+-  // The browser window, while the bar is open.
+-  base::ScopedObservation<views::Widget, views::WidgetObserver>
+-      window_observation_{this};
++  // Follows the page while the bar is open: it moves and changes size as the
++  // window or the toolbar does.
++  base::ScopedObservation<views::View, views::ViewObserver>
++      anchor_observation_{this};
+   raw_ptr<views::FocusManager> focus_manager_ = nullptr;
+   raw_ptr<Panel> panel_ = nullptr;
+   std::vector<Item> items_;
+   std::vector<raw_ptr<Row>> rows_;
+   size_t selected_ = 0;
+   bool open_ = false;
++  // The New Tab page the open bar lies over.
++  base::WeakPtr<content::WebContents> covered_page_;
+   base::WeakPtrFactory<CommandBar> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/hydrogen/window_features.cc
++++ b/chrome/browser/hydrogen/window_features.cc
+@@ -174,6 +174,26 @@ bool ToggleCommandBar(BrowserView& brows
+   return true;
+ }
+ 
++void ShowCommandBarForNewTabPage(content::WebContents* contents) {
++  for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
++    if (browser->GetTabStripModel()->GetActiveWebContents() != contents) {
++      continue;
++    }
++    BrowserView* const view = BrowserView::GetBrowserViewForBrowser(browser);
++    WindowFeatures* const features =
++        view ? view->GetProperty(kWindowFeaturesKey) : nullptr;
++    if (features) {
++      features->command_bar.Show();
++    }
++    return;
++  }
++}
++
++base::CallbackListSubscription AddNewTabPageCoveredCallback(
++    NewTabPageCoveredCallback callback) {
++  return NewTabPageCoveredCallbacks().Add(std::move(callback));
++}
++
+ void DetachWindowFeatures(BrowserView& browser_view) {
+   browser_view.ClearProperty(kWindowFeaturesKey);
+ }
+--- a/chrome/browser/hydrogen/window_features.h
++++ b/chrome/browser/hydrogen/window_features.h
+@@ -5,8 +5,15 @@
+ #ifndef CHROME_BROWSER_HYDROGEN_WINDOW_FEATURES_H_
+ #define CHROME_BROWSER_HYDROGEN_WINDOW_FEATURES_H_
+ 
++#include "base/callback_list.h"
++#include "base/functional/callback_forward.h"
++
+ class BrowserView;
+ 
++namespace content {
++class WebContents;
++}
++
+ namespace hydrogen {
+ 
+ // Starts Hydrogen's per-window behaviour on a normal browser window: the page
+@@ -17,6 +24,15 @@ void DetachWindowFeatures(BrowserView& b
+ 
+ // Opens or closes the command bar of the window. False for windows without one.
+ bool ToggleCommandBar(BrowserView& browser_view);
++// Opens the command bar over the New Tab page `contents` shows, asked for by
++// the page's own search box.
++void ShowCommandBarForNewTabPage(content::WebContents* contents);
++// Calls `callback` as the command bar covers a New Tab page and as it leaves, so
++// that the page hides its search box meanwhile and only one shows.
++using NewTabPageCoveredCallback =
++    base::RepeatingCallback<void(content::WebContents*, bool covered)>;
++base::CallbackListSubscription AddNewTabPageCoveredCallback(
++    NewTabPageCoveredCallback callback);
+ 
+ }  // namespace hydrogen
+ 
+--- a/components/helium_onboarding/src/App.svelte
++++ b/components/helium_onboarding/src/App.svelte
+@@ -1,13 +1,10 @@
+ <script lang="ts">
+-    import { onMount } from "svelte";
+     import { SvelteSet } from "svelte/reactivity";
+-    import { GradientShimmer } from "@imput/helium-prism";
+     import * as pages from "./pages";
+     import * as Browser from "./lib/browser";
+     import {
+         currentPage,
+         flow,
+-        hasSeenIntro,
+         ONBOARDING_INTRO_DELAY_MS,
+     } from "./lib/onboarding-flow";
+ 
+@@ -19,12 +16,11 @@
+ 
+     Browser.setup();
+ 
+-    let gradientShimmer = $state<{ emphasize: () => void }>();
+-    let introStarted = $state($hasSeenIntro);
+     const mountedPages = new SvelteSet<Page>([$currentPage]);
+     let previousPage = $currentPage;
+ 
+-    const shimmerDimmed = $derived(
++    // The brand wash is strongest on the first and last page.
++    const dimmed = $derived(
+         $currentPage !== "Welcome" && $currentPage !== "Finish"
+     );
+ 
+@@ -39,41 +35,16 @@
+         mountedPages.add(page);
+         previousPage = page;
+ 
+-        if (flow.indexOf(page) > flow.indexOf(leavingPage)) {
+-            gradientShimmer?.emphasize();
+-        }
+-
+         window.setTimeout(() => {
+             if ($currentPage !== leavingPage) {
+                 mountedPages.delete(leavingPage);
+             }
+         }, OUT_ANIMATION_DURATION);
+     });
+-
+-    onMount(() => {
+-        if (introStarted) {
+-            return;
+-        }
+-
+-        const timer = window.setTimeout(() => {
+-            introStarted = true;
+-        }, ONBOARDING_INTRO_DELAY_MS);
+-
+-        return () => {
+-            window.clearTimeout(timer);
+-        };
+-    });
+ </script>
+ 
+-<main
+-    class:dimmed={shimmerDimmed}
+-    style:--onboarding-intro-delay={`${ONBOARDING_INTRO_DELAY_MS}ms`}
+->
+-    {#if introStarted}
+-        <div class="shimmer-layer" class:dimmed={shimmerDimmed}>
+-            <GradientShimmer bind:this={gradientShimmer} />
+-        </div>
+-    {/if}
++<main style:--onboarding-intro-delay={`${ONBOARDING_INTRO_DELAY_MS}ms`}>
++    <div class="ambient" class:dimmed></div>
+ 
+     <!-- Keep navigation mounted on Finish so it can animate out. -->
+     {#if $currentPage !== "Welcome"}
+@@ -97,42 +68,27 @@
+         min-height: 100dvh;
+         background: var(--bg-gradient-start);
+ 
+-        &::before {
+-            content: "";
+-            position: fixed;
+-            inset: 0;
+-            z-index: 0;
+-            background: var(--intro-gradient);
+-            opacity: 0;
+-            pointer-events: none;
+-            transition: opacity 1s;
+-        }
+-
+         & :global(.onboarding-page) {
+             z-index: 1;
+         }
+     }
+ 
+-    .shimmer-layer {
++    .ambient {
+         position: fixed;
+         inset: 0;
+         z-index: 0;
+-        opacity: 1;
++        background: var(--ambient);
+         pointer-events: none;
+-        transition: opacity 1s;
++        transition: opacity 0.8s;
+ 
+         &.dimmed {
+-            opacity: 0.5;
++            opacity: 0.45;
+         }
+     }
+ 
+-    @media (prefers-color-scheme: dark) {
+-        main.dimmed::before {
+-            opacity: 1;
+-        }
+-
+-        .shimmer-layer.dimmed {
+-            opacity: 0.3;
++    @media (forced-colors: active) {
++        .ambient {
++            display: none;
+         }
+     }
+ </style>
+--- a/components/helium_onboarding/src/app.css
++++ b/components/helium_onboarding/src/app.css
+@@ -11,6 +11,55 @@
+     --navigation-clearance: 96px;
+ }
+ 
++/* Hydrogen: the design guide's neutrals and cobalt over the shared styles. */
++:root {
++    --primary: #0f172a;
++    --secondary: #475569;
++    --tertiary: #64748b;
++    --bg-surface: #f8fafc;
++    --bg-gradient-start: #f8fafc;
++    --tooltip-bg: #ffffff;
++    --tooltip-shadow: rgba(15, 23, 42, 0.16);
++    --helium-elevated: #1e2a4a;
++    --helium-blue: #3554e6;
++    --helium-blue-hover: #4361ea;
++    --helium-blue-press: #2c47c4;
++    --mid-border-radius: 16px;
++    --card-border-radius: 24px;
++    --ambient:
++        radial-gradient(ellipse 60% 52% at 18% 18%, rgba(53, 84, 230, 0.24), transparent 70%),
++        radial-gradient(ellipse 56% 48% at 84% 48%, rgba(217, 95, 134, 0.2), transparent 70%),
++        radial-gradient(ellipse 58% 48% at 50% 90%, rgba(255, 142, 60, 0.22), transparent 68%);
++}
++
++@media (prefers-color-scheme: dark) {
++    :root {
++        --primary: #f8fafc;
++        --secondary: #a7b4c9;
++        --tertiary: #7d8ba3;
++        --bg-surface: #0b0e14;
++        --bg-gradient-start: #0b0e14;
++        --tooltip-bg: #1a2130;
++        --tooltip-shadow: rgba(0, 0, 0, 0.42);
++        --helium-elevated: #b8c4e0;
++    }
++}
++
++button.primary,
++.button.primary {
++    color: #ffffff;
++    background-image: linear-gradient(135deg, #3554e6, #5d5ce6);
++
++    &:disabled {
++        background-image: none;
++        color: var(--tertiary);
++    }
++}
++
++h1, h2 {
++    letter-spacing: -0.025em;
++}
++
+ body {
+     display: flex;
+     justify-content: center;
+--- a/chrome/browser/resources/new_tab_page/app.css
++++ b/chrome/browser/resources/new_tab_page/app.css
+@@ -559,7 +559,15 @@ ntp-lens-upload-dialog {
+   overflow-y: hidden;
+ }
+ 
++/* Hydrogen: the home page. Brand neutrals under the ambient wash of the design
++ * guide, a clock, and the box that the command bar opens over. It starts at the
++ * top, so that the box is where the bar expects it. */
+ #rhsContent {
++  --hydrogen-canvas: #f8fafc;
++  --hydrogen-box: #fff;
++  --hydrogen-edge: rgba(0, 0, 0, 0.12);
++  --hydrogen-text: #0f172a;
++  --hydrogen-muted: #475569;
+   /* safe: children wider than this column are start-aligned instead of
+    * centered, so they can't spill over #lhsWrapper. */
+   align-items: safe center;
+@@ -567,14 +575,100 @@ ntp-lens-upload-dialog {
+   display: flex;
+   flex-direction: column;
+   height: 100%;
+-  justify-content: safe center;
+   min-width: fit-content; /* Prevents OneGoogleBar cutoff at 500% zoom. */
+   overflow: auto;
+-  padding-top: var(--ntp-one-google-bar-height);
+   position: relative;
+   z-index: 1;
+ }
+ 
+ :host(:not([show-background-image_])) #rhsContent {
+-  background-color: var(--color-new-tab-page-background);
++  background:
++      radial-gradient(ellipse 60% 52% at 18% 18%, rgba(53, 84, 230, 0.24),
++          transparent 70%),
++      radial-gradient(ellipse 56% 48% at 84% 48%, rgba(217, 95, 134, 0.2),
++          transparent 70%),
++      radial-gradient(ellipse 58% 48% at 50% 90%, rgba(255, 142, 60, 0.22),
++          transparent 68%),
++      var(--hydrogen-canvas);
++}
++
++/* The box's top and size match CommandBar::Position(). */
++#hydrogenHome {
++  align-items: center;
++  color: var(--hydrogen-text);
++  display: flex;
++  flex-direction: column;
++  flex-shrink: 0;
++  height: calc(max(180px, 34vh) + 68px);
++  justify-content: flex-end;
++  margin-bottom: 40px;
++  width: 100%;
++}
++
++#hydrogenClock {
++  font-size: 72px;
++  font-variant-numeric: tabular-nums;
++  font-weight: 600;
++  letter-spacing: -0.03em;
++  line-height: 1;
++}
++
++#hydrogenGreeting {
++  color: var(--hydrogen-muted);
++  font-size: 18px;
++  font-weight: 500;
++  margin: 8px 0 32px;
++}
++
++#hydrogenSearch {
++  align-items: center;
++  background: var(--hydrogen-box);
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 16px;
++  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.2);
++  box-sizing: border-box;
++  color: var(--hydrogen-muted);
++  cursor: text;
++  display: flex;
++  flex-shrink: 0;
++  font: inherit;
++  font-size: 16px;
++  gap: 10px;
++  height: 68px;
++  padding: 0 20px;
++  text-align: start;
++  width: clamp(280px, 100vw - 64px, 680px);
++}
++
++/* The command bar lies here: only one box shows. */
++#hydrogenSearch[data-covered] {
++  visibility: hidden;
++}
++
++#hydrogenSearch:focus-visible {
++  outline: 2px solid #3554e6;
++  outline-offset: 2px;
++}
++
++#hydrogenSearchIcon {
++  background: currentColor;
++  height: 18px;
++  mask: url(chrome://resources/images/icon_search.svg) center / contain no-repeat;
++  width: 18px;
++}
++
++@media (prefers-color-scheme: dark) {
++  #rhsContent {
++    --hydrogen-canvas: #0b0e14;
++    --hydrogen-box: #171d2a;
++    --hydrogen-edge: rgba(255, 255, 255, 0.17);
++    --hydrogen-text: #f8fafc;
++    --hydrogen-muted: #94a3b8;
++  }
++}
++
++@media (forced-colors: active) {
++  #hydrogenSearchIcon {
++    background: ButtonText;
++  }
+ }
+--- a/chrome/browser/resources/new_tab_page/app.html
++++ b/chrome/browser/resources/new_tab_page/app.html
+@@ -1,6 +1,15 @@
+ <div id="content">
+   <div id="rhsWrapper">
+     <div id="rhsContent" @scroll="${this.onRhsContentScroll_}">
++      <div id="hydrogenHome">
++        <div id="hydrogenClock">${this.hydrogenTime_}</div>
++        <h1 id="hydrogenGreeting">${this.hydrogenGreeting_}</h1>
++        <button id="hydrogenSearch" @click="${this.onHydrogenSearchClick_}"
++            ?data-covered="${this.hydrogenSearchCovered_}">
++          <span id="hydrogenSearchIcon" aria-hidden="true"></span>
++          Search, enter an address, or ask "claude, …"
++        </button>
++      </div>
+       ${this.lazyRender_ ? html`
+         ${this.shortcutsEnabled_ ? html`
+           <cr-most-visited id="mostVisited" .theme="${this.theme_?.mostVisited || null}"
+--- a/chrome/browser/resources/new_tab_page/app.ts
++++ b/chrome/browser/resources/new_tab_page/app.ts
+@@ -174,6 +174,9 @@ export class AppElement extends AppEleme
+ 
+       composeButtonEnabled: {type: Boolean},
+       composeboxEnabled: {type: Boolean},
++      hydrogenTime_: {type: String},
++      hydrogenGreeting_: {type: String},
++      hydrogenSearchCovered_: {type: Boolean},
+ 
+       hasVoiceSearchError: {type: Boolean},
+ 
+@@ -429,6 +432,11 @@ export class AppElement extends AppEleme
+   protected accessor isActionChipsVisible_: boolean =
+       loadTimeData.getBoolean('actionChipsEnabled');
+   protected accessor isFooterVisible_: boolean = false;
++  protected accessor hydrogenTime_: string = '';
++  protected accessor hydrogenGreeting_: string = '';
++  protected accessor hydrogenSearchCovered_: boolean = false;
++  private hydrogenClockTimer_: number = 0;
++  private hydrogenCommandBarListenerId_: number|null = null;
+   protected accessor ntpRealboxNextEnabled_: boolean =
+       loadTimeData.getBoolean('ntpRealboxNextEnabled');
+   protected accessor searchboxCyclingPlaceholders_: boolean =
+@@ -607,6 +615,12 @@ export class AppElement extends AppEleme
+           this.isFooterVisible_ = visible;
+         });
+     this.pageHandler_.updateFooterVisibility();
++    this.hydrogenCommandBarListenerId_ =
++        this.callbackRouter_.setCommandBarOpen.addListener(
++            (open: boolean) => this.hydrogenSearchCovered_ = open);
++    this.updateHydrogenClock_();
++    this.hydrogenClockTimer_ =
++        window.setInterval(() => this.updateHydrogenClock_(), 1000);
+ 
+     // Open Customize Chrome if there are Customize Chrome URL params.
+     if (this.showCustomize_) {
+@@ -662,6 +676,24 @@ export class AppElement extends AppEleme
+         this.setActionChipsVisibilityListenerId_!);
+     this.callbackRouter_.removeListener(this.footerVisibilityUpdatedListener_!);
+     this.eventTracker_.removeAll();
++    window.clearInterval(this.hydrogenClockTimer_);
++    this.callbackRouter_.removeListener(this.hydrogenCommandBarListenerId_!);
++  }
++
++  // Hydrogen: the home block. shortcut: English only, like the command bar.
++  private updateHydrogenClock_() {
++    const now = new Date();
++    this.hydrogenTime_ =
++        now.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
++    const hour = now.getHours();
++    this.hydrogenGreeting_ = hour < 5 ? 'Good night' :
++        hour < 12                     ? 'Good morning' :
++        hour < 18                     ? 'Good afternoon' :
++                                        'Good evening';
++  }
++
++  protected onHydrogenSearchClick_() {
++    this.pageHandler_.openCommandBar();
+   }
+ 
+   override willUpdate(changedProperties: PropertyValues<this>) {
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -538,9 +538,18 @@ void TabMenuModel::Build(int index) {
+ 
+   AddSeparator(ui::NORMAL_SEPARATOR);
+   bool will_pin = tab_strip_->WillContextMenuPin(index);
+-  AddItemWithStringId(
+-      TabStripModel::CommandTogglePinned,
+-      will_pin ? IDS_TAB_CXMENU_PIN_TAB : IDS_TAB_CXMENU_UNPIN_TAB);
++  // Hydrogen: persistent pins are the Essentials, and the menu says so.
++  tabs::TabInterface* const pin_tab = tab_strip_->GetTabAtIndex(index);
++  if (helium_pins::HasPersistentPins(pin_tab->GetBrowserWindowInterface())) {
++    AddItem(TabStripModel::CommandTogglePinned,
++            will_pin ? u"Add to Essentials"
++            : helium_pins::IsListPin(pin_tab) ? u"Unpin"
++                                              : u"Remove from Essentials");
++  } else {
++    AddItemWithStringId(
++        TabStripModel::CommandTogglePinned,
++        will_pin ? IDS_TAB_CXMENU_PIN_TAB : IDS_TAB_CXMENU_UNPIN_TAB);
++  }
+ 
+   if (features::IsMenuSimplificationEnabled()) {
+     SetIconForCommandId(
+--- a/components/helium_onboarding/src/components/BrowserImportGraphic.svelte
++++ b/components/helium_onboarding/src/components/BrowserImportGraphic.svelte
+@@ -1,4 +1,5 @@
+ <script lang="ts">
++    import { HeliumLogo } from "@imput/helium-prism";
+     import { browserIcons } from "../lib/nonfree-icons";
+     import { platform } from "../lib/platform";
+ 
+@@ -35,12 +36,9 @@
+ 
+ <div class={["browser-reveal", { collapsed: !visible }]} aria-hidden="true">
+     <div class="icon-stage">
+-        <img
+-            class="browser-icon helium-icon"
+-            src={browserIcons.helium}
+-            alt=""
+-            draggable="false"
+-        />
++        <div class="browser-icon helium-icon">
++            <HeliumLogo height="100%" />
++        </div>
+         <div class="background-icons">
+             {#each icons as icon}
+                 <img
+@@ -118,6 +116,13 @@
+         --icon-opacity: 1;
+         --reveal-delay: 0ms;
+         z-index: 200;
++        display: flex;
++        justify-content: center;
++        padding: calc(var(--size-px) * 0.14);
++        border: 1px solid rgba(255, 255, 255, 0.14);
++        border-radius: 26%;
++        background: #131822;
++        box-shadow: 0 18px 40px rgba(53, 84, 230, 0.3);
+     }
+ 
+     @keyframes browser-reveal {
+--- a/components/helium_onboarding/src/components/PageHeader.svelte
++++ b/components/helium_onboarding/src/components/PageHeader.svelte
+@@ -61,8 +61,17 @@
+ 
+             & .header-icon {
+                 display: flex;
+-                height: 32px;
+-                width: 32px;
++                height: 44px;
++                width: 44px;
++                padding: 9px;
++                border: 1px solid color-mix(in srgb, var(--helium-elevated) 18%, transparent);
++                border-radius: 14px;
++                background: linear-gradient(
++                    135deg,
++                    rgba(53, 84, 230, 0.24),
++                    rgba(217, 95, 134, 0.2),
++                    rgba(255, 142, 60, 0.24)
++                );
+             }
+ 
+             & .header-icon :global(svg) {
+@@ -75,8 +84,10 @@
+                 flex-direction: column;
+ 
+                 & .header-icon {
+-                    height: 48px;
+-                    width: 48px;
++                    height: 64px;
++                    width: 64px;
++                    padding: 12px;
++                    border-radius: 20px;
+                 }
+ 
+                 & .header-icon :global(svg) {
+--- a/components/helium_onboarding/src/components/PageNavigation.svelte
++++ b/components/helium_onboarding/src/components/PageNavigation.svelte
+@@ -13,6 +13,7 @@
+         importableProfiles,
+         importDiscovery,
+         importProfile,
++        preferences,
+         setPref,
+     } from "../lib/browser";
+     import {
+@@ -22,12 +23,20 @@
+         userChoseHeliumAsDefault,
+         selectedProfiles,
+         previouslyImportedProfiles,
++        setupSteps,
+     } from "../lib/onboarding-flow";
+ 
+     const visible = $derived(
+         $currentPage !== "Welcome" && $currentPage !== "Finish"
+     );
+ 
++    // Which pages are skipped depends on the preferences and the current page.
++    const steps = $derived.by(() => {
++        void [$preferences, $currentPage];
++        return setupSteps();
++    });
++    const step = $derived(steps.findIndex(page => page === $currentPage));
++
+     let working = $state(false);
+ 
+     // "Next" is disabled while profiles are importing or refreshing. Importing
+@@ -85,6 +94,14 @@
+     }
+ </script>
+ 
++{#if step >= 0}
++    <div id="setup-progress" role="img" aria-label={`${step + 1} / ${steps.length}`}>
++        {#each steps as page, index (page)}
++            <span class:current={index === step} class:done={index < step}></span>
++        {/each}
++    </div>
++{/if}
++
+ <div class="glass-children">
+     <div id="setup-buttons" class="action-buttons" class:visible>
+         <Button disabled={working} onclick={previousPage}>
+@@ -103,6 +120,39 @@
+ </div>
+ 
+ <style>
++    #setup-progress {
++        position: fixed;
++        top: 20px;
++        left: 50%;
++        translate: -50% 0;
++        z-index: 9;
++        display: flex;
++        gap: 6px;
++
++        & span {
++            width: 8px;
++            height: 8px;
++            border-radius: 4px;
++            background: color-mix(in srgb, var(--helium-elevated) 24%, transparent);
++            transition: width 0.3s cubic-bezier(0.22, 1, 0.36, 1), background-color 0.3s;
++        }
++
++        & span.done {
++            background: color-mix(in srgb, var(--helium-elevated) 55%, transparent);
++        }
++
++        & span.current {
++            width: 28px;
++            background: linear-gradient(90deg, #3554e6, #d95f86, #ff8e3c);
++        }
++    }
++
++    @media (prefers-reduced-motion: reduce) {
++        #setup-progress span {
++            transition: none;
++        }
++    }
++
+     #setup-buttons {
+         --bottom-space: var(--navigation-bottom-space);
+         --misclick-protect: 8px;
+--- a/components/helium_onboarding/src/lib/onboarding-flow.ts
++++ b/components/helium_onboarding/src/lib/onboarding-flow.ts
+@@ -43,7 +43,11 @@ const shouldSkip = (page: typeof flow[nu
+     }
+ }
+ 
+-const getPageNumber = (current: number, direction = 1) => {
++// The pages between the first and the last that this setup goes through.
++export const setupSteps = () =>
++    flow.slice(1, -1).filter(page => !shouldSkip(page));
++
++const getPageNumber =(current: number, direction = 1) => {
+     let next = current + direction;
+ 
+     while (
+--- a/components/helium_onboarding/src/pages/Welcome.svelte
++++ b/components/helium_onboarding/src/pages/Welcome.svelte
+@@ -70,7 +70,7 @@
+ 
+ {#if introLogoVisible}
+     <div id="welcome-logo-intro">
+-        <HeliumLogo height="84px" />
++        <HeliumLogo height="144px" />
+     </div>
+ {/if}
+ 
+@@ -85,7 +85,7 @@
+         <div id="welcome-top">
+             <div id="welcome-logo-text">
+                 <div id="welcome-logo" class:visible={finalLogoVisible}>
+-                    <HeliumLogo height="48px" />
++                    <HeliumLogo height="112px" />
+                 </div>
+                 <div id="welcome-text">
+                     <h1>
+@@ -136,16 +136,28 @@
+     #welcome-logo-text {
+         display: flex;
+         flex-direction: column;
+-        align-items: flex-start;
+-        text-align: left;
++        align-items: center;
++        text-align: center;
+     }
+ 
+     #welcome-page-container {
+         width: 100%;
+-        max-width: 548px;
++        max-width: 640px;
+         padding-inline: 24px;
+     }
+ 
++    #welcome-text h1 {
++        font-size: clamp(34px, 6vw, 52px);
++        line-height: 1.05;
++    }
++
++    #welcome-logo,
++    #welcome-logo-intro {
++        filter:
++            drop-shadow(0 24px 44px rgba(53, 84, 230, 0.34))
++            drop-shadow(0 12px 26px rgba(255, 142, 60, 0.24));
++    }
++
+     #welcome-top,
+     #welcome-logo-text {
+         height: 100%;
+@@ -169,8 +181,10 @@
+     }
+ 
+     #welcome-text p {
+-        font-size: 21px;
+-        max-width: 500px;
++        font-size: 19px;
++        line-height: 1.45;
++        max-width: 460px;
++        text-wrap: pretty;
+     }
+ 
+     #welcome-footer {
+--- a/chrome/browser/ui/views/frame/browser_view.cc
++++ b/chrome/browser/ui/views/frame/browser_view.cc
+@@ -5534,14 +5534,6 @@ int BrowserView::NonClientHitTest(const
+     gfx::Point test_point(point);
+     if (ConvertedHitTest(parent(), vertical_tab_strip_region_view_,
+                          &test_point)) {
+-#if BUILDFLAG(IS_WIN)
+-      // Hydrogen: with this answer Windows 11 shows its snap layouts over the
+-      // sidebar's maximize button. The button still gets the clicks.
+-      if (vertical_tab_strip_region_view_->IsPositionOnMaximizeButton(
+-              test_point)) {
+-        return HTMAXBUTTON;
+-      }
+-#endif
+       if (vertical_tab_strip_region_view_->IsPositionInWindowCaption(
+               test_point)) {
+         // We return HTNOWHERE so that the caller will hit-test the window
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -17,7 +17,6 @@
+ #include "base/metrics/user_metrics_action.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/time/time.h"
+-#include "chrome/browser/hydrogen/sidebar_header.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/animation/browser_animation_controller.h"
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+@@ -211,9 +210,6 @@ VerticalTabStripRegionView::VerticalTabS
+       kExpandOnHoverShadowElevation, kExpandOnHoverShadowAlpha));
+   shadow_frame_->SetProperty(views::kViewIgnoredByLayoutKey, true);
+ 
+-  header_ = AddChildView(
+-      std::make_unique<hydrogen::SidebarHeader>(*browser_view));
+-
+   if (base::FeatureList::IsEnabled(features::kTabGroupsFocusing)) {
+     focus_swipe_controller_ =
+         std::make_unique<VerticalTabStripFocusSwipeController>(this);
+@@ -298,19 +294,6 @@ void VerticalTabStripRegionView::OnAnima
+   }
+ }
+ 
+-bool VerticalTabStripRegionView::IsPositionOnMaximizeButton(
+-    const gfx::Point& point) {
+-  // The resize area and an open panel lie over the header.
+-  if ((resize_area_->GetVisible() && IsHitInView(resize_area_, point)) ||
+-      (organizer_panel_view_ && organizer_panel_view_->GetVisible() &&
+-       IsHitInView(organizer_panel_view_, point))) {
+-    return false;
+-  }
+-  return header_->GetVisible() && IsHitInView(header_, point) &&
+-         header_->IsPositionOnMaximizeButton(
+-             views::View::ConvertPointToTarget(this, header_.get(), point));
+-}
+-
+ bool VerticalTabStripRegionView::IsPositionInWindowCaption(
+     const gfx::Point& point) {
+   // Check the resize area first, it should always take precedence over other
+@@ -340,11 +323,6 @@ bool VerticalTabStripRegionView::IsPosit
+     return false;
+   }
+ 
+-  if (header_->GetVisible() && IsHitInView(header_, point)) {
+-    return header_->IsPositionInWindowCaption(
+-        views::View::ConvertPointToTarget(this, header_.get(), point));
+-  }
+-
+   // For any of the other children, absorb the click as non window caption.
+   for (views::View* child : children()) {
+     if (!child->GetVisible()) {
+@@ -487,18 +465,6 @@ views::ProposedLayout VerticalTabStripRe
+     available.set_width(blend_target_width);
+   }
+ 
+-  const bool show_header = ShouldShowHeader();
+-  gfx::Rect header_bounds = available;
+-  header_bounds.set_height(
+-      show_header ? header_
+-                        ->GetPreferredSize(views::SizeBounds(
+-                            available.width(), views::SizeBound()))
+-                        .height()
+-                  : 0);
+-  layout.child_layouts.push_back({.child_view = header_.get(),
+-                                  .visible = show_header,
+-                                  .bounds = header_bounds});
+-  available.Inset(gfx::Insets::TLBR(header_bounds.height(), 0, 0, 0));
+   layout.child_layouts.push_back(
+       {.child_view = content_area_view_.get(),
+        .visible = organizer_panel_show_percent_ < 1.0,
+@@ -516,14 +482,6 @@ views::ProposedLayout VerticalTabStripRe
+   return layout;
+ }
+ 
+-bool VerticalTabStripRegionView::ShouldShowHeader() const {
+-  // The toolbar and the caption buttons are hidden in zen mode unless the
+-  // toolbar is pinned.
+-  const BrowserView* const browser = browser_view();
+-  return browser && browser->IsZenModeEnabledForLayout() &&
+-         !browser->IsZenModeTopChromePinned();
+-}
+-
+ void VerticalTabStripRegionView::Layout(PassKey) {
+   LayoutSuperclass<BaseTabStripRegionView>(this);
+ 
+--- a/chrome/browser/ui/webui/new_tab_page/BUILD.gn
++++ b/chrome/browser/ui/webui/new_tab_page/BUILD.gn
+@@ -83,6 +83,7 @@ source_set("impl") {
+     "//build:branding_buildflags",
+     "//chrome/app:branded_strings",
+     "//chrome/app:generated_resources_grit",
++    "//chrome/browser/hydrogen:window_features",
+     "//chrome/app/theme:theme_resources",
+     "//chrome/browser:browser_features",
+     "//chrome/browser:browser_process",
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
+@@ -211,6 +211,8 @@ interface PageHandler {
+   IncrementComposeButtonShownCount();
+   // Opens Customize Chrome if eligibility conditions are met.
+   MaybeTriggerAutomaticCustomizeChromePromo();
++  // Hydrogen: opens the command bar over the page's search box.
++  OpenCommandBar();
+ 
+   // ======= METRICS =======
+   // Logs that the One Google Bar was added to the DOM / loaded in an iframe at
+@@ -249,6 +251,8 @@ interface PageHandler {
+ 
+ // WebUI-side handler for requests from the browser.
+ interface Page {
++  // Hydrogen: whether the command bar lies over the page's search box.
++  SetCommandBarOpen(bool open);
+   // Sets the current theme.
+   SetTheme(Theme theme);
+   // Disables the modules in |ids|. If |all|, disables all modules and passes an
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
+@@ -39,6 +39,7 @@
+ #include "chrome/browser/desktop_to_mobile_promos/promos_pref_names.h"
+ #include "chrome/browser/desktop_to_mobile_promos/promos_utils.h"
+ #include "chrome/browser/enterprise/util/managed_browser_utils.h"
++#include "chrome/browser/hydrogen/window_features.h"
+ #include "chrome/browser/new_tab_page/feature_promo_helper/new_tab_page_feature_promo_helper.h"
+ #include "chrome/browser/new_tab_page/microsoft_auth/microsoft_auth_service.h"
+ #include "chrome/browser/new_tab_page/microsoft_auth/microsoft_auth_service_factory.h"
+@@ -548,6 +549,17 @@ NewTabPageHandler::NewTabPageHandler(
+   scheduled_restart::ScheduledRestartBubbleController::MaybeShowNTPNudge(
+       web_contents_);
+ #endif
++
++  command_bar_subscription_ =
++      hydrogen::AddNewTabPageCoveredCallback(base::BindRepeating(
++          &NewTabPageHandler::OnCommandBarCovered, base::Unretained(this)));
++}
++
++void NewTabPageHandler::OnCommandBarCovered(content::WebContents* contents,
++                                            bool covered) {
++  if (contents == web_contents_) {
++    page_->SetCommandBarOpen(covered);
++  }
+ }
+ 
+ NewTabPageHandler::~NewTabPageHandler() {
+@@ -887,6 +899,10 @@ void NewTabPageHandler::UpdateFooterVisi
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ }
+ 
++void NewTabPageHandler::OpenCommandBar() {
++  hydrogen::ShowCommandBarForNewTabPage(web_contents_);
++}
++
+ void NewTabPageHandler::OnAppRendered(double time) {
+   LogEvent(NTP_APP_RENDERED, base::Time::FromMillisecondsSinceUnixEpoch(time) -
+                                  ntp_navigation_start_time_);
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
+@@ -134,6 +134,7 @@ class NewTabPageHandler
+                           bool is_user_action) override;
+   void UpdateDisabledModules() override;
+   void UpdateFooterVisibility() override;
++  void OpenCommandBar() override;
+   void OnModulesLoadedWithData(
+       const std::vector<std::string>& module_ids) override;
+   void OnModuleUsed(const std::string& module_id) override;
+@@ -272,6 +273,9 @@ class NewTabPageHandler
+   std::optional<base::TimeTicks> one_google_bar_load_start_time_;
+   raw_ptr<Profile> const profile_;
+   raw_ptr<content::WebContents> const web_contents_;
++  // Hydrogen: follows the command bar over this page.
++  void OnCommandBarCovered(content::WebContents* contents, bool covered);
++  base::CallbackListSubscription command_bar_subscription_;
+   std::unique_ptr<NewTabPageFeaturePromoHelper> feature_promo_helper_;
+   base::Time ntp_navigation_start_time_;
+   raw_ptr<const std::vector<ntp::ModuleIdDetail>> const module_id_details_;
+--- a/chrome/browser/hydrogen/sidebar_header.cc
++++ /dev/null
+@@ -1,442 +0,0 @@
+-// Copyright 2026 The Hydrogen Authors
+-// You can use, redistribute, and/or modify this source code under
+-// the terms of the GPL-3.0 license that can be found in the LICENSE file.
+-
+-#include "chrome/browser/hydrogen/sidebar_header.h"
+-
+-#include <memory>
+-#include <string>
+-#include <utility>
+-
+-#include "base/callback_list.h"
+-#include "base/functional/bind.h"
+-#include "chrome/app/chrome_command_ids.h"
+-#include "chrome/browser/ssl/chrome_security_state_util.h"
+-#include "chrome/browser/ui/browser_commands.h"
+-#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+-#include "chrome/browser/ui/tabs/tab_strip_model.h"
+-#include "chrome/browser/ui/views/frame/browser_view.h"
+-#include "components/security_state/core/security_state.h"
+-#include "components/strings/grit/components_strings.h"
+-#include "components/url_formatter/elide_url.h"
+-#include "components/vector_icons/vector_icons.h"
+-#include "content/public/browser/navigation_handle.h"
+-#include "content/public/browser/web_contents.h"
+-#include "ui/base/l10n/l10n_util.h"
+-#include "ui/base/metadata/metadata_impl_macros.h"
+-#include "ui/base/models/image_model.h"
+-#include "ui/color/color_id.h"
+-#include "ui/color/color_provider.h"
+-#include "ui/gfx/canvas.h"
+-#include "ui/gfx/color_utils.h"
+-#include "ui/strings/grit/ui_strings.h"
+-#include "ui/views/background.h"
+-#include "ui/views/border.h"
+-#include "ui/views/controls/button/button.h"
+-#include "ui/views/controls/button/image_button.h"
+-#include "ui/views/controls/button/image_button_factory.h"
+-#include "ui/views/controls/button/label_button.h"
+-#include "ui/views/controls/highlight_path_generator.h"
+-#include "ui/views/widget/widget.h"
+-#include "url/gurl.h"
+-
+-namespace hydrogen {
+-
+-namespace {
+-
+-constexpr int kSidePadding = 6;
+-constexpr int kRowHeight = 28;
+-constexpr int kRowGap = 6;
+-constexpr int kPillHeight = 34;
+-constexpr int kBottomGap = 8;
+-constexpr gfx::Size kWindowButtonSize(30, kRowHeight);
+-constexpr int kNavButtonWidth = 28;
+-constexpr int kNavIconSize = 16;
+-constexpr int kCornerRadius = 8;
+-// The radius of the address field in the design guide.
+-constexpr int kPillRadius = 11;
+-// Narrower than this, navigation moves below the window buttons.
+-constexpr int kOneRowWidth = 180;
+-// Narrower than this (the collapsed strip), everything stacks in one column.
+-constexpr int kColumnWidth = 96;
+-
+-// A translucent wash over the frame surface, light on dark and dark on light.
+-SkColor Overlay(const views::View& view, SkAlpha alpha) {
+-  const SkColor text =
+-      view.GetColorProvider()->GetColor(ui::kColorLabelForeground);
+-  return SkColorSetA(text, alpha);
+-}
+-
+-}  // namespace
+-
+-// A minimize, maximize or close button drawn like the Windows one.
+-class SidebarHeader::WindowButton : public views::Button {
+-  METADATA_HEADER(WindowButton, views::Button)
+-
+- public:
+-  enum class Kind { kMinimize, kMaximize, kClose };
+-
+-  WindowButton(Kind kind, PressedCallback callback)
+-      : views::Button(std::move(callback)), kind_(kind) {
+-    SetPreferredSize(kWindowButtonSize);
+-    views::InstallRoundRectHighlightPathGenerator(this, gfx::Insets(),
+-                                                  kCornerRadius);
+-    UpdateName();
+-  }
+-
+-  void AddedToWidget() override {
+-    views::Button::AddedToWidget();
+-    active_changed_ =
+-        GetWidget()->RegisterPaintAsActiveChangedCallback(base::BindRepeating(
+-            &WindowButton::SchedulePaint, base::Unretained(this)));
+-  }
+-
+-  void RemovedFromWidget() override {
+-    active_changed_ = {};
+-    views::Button::RemovedFromWidget();
+-  }
+-
+-  void UpdateName() {
+-    const bool maximized = GetWidget() && GetWidget()->IsMaximized();
+-    const int id = kind_ == Kind::kMinimize ? IDS_APP_ACCNAME_MINIMIZE
+-                   : kind_ == Kind::kClose  ? IDS_APP_ACCNAME_CLOSE
+-                   : maximized              ? IDS_APP_ACCNAME_RESTORE
+-                                            : IDS_APP_ACCNAME_MAXIMIZE;
+-    const std::u16string name = l10n_util::GetStringUTF16(id);
+-    SetAccessibleName(name);
+-    // As in Windows title bars, the snap layouts show where a tooltip would.
+-    SetTooltipText(kind_ == Kind::kMaximize ? std::u16string() : name);
+-    SchedulePaint();
+-  }
+-
+-  // views::Button:
+-  void StateChanged(ButtonState old_state) override { SchedulePaint(); }
+-
+-  void PaintButtonContents(gfx::Canvas* canvas) override {
+-    const bool hovered = GetState() == STATE_HOVERED;
+-    const bool pressed = GetState() == STATE_PRESSED;
+-    SkColor glyph = GetColorProvider()->GetColor(ui::kColorLabelForeground);
+-    // As in Windows title bars, the glyphs dim while the window is inactive.
+-    if (GetWidget() && !GetWidget()->ShouldPaintAsActive() && !hovered) {
+-      glyph = SkColorSetA(glyph, 0x80);
+-    }
+-    if (hovered || pressed) {
+-      cc::PaintFlags fill;
+-      fill.setAntiAlias(true);
+-      if (kind_ == Kind::kClose) {
+-        // The Windows close button red.
+-        fill.setColor(pressed ? SkColorSetRGB(0xB2, 0x27, 0x1A)
+-                              : SkColorSetRGB(0xC4, 0x2B, 0x1C));
+-        glyph = SK_ColorWHITE;
+-      } else {
+-        fill.setColor(Overlay(*this, pressed ? 0x30 : 0x1C));
+-      }
+-      canvas->DrawRoundRect(GetLocalBounds(), kCornerRadius, fill);
+-    }
+-
+-    cc::PaintFlags stroke;
+-    stroke.setAntiAlias(true);
+-    stroke.setColor(glyph);
+-    stroke.setStyle(cc::PaintFlags::kStroke_Style);
+-    stroke.setStrokeWidth(1);
+-    const float left = (width() - 10) / 2.0f + 0.5f;
+-    const float top = (height() - 10) / 2.0f + 0.5f;
+-    switch (kind_) {
+-      case Kind::kMinimize:
+-        canvas->DrawLine(gfx::PointF(left, top + 5),
+-                         gfx::PointF(left + 9, top + 5), stroke);
+-        break;
+-      case Kind::kMaximize:
+-        if (GetWidget() && GetWidget()->IsMaximized()) {
+-          canvas->DrawRoundRect(gfx::RectF(left, top + 2, 7, 7), 1.5f, stroke);
+-          canvas->DrawLine(gfx::PointF(left + 2, top),
+-                           gfx::PointF(left + 9, top), stroke);
+-          canvas->DrawLine(gfx::PointF(left + 9, top),
+-                           gfx::PointF(left + 9, top + 7), stroke);
+-        } else {
+-          canvas->DrawRoundRect(gfx::RectF(left, top, 9, 9), 1.5f, stroke);
+-        }
+-        break;
+-      case Kind::kClose:
+-        canvas->DrawLine(gfx::PointF(left, top),
+-                         gfx::PointF(left + 9, top + 9), stroke);
+-        canvas->DrawLine(gfx::PointF(left + 9, top),
+-                         gfx::PointF(left, top + 9), stroke);
+-        break;
+-    }
+-  }
+-
+- private:
+-  const Kind kind_;
+-  base::CallbackListSubscription active_changed_;
+-};
+-
+-BEGIN_METADATA(SidebarHeader, WindowButton)
+-END_METADATA
+-
+-// The address of the page, shortened to its host.
+-class SidebarHeader::UrlPill : public views::LabelButton {
+-  METADATA_HEADER(UrlPill, views::LabelButton)
+-
+- public:
+-  explicit UrlPill(PressedCallback callback)
+-      : views::LabelButton(std::move(callback)) {
+-    SetImageLabelSpacing(8);
+-    SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 12)));
+-    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
+-    views::InstallRoundRectHighlightPathGenerator(this, gfx::Insets(),
+-                                                  kPillRadius);
+-  }
+-
+-  void SetIcon(const gfx::VectorIcon& icon, ui::ColorId color) {
+-    SetImageModel(STATE_NORMAL,
+-                  ui::ImageModel::FromVectorIcon(icon, color, 14));
+-  }
+-
+-  // Without room for text, only the icon shows.
+-  void SetAddress(const std::u16string& address) {
+-    address_ = address;
+-    UpdateText();
+-  }
+-  void SetCompact(bool compact) {
+-    if (compact_ != compact) {
+-      compact_ = compact;
+-      SetBorder(views::CreateEmptyBorder(
+-          gfx::Insets::VH(0, compact ? 8 : 12)));
+-      UpdateText();
+-    }
+-  }
+-
+-  // views::LabelButton:
+-  void StateChanged(ButtonState old_state) override {
+-    views::LabelButton::StateChanged(old_state);
+-    UpdateBackground();
+-  }
+-  void OnThemeChanged() override {
+-    views::LabelButton::OnThemeChanged();
+-    UpdateBackground();
+-  }
+-
+- private:
+-  void UpdateText() {
+-    SetText(compact_ ? std::u16string() : address_);
+-    SetAccessibleName(address_);
+-  }
+-
+-  void UpdateBackground() {
+-    if (!GetColorProvider()) {
+-      return;
+-    }
+-    const SkAlpha alpha = GetState() == STATE_PRESSED   ? 0x26
+-                          : GetState() == STATE_HOVERED ? 0x1C
+-                                                        : 0x10;
+-    SetBackground(views::CreateRoundedRectBackground(Overlay(*this, alpha),
+-                                                     kPillRadius));
+-  }
+-
+-  std::u16string address_;
+-  bool compact_ = false;
+-};
+-
+-BEGIN_METADATA(SidebarHeader, UrlPill)
+-END_METADATA
+-
+-SidebarHeader::SidebarHeader(BrowserView& browser_view)
+-    : browser_view_(browser_view) {
+-  auto widget_action = [this](void (*action)(views::Widget*)) {
+-    return base::BindRepeating(
+-        [](SidebarHeader* header, void (*run)(views::Widget*)) {
+-          if (views::Widget* widget = header->GetWidget()) {
+-            run(widget);
+-          }
+-        },
+-        base::Unretained(this), action);
+-  };
+-  minimize_ = AddChildView(std::make_unique<WindowButton>(
+-      WindowButton::Kind::kMinimize,
+-      widget_action([](views::Widget* widget) { widget->Minimize(); })));
+-  maximize_ = AddChildView(std::make_unique<WindowButton>(
+-      WindowButton::Kind::kMaximize, widget_action([](views::Widget* widget) {
+-        widget->IsMaximized() ? widget->Restore() : widget->Maximize();
+-      })));
+-  close_ = AddChildView(std::make_unique<WindowButton>(
+-      WindowButton::Kind::kClose, widget_action([](views::Widget* widget) {
+-        widget->CloseWithReason(
+-            views::Widget::ClosedReason::kCloseButtonClicked);
+-      })));
+-
+-  auto command = [this](int id) {
+-    return base::BindRepeating(
+-        [](SidebarHeader* header, int run) {
+-          chrome::ExecuteCommand(header->browser_view_->browser(), run);
+-        },
+-        base::Unretained(this), id);
+-  };
+-  auto nav_button = [this, &command](int id, const gfx::VectorIcon& icon,
+-                                     const std::u16string& name) {
+-    auto button = views::CreateVectorImageButtonWithNativeTheme(
+-        command(id), icon, kNavIconSize);
+-    button->SetAccessibleName(name);
+-    button->SetTooltipText(name);
+-    button->SetPreferredSize(gfx::Size(kNavButtonWidth, kRowHeight));
+-    views::InstallRoundRectHighlightPathGenerator(button.get(), gfx::Insets(),
+-                                                  kCornerRadius);
+-    return AddChildView(std::move(button));
+-  };
+-  // shortcut: English only; move to string resources if Hydrogen is
+-  // translated.
+-  back_ = nav_button(IDC_BACK, vector_icons::kArrowBackIcon, u"Back");
+-  forward_ =
+-      nav_button(IDC_FORWARD, vector_icons::kArrowForwardIcon, u"Forward");
+-  reload_ = nav_button(IDC_RELOAD, vector_icons::kRefreshIcon, u"Reload");
+-  pill_ = AddChildView(std::make_unique<UrlPill>(command(IDC_FOCUS_LOCATION)));
+-
+-  TabStripModel* const model = browser_view.browser()->GetTabStripModel();
+-  model->AddObserver(this);
+-  Observe(model->GetActiveWebContents());
+-  Update();
+-}
+-
+-SidebarHeader::~SidebarHeader() = default;
+-
+-bool SidebarHeader::IsPositionInWindowCaption(const gfx::Point& point) const {
+-  for (const views::View* child : children()) {
+-    // Mirrored in right-to-left layouts, as `point` is.
+-    if (child->GetVisible() && child->GetMirroredBounds().Contains(point)) {
+-      return false;
+-    }
+-  }
+-  return true;
+-}
+-
+-bool SidebarHeader::IsPositionOnMaximizeButton(const gfx::Point& point) const {
+-  return maximize_->GetVisible() &&
+-         maximize_->GetMirroredBounds().Contains(point);
+-}
+-
+-gfx::Size SidebarHeader::CalculatePreferredSize(
+-    const views::SizeBounds& available_size) const {
+-  const int width = available_size.width().value_or(kOneRowWidth);
+-  int height = kRowHeight;
+-  if (width < kColumnWidth) {
+-    height = 3 * kRowHeight;
+-  } else if (width < kOneRowWidth) {
+-    height = 2 * kRowHeight + kRowGap;
+-  }
+-  return gfx::Size(width, height + kRowGap + kPillHeight + kBottomGap);
+-}
+-
+-void SidebarHeader::Layout(PassKey) {
+-  const bool column = width() < kColumnWidth;
+-  const bool one_row = width() >= kOneRowWidth;
+-  views::View* const window_buttons[] = {minimize_.get(), maximize_.get(),
+-                                         close_.get()};
+-  views::View* const nav_buttons[] = {back_.get(), forward_.get(),
+-                                      reload_.get()};
+-
+-  int x = kSidePadding;
+-  int y = 0;
+-  for (views::View* button : window_buttons) {
+-    if (column) {
+-      button->SetBounds((width() - kWindowButtonSize.width()) / 2, y,
+-                        kWindowButtonSize.width(), kRowHeight);
+-      y += kRowHeight;
+-    } else {
+-      button->SetBounds(x, 0, kWindowButtonSize.width(), kRowHeight);
+-      x += kWindowButtonSize.width();
+-    }
+-  }
+-  if (!column) {
+-    y = kRowHeight;
+-    int nav_x = width() - kSidePadding - 3 * kNavButtonWidth;
+-    int nav_y = 0;
+-    if (!one_row) {
+-      nav_x = kSidePadding;
+-      nav_y = y + kRowGap;
+-      y = nav_y + kRowHeight;
+-    }
+-    for (views::View* button : nav_buttons) {
+-      button->SetBounds(nav_x, nav_y, kNavButtonWidth, kRowHeight);
+-      nav_x += kNavButtonWidth;
+-    }
+-  }
+-  for (views::View* button : nav_buttons) {
+-    button->SetVisible(!column);
+-  }
+-  pill_->SetCompact(column);
+-  pill_->SetBounds(kSidePadding, y + kRowGap,
+-                   std::max(0, width() - 2 * kSidePadding), kPillHeight);
+-  maximize_->UpdateName();
+-}
+-
+-void SidebarHeader::AddedToWidget() {
+-  Update();
+-}
+-
+-void SidebarHeader::OnTabStripModelChanged(
+-    TabStripModel* tab_strip_model,
+-    const TabStripModelChange& change,
+-    const TabStripSelectionChange& selection) {
+-  if (web_contents() != tab_strip_model->GetActiveWebContents()) {
+-    Observe(tab_strip_model->GetActiveWebContents());
+-    Update();
+-  }
+-}
+-
+-void SidebarHeader::DidStartNavigation(content::NavigationHandle* handle) {
+-  if (handle->IsInPrimaryMainFrame()) {
+-    Update();
+-  }
+-}
+-
+-void SidebarHeader::DidFinishNavigation(content::NavigationHandle* handle) {
+-  if (handle->IsInPrimaryMainFrame()) {
+-    Update();
+-  }
+-}
+-
+-void SidebarHeader::DidChangeVisibleSecurityState() {
+-  Update();
+-}
+-
+-void SidebarHeader::Update() {
+-  content::WebContents* const contents = web_contents();
+-  back_->SetEnabled(contents && chrome::CanGoBack(contents));
+-  forward_->SetEnabled(contents && chrome::CanGoForward(contents));
+-
+-  // The committed URL, so that the pill never names a site other than the one
+-  // on screen.
+-  const GURL url = contents ? contents->GetLastCommittedURL() : GURL();
+-  if (!url.SchemeIsHTTPOrHTTPS()) {
+-    pill_->SetIcon(vector_icons::kSearchIcon, ui::kColorIcon);
+-    const bool blank = !url.is_valid() || url.SchemeIs("chrome") ||
+-                       url.IsAboutBlank();
+-    pill_->SetAddress(
+-        blank ? u"Search or enter address"
+-              : url_formatter::FormatUrlForDisplayOmitSchemePathAndTrivialSubdomains(
+-                    url));
+-    pill_->SetTooltipText(std::u16string());
+-    return;
+-  }
+-
+-  const security_state::SecurityLevel level =
+-      chrome_security_state::GetSecurityLevel(contents);
+-  if (level == security_state::SECURE) {
+-    pill_->SetIcon(vector_icons::kLockIcon, ui::kColorIcon);
+-  } else if (level == security_state::DANGEROUS) {
+-    pill_->SetIcon(vector_icons::kWarningIcon, ui::kColorAlertHighSeverity);
+-  } else if (level == security_state::WARNING) {
+-    pill_->SetIcon(vector_icons::kWarningIcon, ui::kColorIcon);
+-  } else {
+-    pill_->SetIcon(vector_icons::kInfoIcon, ui::kColorIcon);
+-  }
+-  const std::u16string host =
+-      url_formatter::FormatUrlForDisplayOmitSchemePathAndTrivialSubdomains(url);
+-  pill_->SetAddress(host);
+-  pill_->SetTooltipText(host);
+-}
+-
+-BEGIN_METADATA(SidebarHeader)
+-END_METADATA
+-
+-}  // namespace hydrogen
+--- a/chrome/browser/hydrogen/sidebar_header.h
++++ /dev/null
+@@ -1,78 +0,0 @@
+-// Copyright 2026 The Hydrogen Authors
+-// You can use, redistribute, and/or modify this source code under
+-// the terms of the GPL-3.0 license that can be found in the LICENSE file.
+-
+-#ifndef CHROME_BROWSER_HYDROGEN_SIDEBAR_HEADER_H_
+-#define CHROME_BROWSER_HYDROGEN_SIDEBAR_HEADER_H_
+-
+-#include "base/memory/raw_ptr.h"
+-#include "base/memory/raw_ref.h"
+-#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+-#include "content/public/browser/web_contents_observer.h"
+-#include "ui/base/metadata/metadata_header_macros.h"
+-#include "ui/views/view.h"
+-
+-class BrowserView;
+-
+-namespace views {
+-class ImageButton;
+-}
+-
+-namespace hydrogen {
+-
+-// The top of the sidebar while the toolbar is hidden: window controls,
+-// navigation buttons and the address of the page, in a pill that opens the
+-// address bar.
+-class SidebarHeader : public views::View,
+-                      public TabStripModelObserver,
+-                      public content::WebContentsObserver {
+-  METADATA_HEADER(SidebarHeader, views::View)
+-
+- public:
+-  explicit SidebarHeader(BrowserView& browser_view);
+-  SidebarHeader(const SidebarHeader&) = delete;
+-  SidebarHeader& operator=(const SidebarHeader&) = delete;
+-  ~SidebarHeader() override;
+-
+-  // Whether `point`, in this view, may drag the window.
+-  bool IsPositionInWindowCaption(const gfx::Point& point) const;
+-
+-  // Whether `point`, in this view, is on the maximize button, which Windows 11
+-  // offers its snap layouts on.
+-  bool IsPositionOnMaximizeButton(const gfx::Point& point) const;
+-
+-  // views::View:
+-  gfx::Size CalculatePreferredSize(
+-      const views::SizeBounds& available_size) const override;
+-  void Layout(PassKey) override;
+-  void AddedToWidget() override;
+-
+-  // TabStripModelObserver:
+-  void OnTabStripModelChanged(TabStripModel* tab_strip_model,
+-                              const TabStripModelChange& change,
+-                              const TabStripSelectionChange& selection) override;
+-
+-  // content::WebContentsObserver:
+-  void DidStartNavigation(content::NavigationHandle* handle) override;
+-  void DidFinishNavigation(content::NavigationHandle* handle) override;
+-  void DidChangeVisibleSecurityState() override;
+-
+- private:
+-  class UrlPill;
+-  class WindowButton;
+-
+-  void Update();
+-
+-  const raw_ref<BrowserView> browser_view_;
+-  raw_ptr<WindowButton> minimize_ = nullptr;
+-  raw_ptr<WindowButton> maximize_ = nullptr;
+-  raw_ptr<WindowButton> close_ = nullptr;
+-  raw_ptr<views::ImageButton> back_ = nullptr;
+-  raw_ptr<views::ImageButton> forward_ = nullptr;
+-  raw_ptr<views::ImageButton> reload_ = nullptr;
+-  raw_ptr<UrlPill> pill_ = nullptr;
+-};
+-
+-}  // namespace hydrogen
+-
+-#endif  // CHROME_BROWSER_HYDROGEN_SIDEBAR_HEADER_H_
+--- a/chrome/browser/ui/accelerator_table.cc
++++ b/chrome/browser/ui/accelerator_table.cc
+@@ -66,8 +66,6 @@ constexpr AcceleratorMapping kAccelerato
+     {ui::VKEY_G, ui::EF_SHIFT_DOWN | ui::EF_PLATFORM_ACCELERATOR,
+      IDC_FIND_PREVIOUS},
+     {ui::VKEY_L, ui::EF_PLATFORM_ACCELERATOR, IDC_FOCUS_LOCATION},
+-    {ui::VKEY_L, ui::EF_SHIFT_DOWN | ui::EF_PLATFORM_ACCELERATOR,
+-     IDC_TOGGLE_ZEN_MODE_TOP_CHROME_PIN},
+     {ui::VKEY_T, ui::EF_PLATFORM_ACCELERATOR, IDC_NEW_TAB},
+     {ui::VKEY_O, ui::EF_PLATFORM_ACCELERATOR, IDC_OPEN_FILE},
+     {ui::VKEY_P, ui::EF_PLATFORM_ACCELERATOR, IDC_PRINT},
+--- a/chrome/browser/ui/helium/helium_layout_state_controller.cc
++++ b/chrome/browser/ui/helium/helium_layout_state_controller.cc
+@@ -52,7 +52,9 @@ bool HeliumLayoutStateController::IsDyna
+ }
+ 
+ bool HeliumLayoutStateController::IsZenModeEnabled() const {
+-  return pref_service_->GetBoolean(prefs::kHeliumZenMode);
++  // Hydrogen has no zen mode: the toolbar always shows, whatever a profile
++  // stored.
++  return false;
+ }
+ 
+ void HeliumLayoutStateController::SetBrowserLayout(HeliumLayoutType layout) {
+--- a/chrome/browser/ui/tabs/tab_strip_prefs.cc
++++ b/chrome/browser/ui/tabs/tab_strip_prefs.cc
+@@ -35,12 +35,12 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterTimePref(prefs::kVerticalTabsEverythingMenuLastPressed,
+                              base::Time());
+ 
+-  // Hydrogen starts with the sidebar pinned and the toolbar hidden.
++  // Hydrogen starts with the sidebar.
+   registry->RegisterIntegerPref(
+       prefs::kHeliumLayout, std::to_underlying(HeliumLayoutType::kVertical));
+   registry->RegisterBooleanPref(prefs::kHeliumVerticalRightAligned, false);
+-  registry->RegisterBooleanPref(prefs::kHeliumZenMode, true);
+-  registry->RegisterBooleanPref(prefs::kHeliumZenModeSidebarPinned, true);
++  registry->RegisterBooleanPref(prefs::kHeliumZenMode, false);
++  registry->RegisterBooleanPref(prefs::kHeliumZenModeSidebarPinned, false);
+   registry->RegisterBooleanPref(prefs::kHeliumZenModeTopChromePinned, false);
+ }
+ 
+--- a/chrome/browser/resources/settings/appearance_page/appearance_layout_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_layout_page.html.ts
+@@ -64,23 +64,6 @@ export function getHtml(this: SettingsAp
+       pref-key="helium.browser.show_progress_bar"
+       label="$i18n{showProgressBar}">
+   </settings-toggle-button>
+-  <settings-toggle-button class="hr"
+-      pref-key="helium.browser.zen_mode"
+-      label="$i18n{browserZenMode}"
+-      sub-label="$i18n{browserZenModeDescription}">
+-  </settings-toggle-button>
+-  <div class="list-frame indented-toggles"
+-      ?hidden="${!this.zenModePref_?.value}">
+-    <settings-toggle-button class="hr"
+-        pref-key="helium.browser.zen_mode_sidebar_pinned"
+-        ?hidden="${!this.showVerticalSettings_()}"
+-        label="$i18n{zenModePinSidebar}">
+-    </settings-toggle-button>
+-    <settings-toggle-button class="hr"
+-        pref-key="helium.browser.zen_mode_top_chrome_pinned"
+-        label="$i18n{zenModePinToolbar}">
+-    </settings-toggle-button>
+-  </div>
+ </settings-section>
+ <!--_html_template_end_-->`;
+   // clang-format on
+--- a/chrome/browser/ui/views/frame/BUILD.gn
++++ b/chrome/browser/ui/views/frame/BUILD.gn
+@@ -530,7 +530,6 @@ source_set("vertical_tab_strip_region_vi
+   public = [ "vertical_tab_strip_region_view.h" ]
+   sources = [ "vertical_tab_strip_region_view.cc" ]
+   public_deps = [
+-    "//chrome/browser/hydrogen:sidebar_header",
+     ":base_tab_strip_region_view",
+     "//base",
+     "//chrome/browser/ui/animation",
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -40,10 +40,6 @@ class VerticalTabStripBottomContainer;
+ class VerticalTabStripFocusSwipeController;
+ class ShadowFrameView;
+ 
+-namespace hydrogen {
+-class SidebarHeader;
+-}  // namespace hydrogen
+-
+ namespace tabs {
+ class VerticalTabStripStateController;
+ }  // namespace tabs
+@@ -83,9 +79,6 @@ class VerticalTabStripRegionView final
+ 
+   bool IsPositionInWindowCaption(const gfx::Point& point) override;
+ 
+-  // Hydrogen: whether `point` is on the maximize button of the header.
+-  bool IsPositionOnMaximizeButton(const gfx::Point& point);
+-
+   void SetHasLeadingExclusionForLayout(bool has_leading_exclusion);
+   // How the tab strip is drawn while it floats over the contents.
+   enum class FloatingStyle {
+@@ -234,9 +227,6 @@ class VerticalTabStripRegionView final
+   double organizer_panel_show_percent_ = 0.0;
+ 
+   raw_ptr<views::View> content_area_view_ = nullptr;
+-  // Hydrogen: window controls and the address, while the toolbar is hidden.
+-  raw_ptr<hydrogen::SidebarHeader> header_ = nullptr;
+-  bool ShouldShowHeader() const;
+   // Whether a leading exclusion exists due to window controls.
+   bool has_leading_exclusion_ = false;
+   FloatingStyle floating_style_ = FloatingStyle::kNone;

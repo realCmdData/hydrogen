@@ -1,0 +1,497 @@
+--- a/chrome/browser/browsing_data/BUILD.gn
++++ b/chrome/browser/browsing_data/BUILD.gn
+@@ -116,6 +116,7 @@
+     "//chrome/browser/file_system_access",
+     "//chrome/browser/heavy_ad_intervention",
+     "//chrome/browser/history",
++    "//chrome/browser/hydrogen:separate_login",
+     "//chrome/browser/language",
+     "//chrome/browser/lifetime",
+     "//chrome/browser/login_detection",
+--- a/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc
++++ b/chrome/browser/browsing_data/chrome_browsing_data_remover_delegate.cc
+@@ -55,6 +55,7 @@
+ #include "chrome/browser/heavy_ad_intervention/heavy_ad_service_factory.h"
+ #include "chrome/browser/history/history_service_factory.h"
+ #include "chrome/browser/history/web_history_service_factory.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/language/url_language_histogram_factory.h"
+ #include "chrome/browser/login_detection/login_detection_prefs.h"
+ #include "chrome/browser/media/media_engagement_service.h"
+@@ -1517,6 +1518,14 @@
+       }
+     }
+   }
++
++  //////////////////////////////////////////////////////////////////////////////
++  // Hydrogen: separate logins are StoragePartitions of their own, too.
++  if (!filter_builder->GetStoragePartitionConfig().has_value()) {
++    hydrogen::ClearSeparateLogins(profile_, delete_begin, delete_end,
++                                  remove_mask, origin_type_mask,
++                                  *filter_builder);
++  }
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ 
+   //////////////////////////////////////////////////////////////////////////////
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -38,10 +38,20 @@
+     "separate_login.cc",
+     "separate_login.h",
+   ]
+-  public_deps = [ "//base" ]
++  public_deps = [
++    "//base",
++    "//ui/gfx",
++  ]
+   deps = [
++    ":prefs",
+     ":site",
++    "//components/constrained_window",
++    "//components/performance_manager",
++    "//components/prefs",
++    "//components/user_prefs",
+     "//content/public/browser",
++    "//services/network/public/mojom",
++    "//third_party/blink/public/common",
+     "//ui/base",
+     "//url",
+   ]
+@@ -191,9 +201,11 @@
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/resource_coordinator:mojo_bindings",
+     "//chrome/browser/search_engines",
++    "//chrome/browser/sessions",
+     "//chrome/browser/ui/browser_window",
+     "//chrome/browser/ui/tabs:tab_strip",
+     "//chrome/browser/ui/views/frame:browser_view_header",
++    "//chrome/common:constants",
+     "//components/download/public/common:public",
+     "//components/favicon/content",
+     "//components/performance_manager",
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -17,6 +17,8 @@
+                                 std::to_underlying(Palette::kHydrogen));
+   // The brand colours, as a start for editing.
+   registry->RegisterStringPref(kCustomColorsPref, "#3554e6,#d95f86,#ff8e3c");
++  // The names of the separate logins that have data.
++  registry->RegisterListPref(kSeparateLoginsPref);
+   registry->RegisterIntegerPref(kAutoCloseHoursPref, 0);
+   registry->RegisterBooleanPref(kAutoGroupPref, true);
+   registry->RegisterBooleanPref(kAiKeywordsAddedPref, false);
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -38,6 +38,8 @@
+ 
+ // Where the command bar opens a question to an assistant: an AiDestination.
+ // Alt+Enter opens it in the other place.
++inline constexpr char kSeparateLoginsPref[] = "hydrogen.separate_logins";
++
+ inline constexpr char kAiDestinationPref[] = "hydrogen.ai.destination";
+ enum class AiDestination { kTab = 0, kBeside = 1 };
+ 
+--- a/chrome/browser/hydrogen/separate_login.cc
++++ b/chrome/browser/hydrogen/separate_login.cc
+@@ -4,13 +4,36 @@
+ 
+ #include "chrome/browser/hydrogen/separate_login.h"
+ 
++#include <utility>
++
++#include "base/barrier_closure.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/functional/callback_helpers.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/site.h"
++#include "components/constrained_window/constrained_window_views.h"
++#include "components/performance_manager/public/graph/page_node.h"
++#include "components/performance_manager/public/performance_manager.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/user_prefs/user_prefs.h"
+ #include "content/public/browser/browser_context.h"
++#include "content/public/browser/browsing_data_filter_builder.h"
++#include "content/public/browser/browsing_data_remover.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/security_principal.h"
+ #include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/storage_partition_config.h"
+ #include "content/public/browser/web_contents.h"
++#include "services/network/public/mojom/clear_data_filter.mojom.h"
++#include "services/network/public/mojom/network_context.mojom.h"
++#include "third_party/blink/public/common/storage_key/storage_key.h"
++#include "ui/base/models/dialog_model.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
+ #include "ui/base/page_transition_types.h"
+ #include "url/gurl.h"
+ 
+@@ -26,6 +49,43 @@
+              : std::string();
+ }
+ 
++content::StoragePartitionConfig PartitionOf(content::BrowserContext* context,
++                                            const std::string& name) {
++  return content::StoragePartitionConfig::Create(context, kSeparateLoginDomain,
++                                                 name, /*in_memory=*/false);
++}
++
++// Lists the login `name` as having data, so that it can be cleared and deleted.
++void Remember(content::BrowserContext* context, const std::string& name) {
++  if (context->IsOffTheRecord()) {
++    return;
++  }
++  PrefService* const prefs = user_prefs::UserPrefs::Get(context);
++  if (!prefs->GetList(kSeparateLoginsPref).contains(name)) {
++    ScopedListPrefUpdate(prefs, kSeparateLoginsPref)->Append(name);
++  }
++}
++
++void Forget(base::WeakPtr<content::BrowserContext> context,
++            const std::string& name) {
++  if (context) {
++    ScopedListPrefUpdate(user_prefs::UserPrefs::Get(context.get()),
++                         kSeparateLoginsPref)
++        ->EraseValue(base::Value(name));
++  }
++}
++
++std::set<std::string> Remembered(content::BrowserContext* context) {
++  std::set<std::string> names;
++  for (const base::Value& name :
++       user_prefs::UserPrefs::Get(context)->GetList(kSeparateLoginsPref)) {
++    if (name.is_string() && !name.GetString().empty()) {
++      names.insert(name.GetString());
++    }
++  }
++  return names;
++}
++
+ }  // namespace
+ 
+ std::string GetSeparateLogin(content::WebContents* contents) {
+@@ -39,10 +99,9 @@
+   if (name.empty()) {
+     return nullptr;
+   }
++  Remember(context, name);
+   return content::SiteInstance::CreateForFixedStoragePartition(
+-      context, url,
+-      content::StoragePartitionConfig::Create(
+-          context, kSeparateLoginDomain, name, /*in_memory=*/false));
++      context, url, PartitionOf(context, name));
+ }
+ 
+ std::string SeparateLoginForNewTab(content::WebContents* source,
+@@ -70,4 +129,74 @@
+   return contents;
+ }
+ 
++void ClearSeparateLogins(content::BrowserContext* context,
++                         base::Time begin,
++                         base::Time end,
++                         uint64_t remove_mask,
++                         uint64_t origin_type_mask,
++                         content::BrowsingDataFilterBuilder& filter) {
++  remove_mask &= content::BrowsingDataRemover::DATA_TYPE_ON_STORAGE_PARTITION;
++  if (!remove_mask || context->IsOffTheRecord()) {
++    return;
++  }
++  for (const std::string& name : Remembered(context)) {
++    auto filter_of_login = filter.Copy();
++    filter_of_login->SetStoragePartitionConfig(PartitionOf(context, name));
++    // Queued behind the removal that is running.
++    context->GetBrowsingDataRemover()->RemoveWithFilter(
++        begin, end, remove_mask, origin_type_mask, std::move(filter_of_login));
++  }
++}
++
++void DeleteUnusedSeparateLogins(content::BrowserContext* context,
++                                const std::set<std::string>& in_use) {
++  for (const std::string& name : Remembered(context)) {
++    if (in_use.contains(name)) {
++      continue;
++    }
++    content::StoragePartition* const partition =
++        context->GetStoragePartition(PartitionOf(context, name));
++    // Forgotten once the data is gone, so that an interrupted deletion is
++    // repeated at the next start.
++    const base::RepeatingClosure done = base::BarrierClosure(
++        2, base::BindOnce(&Forget, context->GetWeakPtr(), name));
++    partition->ClearData(content::StoragePartition::REMOVE_DATA_MASK_ALL,
++                         blink::StorageKey(), base::Time(), base::Time::Max(),
++                         done);
++    partition->GetNetworkContext()->ClearHttpCache(
++        base::Time(), base::Time::Max(), /*filter=*/nullptr, done);
++  }
++}
++
++bool HasUnsavedInput(content::WebContents* contents) {
++  // Unloaded pages have nothing left to lose.
++  if (contents->WasDiscarded() || contents->GetController().NeedsReload()) {
++    return false;
++  }
++  if (contents->NeedToFireBeforeUnloadOrUnloadEvents()) {
++    return true;
++  }
++  const base::WeakPtr<performance_manager::PageNode> page =
++      performance_manager::PerformanceManager::GetPrimaryPageNodeForWebContents(
++          contents);
++  return page && (page->HadFormInteraction() || page->HadUserEdits());
++}
++
++void ConfirmLoginSwitch(gfx::NativeWindow window, base::OnceClosure proceed) {
++  // Cancel is the default, so that Enter keeps what was typed.
++  constrained_window::ShowBrowserModal(
++      ui::DialogModel::Builder()
++          .SetTitle(u"Switch login?")
++          .AddParagraph(ui::DialogModelLabel(
++              u"The Essential\u2019s page reloads, and what you typed on it "
++              u"is lost."))
++          .AddOkButton(
++              std::move(proceed),
++              ui::DialogModel::Button::Params().SetLabel(u"Switch login"))
++          .AddCancelButton(base::DoNothing())
++          .OverrideDefaultButton(ui::mojom::DialogButton::kCancel)
++          .Build(),
++      window);
++}
++
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/separate_login.h
++++ b/chrome/browser/hydrogen/separate_login.h
+@@ -6,14 +6,22 @@
+ #define CHROME_BROWSER_HYDROGEN_SEPARATE_LOGIN_H_
+ 
+ #include <memory>
++#include <set>
+ #include <string>
+ 
++#include "base/functional/callback_forward.h"
+ #include "base/memory/scoped_refptr.h"
++#include "ui/gfx/native_ui_types.h"
+ 
+ class GURL;
+ 
++namespace base {
++class Time;
++}  // namespace base
++
+ namespace content {
+ class BrowserContext;
++class BrowsingDataFilterBuilder;
+ class SiteInstance;
+ class WebContents;
+ }  // namespace content
+@@ -57,6 +65,27 @@
+     const GURL& url,
+     const std::string& name);
+ 
++// Applies a removal of browsing data to the separate logins too: the same
++// time range, data types and sites. Call it for removals that name no storage
++// partition.
++void ClearSeparateLogins(content::BrowserContext* context,
++                         base::Time begin,
++                         base::Time end,
++                         uint64_t remove_mask,
++                         uint64_t origin_type_mask,
++                         content::BrowsingDataFilterBuilder& filter);
++
++// Deletes the data of every separate login that isn't in `in_use`.
++void DeleteUnusedSeparateLogins(content::BrowserContext* context,
++                                const std::set<std::string>& in_use);
++
++// Whether replacing the page of `contents` could lose what was typed on it.
++bool HasUnsavedInput(content::WebContents* contents);
++
++// Asks over `window` whether to switch logins although input is lost, and runs
++// `proceed` if so.
++void ConfirmLoginSwitch(gfx::NativeWindow window, base::OnceClosure proceed);
++
+ }  // namespace hydrogen
+ 
+ #endif  // CHROME_BROWSER_HYDROGEN_SEPARATE_LOGIN_H_
+--- a/chrome/browser/hydrogen/window_features.cc
++++ b/chrome/browser/hydrogen/window_features.cc
+@@ -5,22 +5,32 @@
+ #include "chrome/browser/hydrogen/window_features.h"
+ 
+ #include <memory>
++#include <set>
++#include <string>
+ #include <utility>
+ 
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/location.h"
+ #include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/values.h"
+ #include "chrome/browser/hydrogen/command_bar.h"
+ #include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/hydrogen/tab_housekeeper.h"
+ #include "chrome/browser/hydrogen/tint_controller.h"
+ #include "chrome/browser/hydrogen/ai_keywords.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/sessions/exit_type_service.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
+ #include "ui/base/class_property.h"
+ #include "url/gurl.h"
+ 
+@@ -71,6 +81,67 @@
+       /*foreground=*/true);
+ }
+ 
++// How long after the first window unused separate logins are deleted: long
++// enough for session restore to have opened its tabs. Tests shorten it.
++constexpr base::TimeDelta kLoginSweepDelay = base::Minutes(1);
++constexpr char kLoginSweepSwitch[] = "hydrogen-login-sweep-seconds";
++
++// Deletes the data of the separate logins whose Essential was removed. This
++// waits for the next start, so that unpinning can be undone until then.
++void SweepSeparateLogins(base::WeakPtr<Profile> profile) {
++  if (!profile) {
++    return;
++  }
++  const PrefService& prefs = *profile->GetPrefs();
++  // Without persistent pins the pin list doesn't tell which logins are used,
++  // and after a crash their tabs may not be back yet.
++  if (!prefs.GetBoolean(prefs::kHeliumPersistentPins) ||
++      ExitTypeService::GetLastSessionExitType(profile.get()) ==
++          ExitType::kCrashed) {
++    return;
++  }
++  std::set<std::string> in_use;
++  // A pin switched back to the normal login keeps the one named after it.
++  for (const base::Value& pin : prefs.GetList(prefs::kPinnedTabs)) {
++    if (const base::DictValue* const entry = pin.GetIfDict()) {
++      for (const char* key : {"id", kSeparateLoginPinKey}) {
++        if (const std::string* const name = entry->FindString(key)) {
++          in_use.insert(*name);
++        }
++      }
++    }
++  }
++  for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
++    if (browser->GetProfile() != profile.get()) {
++      continue;
++    }
++    TabStripModel* const tabs = browser->GetTabStripModel();
++    for (int i = 0; i < tabs->count(); ++i) {
++      in_use.insert(GetSeparateLogin(tabs->GetWebContentsAt(i)));
++    }
++  }
++  DeleteUnusedSeparateLogins(profile.get(), in_use);
++}
++
++// Once per profile and run.
++void ScheduleLoginSweep(Profile& profile) {
++  static base::NoDestructor<std::set<Profile*>> scheduled;
++  if (!scheduled->insert(&profile).second) {
++    return;
++  }
++  base::TimeDelta delay = kLoginSweepDelay;
++  int seconds = 0;
++  if (base::StringToInt(
++          base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++              kLoginSweepSwitch),
++          &seconds)) {
++    delay = base::Seconds(seconds);
++  }
++  base::SequencedTaskRunner::GetCurrentDefault()->PostDelayedTask(
++      FROM_HERE,
++      base::BindOnce(&SweepSeparateLogins, profile.GetWeakPtr()), delay);
++}
++
+ }  // namespace
+ 
+ void AttachWindowFeatures(BrowserView& browser_view) {
+@@ -82,6 +153,7 @@
+   Profile* const profile = browser_view.GetProfile();
+   if (!profile->IsOffTheRecord()) {
+     EnsureAiKeywords(*profile);
++    ScheduleLoginSweep(*profile);
+   }
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           kSeparateLoginSwitch)) {
+--- a/chrome/browser/ui/tabs/helium_pins_service.cc
++++ b/chrome/browser/ui/tabs/helium_pins_service.cc
+@@ -266,6 +266,22 @@
+   }
+ }
+ 
++void HeliumPinsService::RequestSeparateLoginToggle(const std::string& id,
++                                                   gfx::NativeWindow window) {
++  base::OnceClosure toggle =
++      base::BindOnce(&HeliumPinsService::ToggleSeparateLogin,
++                     weak_factory_.GetWeakPtr(), id);
++  const bool loses_input = std::ranges::any_of(
++      GetPinCopies(id), [](HeliumPinsTabController* copy) {
++        return hydrogen::HasUnsavedInput(copy->tab().GetContents());
++      });
++  if (loses_input) {
++    hydrogen::ConfirmLoginSwitch(window, std::move(toggle));
++  } else {
++    std::move(toggle).Run();
++  }
++}
++
+ void HeliumPinsService::OnBrowserCreated(BrowserWindowInterface* browser) {
+   if (!IsSyncedBrowser(browser)) {
+     return;
+--- a/chrome/browser/ui/tabs/helium_pins_service.h
++++ b/chrome/browser/ui/tabs/helium_pins_service.h
+@@ -23,6 +23,7 @@
+ #include "components/keyed_service/core/keyed_service.h"
+ #include "components/prefs/pref_change_registrar.h"
+ #include "components/tabs/public/tab_interface.h"
++#include "ui/gfx/native_ui_types.h"
+ #include "url/gurl.h"
+ 
+ class BrowserWindowInterface;
+@@ -71,6 +72,11 @@
+   // tabs in all windows are replaced and load the pinned URL again.
+   void ToggleSeparateLogin(const std::string& id);
+ 
++  // Hydrogen: ToggleSeparateLogin(), after asking over `window` if replacing
++  // the pin's tabs would lose input.
++  void RequestSeparateLoginToggle(const std::string& id,
++                                  gfx::NativeWindow window);
++
+  private:
+   // BrowserCollectionObserver:
+   void OnBrowserCreated(BrowserWindowInterface* browser) override;
+--- a/chrome/browser/ui/tabs/helium_pins_util.cc
++++ b/chrome/browser/ui/tabs/helium_pins_util.cc
+@@ -45,6 +45,7 @@
+ #include "content/public/browser/web_contents_user_data.h"
+ #include "content/public/common/referrer.h"
+ #include "content/public/common/url_constants.h"
++#include "ui/base/base_window.h"
+ #include "url/gurl.h"
+ #include "url/origin.h"
+ 
+@@ -561,8 +562,9 @@
+   if (HeliumPinsService* const pins_service =
+           PinnedTabServiceFactory::GetForProfile(
+               tab->GetBrowserWindowInterface()->GetProfile())) {
+-    pins_service->ToggleSeparateLogin(
+-        GetPersistentPinController(tab)->pin_id());
++    pins_service->RequestSeparateLoginToggle(
++        GetPersistentPinController(tab)->pin_id(),
++        tab->GetBrowserWindowInterface()->GetWindow()->GetNativeWindow());
+   }
+ }
+ 

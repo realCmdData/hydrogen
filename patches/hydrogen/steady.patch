@@ -1,0 +1,305 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -215,6 +215,7 @@ source_set("window_features") {
+     ":site",
+     ":surface",
+     "//base",
++    "//chrome/browser/content_settings:content_settings_factory",
+     "//chrome/browser/performance_manager",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/resource_coordinator:mojo_bindings",
+@@ -225,6 +226,8 @@ source_set("window_features") {
+     "//chrome/browser/ui/tabs:tab_strip",
+     "//chrome/browser/ui/views/frame:browser_view_header",
+     "//chrome/common:constants",
++    "//components/content_settings/core/browser",
++    "//components/content_settings/core/common",
+     "//components/download/public/common:public",
+     "//components/saved_tab_groups/public",
+     "//components/favicon/content",
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -29,6 +29,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterDictionaryPref(kAutoGroupsPref);
+   registry->RegisterStringPref(kGroupRulesPref, std::string());
+   registry->RegisterBooleanPref(kAiKeywordsAddedPref, false);
++  registry->RegisterBooleanPref(kGoogleCookiesAllowedPref, false);
+   registry->RegisterIntegerPref(kAiDestinationPref,
+                                 std::to_underlying(AiDestination::kTab));
+   registry->RegisterIntegerPref(kAiKeywordsCountPref, 0);
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -51,6 +51,11 @@ inline constexpr char kAutoGroupPref[] =
+ // by the entry's id.
+ inline constexpr char kAutoGroupsPref[] = "hydrogen.tabs.auto_groups";
+ 
++// Set once Google's sites were allowed third-party cookies, so that removing
++// them in Settings sticks.
++inline constexpr char kGoogleCookiesAllowedPref[] =
++    "hydrogen.google_cookies_allowed";
++
+ // Set once the AI search keywords were added, so that removing them sticks.
+ inline constexpr char kAiKeywordsAddedPref[] = "hydrogen.ai.keywords_added";
+ 
+--- a/chrome/browser/hydrogen/window_features.cc
++++ b/chrome/browser/hydrogen/window_features.cc
+@@ -6,6 +6,7 @@
+ 
+ #include "chrome/browser/hydrogen/ai_services.h"
+ 
++#include <algorithm>
+ #include <memory>
+ #include <set>
+ #include <string>
+@@ -20,6 +21,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "base/values.h"
++#include "chrome/browser/content_settings/host_content_settings_map_factory.h"
+ #include "chrome/browser/hydrogen/command_bar.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/separate_login.h"
+@@ -31,8 +33,12 @@
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "content/public/browser/web_contents.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
+ #include "chrome/common/pref_names.h"
++#include "components/content_settings/core/browser/host_content_settings_map.h"
++#include "components/content_settings/core/common/content_settings_pattern.h"
+ #include "components/prefs/pref_service.h"
+ #include "ui/base/class_property.h"
+ #include "url/gurl.h"
+@@ -45,16 +51,51 @@ namespace {
+ // in a tab with its own cookies and storage.
+ constexpr char kSeparateLoginSwitch[] = "hydrogen-separate-login";
+ 
++// Opens the command bar as soon as a New Tab page becomes the showing tab. The
++// page asks for it too, but only once it has loaded, and keys typed before that
++// went to the loading page and were lost.
++class NewTabBarOpener : public TabStripModelObserver {
++ public:
++  explicit NewTabBarOpener(TabStripModel* model) { model->AddObserver(this); }
++
++  void OnTabStripModelChanged(TabStripModel* tab_strip_model,
++                              const TabStripModelChange& change,
++                              const TabStripSelectionChange& selection) override {
++    // Only a tab opened now: one switched back to shows the page's own box.
++    if (!selection.active_tab_changed() || !selection.new_contents ||
++        change.type() != TabStripModelChange::kInserted ||
++        !std::ranges::any_of(change.GetInsert()->contents,
++                             [&](const TabStripModelChange::ContentsWithIndex&
++                                     inserted) {
++                               return inserted.contents ==
++                                      selection.new_contents;
++                             })) {
++      return;
++    }
++    // After the window has given the new tab the focus, which would close it.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(
++                       [](base::WeakPtr<content::WebContents> contents) {
++                         if (contents) {
++                           ShowCommandBarForNewTabPage(contents.get());
++                         }
++                       },
++                       selection.new_contents->GetWeakPtr()));
++  }
++};
++
+ struct WindowFeatures {
+   explicit WindowFeatures(BrowserView& browser_view)
+       : tint(browser_view),
+         housekeeper(browser_view.browser()->GetTabStripModel(),
+                     browser_view.GetProfile()->GetPrefs()),
+-        command_bar(browser_view) {}
++        command_bar(browser_view),
++        new_tab_bar(browser_view.browser()->GetTabStripModel()) {}
+ 
+   TintController tint;
+   TabHousekeeper housekeeper;
+   CommandBar command_bar;
++  NewTabBarOpener new_tab_bar;
+ };
+ 
+ }  // namespace
+@@ -126,6 +167,27 @@ void SweepSeparateLogins(base::WeakPtr<P
+   DeleteUnusedSeparateLogins(profile.get(), in_use);
+ }
+ 
++// Third-party cookies are blocked, and Google spreads each refresh of its
++// sign-in cookie to its other sites (youtube.com, accounts.google.com) through
++// frames. Blocked there, a site kept an outdated cookie, and Google ended the
++// whole session when it came back. Allowed once per profile, as "Sites allowed
++// to use third-party cookies" in Settings, where it can be removed.
++void AllowGoogleCookies(Profile& profile) {
++  PrefService& prefs = *profile.GetPrefs();
++  if (prefs.GetBoolean(kGoogleCookiesAllowedPref)) {
++    return;
++  }
++  prefs.SetBoolean(kGoogleCookiesAllowedPref, true);
++  HostContentSettingsMap* const map =
++      HostContentSettingsMapFactory::GetForProfile(&profile);
++  for (const char* site : {"[*.]google.com", "[*.]youtube.com"}) {
++    map->SetContentSettingCustomScope(ContentSettingsPattern::Wildcard(),
++                                      ContentSettingsPattern::FromString(site),
++                                      ContentSettingsType::COOKIES,
++                                      CONTENT_SETTING_ALLOW);
++  }
++}
++
+ // Once per profile and run.
+ void ScheduleLoginSweep(Profile& profile) {
+   static base::NoDestructor<std::set<Profile*>> scheduled;
+@@ -156,6 +218,7 @@ void AttachWindowFeatures(BrowserView& b
+   Profile* const profile = browser_view.GetProfile();
+   if (!profile->IsOffTheRecord()) {
+     EnsureAiKeywords(*profile);
++    AllowGoogleCookies(*profile);
+     ScheduleLoginSweep(*profile);
+     StartSummarySchedule(*profile);
+   }
+--- a/components/tabs/public/tab_context_menu_command.h
++++ b/components/tabs/public/tab_context_menu_command.h
+@@ -49,6 +49,7 @@ enum TabContextMenuCommand {
+   CommandUseCurrentUrlAsPinnedUrl,
+   CommandToggleSeparateLogin,
+   CommandTogglePinList,
++  CommandCycleTileSize,
+ };
+ // LINT.ThenChange(//tools/metrics/histograms/metadata/tab/histograms.xml:TabContextMenuCommand)
+ 
+--- a/chrome/browser/ui/tabs/tab_menu_model.cc
++++ b/chrome/browser/ui/tabs/tab_menu_model.cc
+@@ -572,6 +572,16 @@ void TabMenuModel::Build(int index) {
+             : context_tab->IsPinned()           ? u"Move to pinned list"
+                                                 : u"Pin to list");
+   }
++  // Hydrogen: resizing a tile without dragging its corner.
++  if (tabs.size() == 1 && context_tab->IsPinned() &&
++      helium_pins::IsPersistentPin(context_tab) &&
++      !helium_pins::IsListPin(context_tab)) {
++    static constexpr const char16_t* kNext[] = {u"Make tile 2\u00d72",
++                                                u"Make tile 3\u00d73",
++                                                u"Make tile 1\u00d71"};
++    AddItem(TabStripModel::CommandCycleTileSize,
++            kNext[helium_pins::GetTileSize(context_tab) - 1]);
++  }
+   if (helium_pins::IsPersistentPin(context_tab) &&
+       std::ranges::all_of(tabs, [context_tab](tabs::TabInterface* tab) {
+         return tab == context_tab ||
+--- a/chrome/browser/ui/tabs/tab_strip_model.cc
++++ b/chrome/browser/ui/tabs/tab_strip_model.cc
+@@ -2973,6 +2973,9 @@ bool TabStripModel::IsContextMenuCommand
+     case CommandTogglePinList:
+       return helium_pins::CanTogglePinList(GetTabAtIndex(context_index));
+ 
++    case CommandCycleTileSize:
++      return GetTabAtIndex(context_index)->IsPinned();
++
+     case CommandGoBack:
+       CHECK(delegate()->IsForWebApp(), base::NotFatalUntil::M162);
+       return delegate()->CanGoBack(GetWebContentsAt(context_index));
+@@ -3210,6 +3213,13 @@ void TabStripModel::ExecuteContextMenuCo
+       helium_pins::TogglePinList(GetTabAtIndex(context_index));
+       break;
+ 
++    case CommandCycleTileSize: {
++      tabs::TabInterface* const tab = GetTabAtIndex(context_index);
++      helium_pins::SetTileSize(
++          tab, helium_pins::GetTileSize(tab) % helium_pins::kMaxTileSize + 1);
++      break;
++    }
++
+     case CommandToggleTabMuted: {
+       const bool mute = WillContextMenuMuteTabs(context_index);
+       for (int index : GetIndicesForCommand(context_index)) {
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -12,7 +12,9 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/metrics/user_metrics.h"
+ #include "base/metrics/user_metrics_action.h"
++#include "base/no_destructor.h"
+ #include "base/time/time.h"
++#include "base/timer/timer.h"
+ #include "chrome/browser/dictation/dictation_keyed_service.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_controller.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
+@@ -76,6 +78,7 @@
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/web_contents.h"
+ #include "third_party/skia/include/core/SkPath.h"
+ #include "third_party/skia/include/core/SkPathBuilder.h"
+ #include "third_party/skia/include/core/SkRRect.h"
+@@ -117,6 +120,30 @@
+ namespace {
+ constexpr int kFocusRingInset = 0.0f;
+ 
++// Hydrogen: an unloaded tab that the pointer rests on starts loading, so that
++// it is ready by the time it is clicked. Passing over tabs loads none of them.
++void LoadAfterHover(const tabs::TabInterface* tab) {
++  static base::NoDestructor<base::OneShotTimer> timer;
++  timer->Stop();
++  content::WebContents* const contents =
++      tab ? tab->GetContents() : nullptr;
++  if (!contents) {
++    return;
++  }
++  timer->Start(FROM_HERE, base::Milliseconds(300),
++               base::BindOnce(
++                   [](base::WeakPtr<content::WebContents> contents) {
++                     // A discarded tab doesn't count as needing a reload.
++                     if (!contents || !(contents->WasDiscarded() ||
++                                        contents->GetController().NeedsReload())) {
++                       return;
++                     }
++                     contents->GetController().SetNeedsReload();
++                     contents->GetController().LoadIfNecessary();
++                   },
++                   contents->GetWeakPtr()));
++}
++
+ class TabHighlightPathGenerator : public views::HighlightPathGenerator {
+  public:
+   explicit TabHighlightPathGenerator(TabView* tab_view) : tab_view_(tab_view) {}
+@@ -804,6 +831,7 @@ void TabView::OnMouseMoved(const ui::Mou
+ void TabView::OnMouseEntered(const ui::MouseEvent& event) {
+   CHECK(collection_node_);
+   UpdateHoverCard(this, TabSlotController::HoverCardUpdateType::kHover);
++  LoadAfterHover(GetTabInterface());
+ 
+   // Hover state is handled by the parent if it is split.
+   if (split_) {
+@@ -820,6 +848,7 @@ void TabView::OnMouseEntered(const ui::M
+ 
+ void TabView::OnMouseExited(const ui::MouseEvent& event) {
+   CHECK(collection_node_);
++  LoadAfterHover(nullptr);
+ 
+   // Hover state is handled by the parent if it is split.
+   if (split_) {
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
+@@ -292,6 +292,17 @@ PinnedTabContainerView::GetLinkDropIndex
+ std::optional<BrowserRootView::DropIndex>
+ PinnedTabContainerView::GetLinkDropIndexForExpanded(
+     const gfx::Point& loc_in_container) {
++  // Hydrogen: the pinned list's rows lie below the tiles, one above the other,
++  // so there the height picks the place, as in a collapsed sidebar.
++  for (auto& child_node : collection_node_->children()) {
++    const TabView* const tab = views::AsViewClass<TabView>(child_node->view());
++    if (tab && tab->IsListPin()) {
++      if (loc_in_container.y() >= tab->y()) {
++        return GetLinkDropIndexForCollapsed(loc_in_container);
++      }
++      break;
++    }
++  }
+   return GetLinkDropIndexForHorizontal(loc_in_container);
+ }
+ 

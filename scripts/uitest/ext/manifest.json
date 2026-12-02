@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Hydrogen test helper",
+  "version": "1.0",
+  "permissions": ["tabs", "declarativeNetRequest", "tabGroups", "scripting", "sessions", "browsingData"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "worker.js" },
+  "content_scripts": [
+    { "matches": ["http://*/*"], "js": ["content.js"], "run_at": "document_start" }
+  ],
+  "declarative_net_request": {
+    "rule_resources": [{ "id": "block", "enabled": true, "path": "rules.json" }]
+  }
+}

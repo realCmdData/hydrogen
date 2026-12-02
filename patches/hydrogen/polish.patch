@@ -1,0 +1,747 @@
+--- a/components\extstore_fixups\chrome-webstore.js
++++ b/components\extstore_fixups\chrome-webstore.js
+@@ -20,7 +20,7 @@
+ 
+   const replaceDownloadButtonText = (el) => {
+     if (el.nodeType === Node.TEXT_NODE) {
+-      const replacement = el.nodeValue.replace(CHROME_NAME_REGEX, 'Helium');
++      const replacement = el.nodeValue.replace(CHROME_NAME_REGEX, 'Hydrogen');
+       if (replacement === el.nodeValue) {
+         return false;
+       }
+--- a/chrome\browser\hydrogen\prefs.cc
++++ b/chrome\browser\hydrogen\prefs.cc
+@@ -15,6 +15,8 @@ void RegisterProfilePrefs(user_prefs::Pr
+                                 std::to_underlying(TintStrength::kMedium));
+   registry->RegisterIntegerPref(kTintAmountPref, 40);
+   registry->RegisterDictionaryPref(kTileSizesPref);
++  registry->RegisterIntegerPref(kTileHeightPref, 0);
++  registry->RegisterBooleanPref(kCtrlTNewTabPagePref, false);
+   registry->RegisterIntegerPref(kPalettePref,
+                                 std::to_underlying(Palette::kHydrogen));
+   // The brand colours, as a start for editing.
+@@ -43,6 +45,8 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterStringPref(kHomeSummariesPref, std::string());
+   registry->RegisterDictionaryPref(kHomeSummaryResultsPref);
+   registry->RegisterBooleanPref(kHomeLogosMonoPref, false);
++  registry->RegisterIntegerPref(kHomeClockPref,
++                                std::to_underlying(HomeClock::kAuto));
+ }
+ 
+ }  // namespace hydrogen
+--- a/chrome\browser\hydrogen\prefs.h
++++ b/chrome\browser\hydrogen\prefs.h
+@@ -21,6 +21,13 @@ inline constexpr char kTintAmountPref[]
+ 
+ // The size of each Essential's tile in grid cells a side (1 to 3), by pin ID.
+ inline constexpr char kTileSizesPref[] = "hydrogen.tabs.tile_sizes";
++// The height of one cell of the Essentials grid in DIPs, set by dragging the
++// bottom edge of the Essentials box; 0 for the default.
++inline constexpr char kTileHeightPref[] = "hydrogen.tabs.tile_height";
++// Whether Ctrl+T opens the New Tab page instead of the command bar over the
++// current page.
++inline constexpr char kCtrlTNewTabPagePref[] =
++    "hydrogen.commandbar.ctrl_t_ntp";
+ 
+ // The colours washed over the frame: a Palette.
+ inline constexpr char kPalettePref[] = "hydrogen.theme.palette";
+@@ -83,6 +90,9 @@ inline constexpr char kHomeBackgroundIma
+ inline constexpr char kHomeSummariesPref[] = "hydrogen.home.summaries";
+ inline constexpr char kHomeSummaryResultsPref[] =
+     "hydrogen.home.summary_results";
++// The home screen clock: the language's own format, or 12 or 24 hours.
++inline constexpr char kHomeClockPref[] = "hydrogen.home.clock";
++enum class HomeClock { kAuto = 0, k12Hour = 1, k24Hour = 2 };
+ // Assistant logos in black and white instead of their colours.
+ inline constexpr char kHomeLogosMonoPref[] = "hydrogen.home.logos_mono";
+ 
+--- a/chrome\browser\hydrogen\window_features.cc
++++ b/chrome\browser\hydrogen\window_features.cc
+@@ -21,6 +21,7 @@
+ #include "base/time/time.h"
+ #include "base/values.h"
+ #include "chrome/browser/hydrogen/command_bar.h"
++#include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/hydrogen/tab_housekeeper.h"
+ #include "chrome/browser/hydrogen/tint_controller.h"
+@@ -170,7 +171,10 @@ void AttachWindowFeatures(BrowserView& b
+ bool ToggleCommandBar(BrowserView& browser_view) {
+   WindowFeatures* const features =
+       browser_view.GetProperty(kWindowFeaturesKey);
+-  if (!features) {
++  // Set to open the New Tab page instead, which opens the bar over its own
++  // search box.
++  if (!features || browser_view.GetProfile()->GetPrefs()->GetBoolean(
++                       kCtrlTNewTabPagePref)) {
+     return false;
+   }
+   features->command_bar.Toggle();
+--- a/chrome\browser\resources\new_tab_page\app.css
++++ b/chrome\browser\resources\new_tab_page\app.css
+@@ -592,12 +592,13 @@ ntp-lens-upload-dialog {
+       var(--hydrogen-canvas);
+ }
+ 
+-/* Hydrogen: a plain background, or the user's picture. */
+-#rhsContent[data-hydrogen-background='1'] {
++/* Hydrogen: a plain background, or the user's picture. :host outranks the
++ * wash above. */
++:host #rhsContent[data-hydrogen-background='1'] {
+   background: var(--hydrogen-canvas);
+ }
+ 
+-#rhsContent[data-hydrogen-background='2'] {
++:host #rhsContent[data-hydrogen-background='2'] {
+   background: center / cover no-repeat var(--hydrogen-image),
+       var(--hydrogen-canvas);
+ }
+--- a/chrome\browser\resources\new_tab_page\app.ts
++++ b/chrome\browser\resources\new_tab_page\app.ts
+@@ -716,7 +716,7 @@ export class AppElement extends AppEleme
+   private updateHydrogenClock_() {
+     const now = new Date();
+     this.hydrogenTime_ =
+-        now.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
++        now.toLocaleTimeString([], this.hydrogenClockFormat_());
+     const hour = now.getHours();
+     this.hydrogenGreeting_ = hour < 5 ? 'Good night' :
+         hour < 12                     ? 'Good morning' :
+@@ -755,6 +755,18 @@ export class AppElement extends AppEleme
+                    'Search or enter an address';
+   }
+ 
++  // The clock's format: the language's own, 12 hours with AM/PM, or 24 hours.
++  private hydrogenClockFormat_(): Intl.DateTimeFormatOptions {
++    switch (loadTimeData.getInteger('hydrogenClock')) {
++      case 1:
++        return {hour: 'numeric', minute: '2-digit', hour12: true};
++      case 2:
++        return {hour: '2-digit', minute: '2-digit', hourCycle: 'h23'};
++      default:
++        return {hour: '2-digit', minute: '2-digit'};
++    }
++  }
++
+   protected hydrogenBackgroundStyle_(): string {
+     const image = loadTimeData.getString('hydrogenBackgroundImage');
+     // Only pictures the settings page stored, as data: URLs.
+@@ -769,7 +781,7 @@ export class AppElement extends AppEleme
+     }
+     const asked = new Date(summary.time * 1000);
+     return `${summary.keyword}, ${
+-        asked.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`;
++        asked.toLocaleTimeString([], this.hydrogenClockFormat_())}`;
+   }
+ 
+   // The weather of the place set in Settings, from Open-Meteo, kept for half
+@@ -784,19 +796,27 @@ export class AppElement extends AppEleme
+       this.hydrogenWeather_ = kept.text;
+       return;
+     }
++    // The browser fetches it: this page may not load web resources itself.
++    const get = async (url: string) => {
++      const {body} = await this.pageHandler_.fetchWeather(url);
++      if (body === null) {
++        throw new Error('no weather');
++      }
++      return JSON.parse(body);
++    };
+     try {
+-      const found = await (await fetch(
++      const found = await get(
+           'https://geocoding-api.open-meteo.com/v1/search?count=1&name=' +
+-          encodeURIComponent(place))).json();
++          encodeURIComponent(place));
+       const spot = found.results?.[0];
+       if (!spot) {
+         this.hydrogenWeather_ = `No weather found for ${place}`;
+         return;
+       }
+-      const now = await (await fetch(
++      const now = await get(
+           'https://api.open-meteo.com/v1/forecast?current=temperature_2m,' +
+           `weather_code&latitude=${spot.latitude}&longitude=${
+-              spot.longitude}`)).json();
++              spot.longitude}`);
+       const code: number = now.current.weather_code;
+       const sky = code === 0 ? 'Clear' :
+           code <= 3          ? 'Partly cloudy' :
+--- a/chrome\browser\extensions\api\settings_private\prefs_util.cc
++++ b/chrome\browser\extensions\api\settings_private\prefs_util.cc
+@@ -264,6 +264,9 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kString;
+   (*s_allowlist)[::hydrogen::kHomeLogosMonoPref] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::hydrogen::kHomeClockPref] = settings_api::PrefType::kNumber;
++  (*s_allowlist)[::hydrogen::kCtrlTNewTabPagePref] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kPalettePref] = settings_api::PrefType::kNumber;
+   (*s_allowlist)[::hydrogen::kCustomColorsPref] =
+       settings_api::PrefType::kString;
+--- a/chrome\browser\resources\settings\appearance_page\appearance_page.html.ts
++++ b/chrome\browser\resources\settings\appearance_page\appearance_page.html.ts
+@@ -117,6 +117,18 @@ export function getHtml(this: SettingsAp
+     </div>
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">
++        Ctrl+T opens
++        <div class="secondary">
++          The New tab button and menu item always open the New Tab page
++        </div>
++      </div>
++      <settings-dropdown-menu id="hydrogenCtrlT" label="Ctrl+T opens"
++          pref-key="hydrogen.commandbar.ctrl_t_ntp"
++          .menuOptions="${this.hydrogenCtrlTOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
+         Open questions to an assistant
+         <div class="secondary">
+           From the command bar (Ctrl+T). Alt+Enter uses the other place.
+@@ -157,6 +169,13 @@ export function getHtml(this: SettingsAp
+       </settings-dropdown-menu>
+     </div>
+     <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">Clock</div>
++      <settings-dropdown-menu id="hydrogenHomeClock" label="Home screen clock"
++          pref-key="hydrogen.home.clock"
++          .menuOptions="${this.hydrogenClockOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row">
+       <div class="flex cr-padded-text">
+         <label for="hydrogenHomeMessage">Message</label>
+         <div class="secondary">
+--- a/chrome\browser\resources\settings\appearance_page\appearance_page.ts
++++ b/chrome\browser\resources\settings\appearance_page\appearance_page.ts
+@@ -218,6 +218,8 @@ export class SettingsAppearancePageEleme
+       hydrogenTintTicks_: {type: Array},
+       hydrogenAiDefaultOptions_: {type: Array},
+       hydrogenFontOptions_: {type: Array},
++      hydrogenClockOptions_: {type: Array},
++      hydrogenCtrlTOptions_: {type: Array},
+       hydrogenBackgroundOptions_: {type: Array},
+       hydrogenHomeMessagePref_: {type: Object},
+       hydrogenHomeWeatherPref_: {type: Object},
+@@ -329,6 +331,18 @@ export class SettingsAppearancePageEleme
+     {value: 3, name: 'Light'},
+   ];
+ 
++  protected accessor hydrogenClockOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'As the language writes it'},
++    {value: 1, name: '12 hours (AM/PM)'},
++    {value: 2, name: '24 hours'},
++  ];
++
++  // A boolean pref; the dropdown reads it as a string.
++  protected accessor hydrogenCtrlTOptions_: DropdownMenuOptionList = [
++    {value: 'false', name: 'The command bar'},
++    {value: 'true', name: 'The New Tab page'},
++  ];
++
+   protected accessor hydrogenBackgroundOptions_: DropdownMenuOptionList = [
+     {value: 0, name: 'Hydrogen colours'},
+     {value: 1, name: 'Plain'},
+--- a/chrome\browser\ui\views\location_bar\location_bar_view.cc
++++ b/chrome\browser\ui\views\location_bar\location_bar_view.cc
+@@ -1039,6 +1039,29 @@ void LocationBarView::Layout(PassKey) {
+     //  but it's not foolproof. E.g., accepting IME autocompletion will result
+     //  in an incorrect scroll until the next update. Look into doing (3) before
+     //  (2) to more robustly handle these edge cases.
++    // Hydrogen: a short address centred at rest takes only the width it
++    // needs, and the icons on either side move in next to it.
++    const int slack =
++        omnibox_view_->GetHorizontalAlignment() == gfx::ALIGN_CENTER
++            ? location_bounds.width() - location_needed_width -
++                  omnibox_view_->GetInsets().width() - 8
++            : 0;
++    if (slack > 1) {
++      const int shift = slack / 2;
++      const gfx::Rect text_area = location_bounds;
++      for (views::View* child : children()) {
++        // Icons only; views as wide as the bar (progress, background) stay.
++        if (child == omnibox_view_ || !child->GetVisible() ||
++            child->bounds().IsEmpty() || child->width() > width() / 2) {
++          continue;
++        }
++        child->SetX(child->x() + (child->bounds().CenterPoint().x() <
++                                          text_area.CenterPoint().x()
++                                      ? shift
++                                      : -shift));
++      }
++      location_bounds.Inset(gfx::Insets::VH(0, shift));
++    }
+     omnibox_view_->SetBoundsRect(location_bounds);
+ 
+   } else {
+--- a/chrome\browser\ui\views\omnibox\omnibox_view_views.cc
++++ b/chrome\browser\ui\views\omnibox\omnibox_view_views.cc
+@@ -998,7 +998,13 @@ void OmniboxViewViews::UpdateSteadyState
+         prefs::kHeliumMinimalLocationBar);
+   }
+ 
+-  SetHorizontalAlignment(center_text ? gfx::ALIGN_CENTER : gfx::ALIGN_LEFT);
++  const gfx::HorizontalAlignment alignment =
++      center_text ? gfx::ALIGN_CENTER : gfx::ALIGN_LEFT;
++  // Hydrogen: the location bar moves its icons next to centred text.
++  if (alignment != GetHorizontalAlignment() && location_bar_view_) {
++    location_bar_view_->InvalidateLayout();
++  }
++  SetHorizontalAlignment(alignment);
+   set_placeholder_text_draw_flags(center_text ? gfx::Canvas::TEXT_ALIGN_CENTER
+                                               : gfx::Canvas::TEXT_ALIGN_LEFT);
+ }
+--- a/chrome\browser\ui\webui\new_tab_page\new_tab_page.mojom
++++ b/chrome\browser\ui\webui\new_tab_page\new_tab_page.mojom
+@@ -216,6 +216,9 @@ interface PageHandler {
+   OpenCommandBar(string text);
+   // Hydrogen: opens Settings > Appearance, where the home screen is set up.
+   OpenHomeSettings();
++  // Hydrogen: fetches `url` from Open-Meteo for the weather, as the page
++  // itself may not load web resources. Null if it failed or isn't Open-Meteo.
++  FetchWeather(string url) => (string? body);
+ 
+   // ======= METRICS =======
+   // Logs that the One Google Bar was added to the DOM / loaded in an iframe at
+--- a/chrome\browser\ui\webui\new_tab_page\new_tab_page_handler.cc
++++ b/chrome\browser\ui\webui\new_tab_page\new_tab_page_handler.cc
+@@ -113,6 +113,8 @@
+ #include "ui/gfx/color_utils.h"
+ #include "ui/gfx/image/image_skia_rep_default.h"
+ #include "ui/native_theme/native_theme.h"
++#include "url/gurl.h"
++#include "url/url_constants.h"
+ 
+ #if !BUILDFLAG(IS_ANDROID)
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+@@ -910,6 +912,28 @@ void NewTabPageHandler::OpenHomeSettings
+   chrome::ShowSettingsSubPageForProfile(profile_, chrome::kAppearanceSubPage);
+ }
+ 
++void NewTabPageHandler::FetchWeather(const std::string& url,
++                                     FetchWeatherCallback callback) {
++  // Only the two Open-Meteo services the page asks; this is reachable from
++  // the renderer.
++  const GURL gurl(url);
++  if (!gurl.SchemeIs(url::kHttpsScheme) ||
++      (gurl.host() != "geocoding-api.open-meteo.com" &&
++       gurl.host() != "api.open-meteo.com")) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  // shortcut: reuses the page's fetch helper and its traffic annotation,
++  // which describes Google's doodle logging; write our own if this is audited.
++  Fetch(gurl, base::BindOnce(
++                  [](FetchWeatherCallback callback, bool success,
++                     std::optional<std::string> body) {
++                    std::move(callback).Run(success ? std::move(body)
++                                                    : std::nullopt);
++                  },
++                  std::move(callback)));
++}
++
+ void NewTabPageHandler::OnAppRendered(double time) {
+   LogEvent(NTP_APP_RENDERED, base::Time::FromMillisecondsSinceUnixEpoch(time) -
+                                  ntp_navigation_start_time_);
+--- a/chrome\browser\ui\webui\new_tab_page\new_tab_page_handler.h
++++ b/chrome\browser\ui\webui\new_tab_page\new_tab_page_handler.h
+@@ -136,6 +136,8 @@ class NewTabPageHandler
+   void UpdateFooterVisibility() override;
+   void OpenCommandBar(const std::string& text) override;
+   void OpenHomeSettings() override;
++  void FetchWeather(const std::string& url,
++                    FetchWeatherCallback callback) override;
+   void OnModulesLoadedWithData(
+       const std::vector<std::string>& module_ids) override;
+   void OnModuleUsed(const std::string& module_id) override;
+--- a/chrome\browser\ui\webui\new_tab_page\new_tab_page_ui.cc
++++ b/chrome\browser\ui\webui\new_tab_page\new_tab_page_ui.cc
+@@ -291,6 +291,7 @@ void AddHydrogenHomeData(Profile& profil
+   dict.Set("hydrogenBackgroundImage",
+            prefs->GetString(hydrogen::kHomeBackgroundImagePref));
+   dict.Set("hydrogenLogosMono", prefs->GetBoolean(hydrogen::kHomeLogosMonoPref));
++  dict.Set("hydrogenClock", prefs->GetInteger(hydrogen::kHomeClockPref));
+ 
+   std::string json;
+   base::JSONWriter::Write(
+@@ -1045,11 +1046,6 @@ content::WebUIDataSource* CreateAndAddNe
+   source->OverrideContentSecurityPolicy(
+       network::mojom::CSPDirectiveName::MediaSrc,
+       "media-src blob: data: 'self';");
+-  // Hydrogen: the weather, which the page asks Open-Meteo for when it is on.
+-  source->OverrideContentSecurityPolicy(
+-      network::mojom::CSPDirectiveName::ConnectSrc,
+-      "connect-src chrome://resources chrome://theme 'self' "
+-      "https://geocoding-api.open-meteo.com https://api.open-meteo.com;");
+   source->OverrideContentSecurityPolicy(
+       network::mojom::CSPDirectiveName::TrustedTypes,
+       base::StrCat(
+--- a/chrome\browser\ui\views\tabs\common\helium_pinned_tab_container_view_vertical_layout.cc
++++ b/chrome\browser\ui\views\tabs\common\helium_pinned_tab_container_view_vertical_layout.cc
+@@ -28,6 +28,21 @@ PinnedTabContainerViewVerticalLayout::Pi
+ PinnedTabContainerViewVerticalLayout::~PinnedTabContainerViewVerticalLayout() =
+     default;
+ 
++namespace {
++
++// Hydrogen: the height of a cell of the Essentials grid, which the user can
++// change by dragging the bottom of the box.
++int TileCellHeight(const TabCollectionNode::ChildViews& children) {
++  for (const views::View* child : children) {
++    if (const TabView* const tab = views::AsViewClass<TabView>(child)) {
++      return TabView::GetTileCellHeight(tab->GetTabInterface());
++    }
++  }
++  return GetLayoutConstant(LayoutConstant::kVerticalTabPinnedHeight);
++}
++
++}  // namespace
++
+ gfx::Size PinnedTabContainerViewVerticalLayout::GetMinimumSize(
+     const views::View* host) const {
+   if (!PinnedTabContainerView().collection_node_ ||
+@@ -45,7 +60,8 @@ gfx::Size PinnedTabContainerViewVertical
+       static_cast<float>(num_children));
+   const int min_height =
+       base::ClampCeil(
+-          GetLayoutConstant(LayoutConstant::kVerticalTabPinnedHeight) *
++          TileCellHeight(
++              PinnedTabContainerView().collection_node_->GetDirectChildren()) *
+           min_rows) +
+       (min_rows > 1 ? PinnedTabContainerView::kTabPadding : 0) +
+       PinnedTabContainerView().GetInsets().height();
+@@ -222,8 +238,7 @@ PinnedTabContainerViewVerticalLayout::Ca
+     const bool takes_space = !drag_data || !drag_data->should_float;
+ 
+     if (sized_tiles && row_width) {
+-      const int cell_height =
+-          GetLayoutConstant(LayoutConstant::kVerticalTabPinnedHeight);
++      const int cell_height = TileCellHeight(children);
+       const int span = std::min(get_tile_size(child), slots_per_row);
+       // A split is two cells wide and one high.
+       const int columns = std::max(span, std::min(slots, slots_per_row));
+--- a/chrome\browser\ui\views\tabs\common\pinned_tab_container_view.cc
++++ b/chrome\browser\ui\views\tabs\common\pinned_tab_container_view.cc
+@@ -5,6 +5,9 @@
+ #include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
+ 
+ #include "base/i18n/rtl.h"
++#include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/views/tabs/common/dragged_tabs_container.h"
+@@ -17,6 +20,9 @@
+ #include "chrome/browser/ui/views/tabs/common/tab_strip_collection_controller.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "content/public/browser/navigation_controller.h"
++#include "components/prefs/pref_service.h"
++#include "ui/base/cursor/cursor.h"
++#include "ui/base/cursor/mojom/cursor_type.mojom-shared.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rect.h"
+@@ -33,6 +39,8 @@ namespace {
+ // The outline around the pins of the vertical tab strip.
+ constexpr int kBorderThickness = 1;
+ constexpr int kBorderPadding = 2;
++// Hydrogen: more padding below the pins, as a handle to drag.
++constexpr int kBorderBottomPadding = 4;
+ 
+ std::unique_ptr<PinnedTabContainerView::LayoutManager>
+ CreatePinnedTabContainerViewLayout(TabStripOrientation orientation) {
+@@ -89,7 +97,7 @@ PinnedTabContainerView::PinnedTabContain
+     SetBorder(views::CreatePaddedBorder(
+         views::CreateRoundedRectBorder(kBorderThickness, corner_radius,
+                                        kColorToolbarContentAreaSeparator),
+-        gfx::Insets(kBorderPadding)));
++        gfx::Insets(kBorderPadding).set_bottom(kBorderBottomPadding)));
+ 
+     auto* state_controller =
+         collection_node_->GetController()->GetStateController();
+@@ -353,5 +361,88 @@ bool PinnedTabContainerView::IsFullWidth
+              tabs::VerticalTabStripCollapseState::kCollapsed;
+ }
+ 
++const TabView* PinnedTabContainerView::FirstTile() const {
++  if (!collection_node_) {
++    return nullptr;
++  }
++  for (const views::View* child : collection_node_->GetDirectChildren()) {
++    const TabView* const tab = views::AsViewClass<TabView>(child);
++    if (tab && !IsFullWidthRow(*tab)) {
++      return tab;
++    }
++  }
++  return nullptr;
++}
++
++bool PinnedTabContainerView::IsOnResizeEdge(const gfx::Point& point) const {
++  return orientation_ == TabStripOrientation::kVertical &&
++         GetTabStripCollapseState() ==
++             tabs::VerticalTabStripCollapseState::kExpanded &&
++         !IsDragging() && FirstTile() &&
++         point.y() >= height() - GetInsets().bottom() - 1;
++}
++
++ui::Cursor PinnedTabContainerView::GetCursor(const ui::MouseEvent& event) {
++  if (resize_press_y_ || IsOnResizeEdge(event.location())) {
++    return ui::mojom::CursorType::kNorthSouthResize;
++  }
++  return views::View::GetCursor(event);
++}
++
++bool PinnedTabContainerView::OnMousePressed(const ui::MouseEvent& event) {
++  resize_press_y_.reset();
++  if (!event.IsOnlyLeftMouseButton() || !IsOnResizeEdge(event.location())) {
++    return views::View::OnMousePressed(event);
++  }
++  const TabView* const tile = FirstTile();
++  resize_press_y_ = event.root_location().y();
++  resize_from_height_ = TabView::GetTileCellHeight(tile->GetTabInterface());
++  // The tiles' rows share the movement, so the edge follows the pointer.
++  int bottom = GetInsets().top();
++  for (const views::View* child : collection_node_->GetDirectChildren()) {
++    if (!IsFullWidthRow(*child)) {
++      bottom = std::max(bottom, child->bounds().bottom());
++    }
++  }
++  resize_rows_ = std::max(
++      1, (bottom - GetInsets().top() + kTabPadding + resize_from_height_ / 2) /
++             (resize_from_height_ + kTabPadding));
++  return true;
++}
++
++bool PinnedTabContainerView::OnMouseDragged(const ui::MouseEvent& event) {
++  if (!resize_press_y_) {
++    return views::View::OnMouseDragged(event);
++  }
++  const TabView* const tile = FirstTile();
++  tabs::TabInterface* const tab =
++      tile ? const_cast<tabs::TabInterface*>(tile->GetTabInterface()) : nullptr;
++  BrowserWindowInterface* const browser =
++      tab ? tab->GetBrowserWindowInterface() : nullptr;
++  if (!browser) {
++    return true;
++  }
++  const int base = GetLayoutConstant(LayoutConstant::kVerticalTabPinnedHeight);
++  const int height = std::clamp(
++      resize_from_height_ +
++          (event.root_location().y() - *resize_press_y_) / resize_rows_,
++      base, TabView::kMaxTileCellHeightFactor * base);
++  // The default is stored as 0, so that a later default applies.
++  browser->GetProfile()->GetPrefs()->SetInteger(hydrogen::kTileHeightPref,
++                                                height == base ? 0 : height);
++  return true;
++}
++
++void PinnedTabContainerView::OnMouseReleased(const ui::MouseEvent& event) {
++  if (!resize_press_y_) {
++    views::View::OnMouseReleased(event);
++  }
++  resize_press_y_.reset();
++}
++
++void PinnedTabContainerView::OnMouseCaptureLost() {
++  resize_press_y_.reset();
++}
++
+ BEGIN_METADATA(PinnedTabContainerView)
+ END_METADATA
+--- a/chrome\browser\ui\views\tabs\common\pinned_tab_container_view.h
++++ b/chrome\browser\ui\views\tabs\common\pinned_tab_container_view.h
+@@ -5,6 +5,8 @@
+ #ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_PINNED_TAB_CONTAINER_VIEW_H_
+ #define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_PINNED_TAB_CONTAINER_VIEW_H_
+ 
++#include <optional>
++
+ #include "base/callback_list.h"
+ #include "chrome/browser/ui/views/frame/browser_root_view.h"
+ #include "chrome/browser/ui/views/tabs/common/dragged_tabs_container.h"
+@@ -16,6 +18,7 @@
+ #include "ui/views/view.h"
+ 
+ class TabCollectionNode;
++class TabView;
+ 
+ // The view class that represents the pinned tab region for the
+ // tab strip. It manages the layout of all the pinned tabs and serves
+@@ -54,6 +57,15 @@ class PinnedTabContainerView
+   std::optional<BrowserRootView::DropIndex> GetLinkDropIndex(
+       const gfx::Point& loc_in_container);
+ 
++  // views::View:
++  // Hydrogen: dragging the bottom edge of the Essentials box makes its tiles
++  // taller or shorter.
++  bool OnMousePressed(const ui::MouseEvent& event) override;
++  bool OnMouseDragged(const ui::MouseEvent& event) override;
++  void OnMouseReleased(const ui::MouseEvent& event) override;
++  void OnMouseCaptureLost() override;
++  ui::Cursor GetCursor(const ui::MouseEvent& event) override;
++
+  private:
+   friend class PinnedTabContainerViewVerticalLayout;
+   friend class PinnedTabContainerViewHorizontalLayout;
+@@ -88,6 +100,11 @@ class PinnedTabContainerView
+   std::optional<BrowserRootView::DropIndex> GetLinkDropIndexForExpanded(
+       const gfx::Point& loc_in_container);
+ 
++  // Hydrogen: whether `point` is on the bottom edge that resizes the tiles,
++  // and a tab whose profile keeps their height.
++  bool IsOnResizeEdge(const gfx::Point& point) const;
++  const TabView* FirstTile() const;
++
+   void ResetCollectionNode();
+   void OnCollapseStateChanged(tabs::VerticalTabStripCollapseState state);
+ 
+@@ -95,6 +112,12 @@ class PinnedTabContainerView
+   raw_ptr<TabCollectionNode> collection_node_ = nullptr;
+   const raw_ref<TabCollectionAnimatingLayoutManager> layout_manager_;
+ 
++  // Hydrogen: while the bottom edge is dragged, where it went down, the cell
++  // height then and how many rows of tiles share the movement.
++  std::optional<int> resize_press_y_;
++  int resize_from_height_ = 0;
++  int resize_rows_ = 1;
++
+   base::CallbackListSubscription node_destroyed_subscription_;
+   base::CallbackListSubscription collapsed_state_changed_subscription_;
+ };
+--- a/chrome\browser\ui\views\tabs\common\tab_view.cc
++++ b/chrome\browser\ui\views\tabs\common\tab_view.cc
+@@ -655,6 +655,18 @@ bool TabView::OnKeyReleased(const ui::Ke
+   return false;
+ }
+ 
++// static
++int TabView::GetTileCellHeight(const tabs::TabInterface* tab) {
++  const int base = GetLayoutConstant(LayoutConstant::kVerticalTabPinnedHeight);
++  const BrowserWindowInterface* const browser =
++      tab ? tab->GetBrowserWindowInterface() : nullptr;
++  const Profile* const profile = browser ? browser->GetProfile() : nullptr;
++  const int height =
++      profile ? profile->GetPrefs()->GetInteger(hydrogen::kTileHeightPref) : 0;
++  return height <= 0 ? base
++                     : std::clamp(height, base, kMaxTileCellHeightFactor * base);
++}
++
+ bool TabView::IsOnResizeCorner(const gfx::Point& point) const {
+   constexpr int kCorner = 12;
+   return IsTile() && !collapsed_ && !split_ &&
+@@ -1013,6 +1025,10 @@ void TabView::AddedToWidget() {
+                           }
+                         },
+                         base::Unretained(this)));
++    // Taller tiles: the tab's own layout (and its favicon) changes too.
++    tile_sizes_.Add(hydrogen::kTileHeightPref,
++                    base::BindRepeating(&TabView::PreferredSizeChanged,
++                                        base::Unretained(this)));
+   }
+ 
+   OnTabStateChanged();
+@@ -1414,6 +1430,12 @@ void TabView::UpdateTabData(const tabs::
+     InvalidateLayout();
+   }
+ 
++  // Hydrogen: the tab's background is shaded after its favicon, so all of it
++  // repaints, not only the icon and title that changed.
++  if (old_data.favicon != tab_data_.favicon) {
++    SchedulePaint();
++  }
++
+   icon_->SetData(tab_data_);
+   icon_->SetActiveState(tab->IsActivated());
+   icon_->SetAttention(TabIcon::AttentionType::kBlockedWebContents,
+--- a/chrome\browser\ui\views\tabs\common\tab_view.h
++++ b/chrome\browser\ui\views\tabs\common\tab_view.h
+@@ -69,6 +69,11 @@ class TabView : public views::View,
+   static constexpr base::TimeDelta kGlowHoverAnimationDuration =
+       base::Milliseconds(50);
+ 
++  // Hydrogen: the height of one cell of the Essentials grid, which dragging
++  // the bottom edge of the Essentials box sets for the profile of `tab`.
++  static int GetTileCellHeight(const tabs::TabInterface* tab);
++  static constexpr int kMaxTileCellHeightFactor = 4;
++
+   explicit TabView(TabCollectionNode* collection_node);
+   TabView(const TabView&) = delete;
+   TabView& operator=(const TabView&) = delete;
+--- a/chrome\browser\ui\views\tabs\common\tab_view_vertical_layout.cc
++++ b/chrome\browser\ui\views\tabs\common\tab_view_vertical_layout.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h"
+ 
++#include <algorithm>
++
+ #include "base/command_line.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
+ #include "chrome/browser/ui/layout_constants.h"
+@@ -57,9 +59,17 @@ views::ProposedLayout TabViewVerticalLay
+     const views::SizeBounds& size_bounds) const {
+   const int width =
+       size_bounds.width().value_or(tabs::kVerticalTabStripUncollapsedMaxWidth);
+-  const int height = GetLayoutConstant(
++  // Hydrogen: tiles are as tall as a cell of the Essentials grid, or as the
++  // larger tile the grid gave them.
++  const bool tile = TabView().IsTile() && !TabView().collapsed_;
++  int height = GetLayoutConstant(
+       TabView().IsTile() ? LayoutConstant::kVerticalTabPinnedHeight
+                          : LayoutConstant::kVerticalTabHeight);
++  if (tile) {
++    height = size_bounds.height().is_bounded()
++                 ? std::max(size_bounds.height().value(), 1)
++                 : TabView::GetTileCellHeight(TabView().GetTabInterface());
++  }
+   views::ProposedLayout layouts;
+   layouts.host_size = gfx::Size(width, height);
+ 
+@@ -80,9 +90,19 @@ views::ProposedLayout TabViewVerticalLay
+                placed_children < 2);
+     const bool is_child_visible = IsChildVisible(child.view, width);
+     if (is_child_visible && can_render_child) {
+-      layouts.child_layouts.emplace_back(
+-          child.view.get(), is_child_visible,
+-          GetChildBounds(bounds_remaining, child, is_centered));
++      gfx::Rect child_bounds =
++          GetChildBounds(bounds_remaining, child, is_centered);
++      // Hydrogen: the favicon grows with the tile, up to 3x its size.
++      if (tile && is_centered && child.view == TabView().icon_) {
++        const int side = std::clamp(
++            static_cast<int>(std::min(width, height) * 0.45f),
++            child_bounds.width(), 3 * child_bounds.width());
++        child_bounds = gfx::Rect(
++            bounds_remaining.CenterPoint() - gfx::Vector2d(side / 2, side / 2),
++            gfx::Size(side, side));
++      }
++      layouts.child_layouts.emplace_back(child.view.get(), is_child_visible,
++                                         child_bounds);
+ 
+       if (!is_centered) {
+         bounds_remaining.Inset(
+--- a/chrome\browser\ui\views\tabs\tab\tab_icon.cc
++++ b/chrome\browser\ui\views\tabs\tab\tab_icon.cc
+@@ -224,6 +224,19 @@ void TabIcon::OnPaint(gfx::Canvas* canva
+     return;
+   }
+ 
++  // Hydrogen: a larger Essentials tile gives its icon a larger square; the
++  // icon is drawn scaled up to fill it.
++  gfx::ScopedCanvas scoped_canvas(canvas);
++  const int side = std::min(contents_bounds.width(), contents_bounds.height());
++  // Not mirrored for right-to-left, so left as it is there.
++  if (side > gfx::kFaviconSize && !base::i18n::IsRTL()) {
++    const float scale = static_cast<float>(side) / gfx::kFaviconSize;
++    canvas->Translate(contents_bounds.CenterPoint().OffsetFromOrigin());
++    canvas->Scale(scale, scale);
++    contents_bounds = gfx::Rect(-gfx::kFaviconSize / 2, -gfx::kFaviconSize / 2,
++                                gfx::kFaviconSize, gfx::kFaviconSize);
++  }
++
+   gfx::Rect icon_bounds(
+       GetMirroredXWithWidthInView(contents_bounds.x(), gfx::kFaviconSize),
+       contents_bounds.y() +

@@ -1,0 +1,408 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -183,6 +183,7 @@ source_set("command_bar") {
+     "//components/tabs:public",
+     "//components/vector_icons",
+     "//content/public/browser",
++    "//ui/aura",
+     "//ui/base",
+     "//ui/color",
+     "//ui/compositor",
+@@ -219,11 +220,13 @@ source_set("window_features") {
+     "//chrome/browser/resource_coordinator:mojo_bindings",
+     "//chrome/browser/search_engines",
+     "//chrome/browser/sessions",
++    "//chrome/browser/tab_group_sync:factories",
+     "//chrome/browser/ui/browser_window",
+     "//chrome/browser/ui/tabs:tab_strip",
+     "//chrome/browser/ui/views/frame:browser_view_header",
+     "//chrome/common:constants",
+     "//components/download/public/common:public",
++    "//components/saved_tab_groups/public",
+     "//components/favicon/content",
+     "//components/performance_manager",
+     "//components/prefs",
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -48,6 +48,8 @@
+ #include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/web_contents.h"
++#include "ui/aura/window.h"
++#include "ui/aura/window_targeter.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
+ #include "ui/base/models/image_model.h"
+@@ -497,6 +499,11 @@ void CommandBar::CreateWidget() {
+   params.activatable = views::Widget::InitParams::Activatable::kNo;
+   params.shadow_type = views::Widget::InitParams::ShadowType::kNone;
+   widget_->Init(std::move(params));
++  // Only the box takes the pointer. The room for its shadow lies over the page,
++  // on the New Tab page over the assistant buttons below the box.
++  auto targeter = std::make_unique<aura::WindowTargeter>();
++  targeter->SetInsets(kShadowRoom);
++  widget_->GetNativeWindow()->SetEventTargeter(std::move(targeter));
+ 
+   auto root = std::make_unique<BarRoot>();
+   root->AddChildView(std::make_unique<BoxShadow>());
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -26,6 +26,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterDictionaryPref(kSavedTabLoginsPref);
+   registry->RegisterIntegerPref(kAutoCloseHoursPref, 0);
+   registry->RegisterBooleanPref(kAutoGroupPref, true);
++  registry->RegisterDictionaryPref(kAutoGroupsPref);
+   registry->RegisterStringPref(kGroupRulesPref, std::string());
+   registry->RegisterBooleanPref(kAiKeywordsAddedPref, false);
+   registry->RegisterIntegerPref(kAiDestinationPref,
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -47,6 +47,10 @@ inline constexpr char kAutoCloseHoursPre
+ // Whether tabs are grouped by site once there are several of one.
+ inline constexpr char kAutoGroupPref[] = "hydrogen.tabs.auto_group";
+ 
++// The saved entries of the groups that grouping made: the name it gave each,
++// by the entry's id.
++inline constexpr char kAutoGroupsPref[] = "hydrogen.tabs.auto_groups";
++
+ // Set once the AI search keywords were added, so that removing them sticks.
+ inline constexpr char kAiKeywordsAddedPref[] = "hydrogen.ai.keywords_added";
+ 
+--- a/chrome/browser/hydrogen/tab_housekeeper.cc
++++ b/chrome/browser/hydrogen/tab_housekeeper.cc
+@@ -18,12 +18,15 @@
+ #include "chrome/browser/hydrogen/site.h"
+ #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+ #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom-shared.h"
++#include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+ #include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "components/download/public/common/download_item.h"
+ #include "components/performance_manager/public/performance_manager.h"
+ #include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/saved_tab_groups/public/tab_group_sync_service.h"
+ #include "components/tab_groups/tab_group_color.h"
+ #include "components/tab_groups/tab_group_visual_data.h"
+ #include "components/tabs/public/tab_group.h"
+@@ -209,6 +212,9 @@ bool TabHousekeeper::MayClose(int index,
+ }
+ 
+ void TabHousekeeper::CloseUnusedTabs() {
++  if (model_) {
++    ForgetClosedGroups();
++  }
+   const std::optional<base::TimeDelta> unused_for = CloseAfter();
+   if (!model_ || !unused_for) {
+     return;
+@@ -223,6 +229,47 @@ void TabHousekeeper::CloseUnusedTabs() {
+   }
+ }
+ 
++// A group still open when its window closes stays saved as "Closed", shown in
++// the bookmarks bar, and grouping makes a new one of that name next time. The
++// entries of groups made here go once they are closed: history and session
++// restore keep the pages, and a group the user renamed is kept.
++void TabHousekeeper::ForgetClosedGroups() {
++  tab_groups::TabGroupSyncService* const saved_groups =
++      tab_groups::TabGroupSyncServiceFactory::GetForProfile(model_->profile());
++  // Without any entry, the saved groups may not have been read yet.
++  if (!saved_groups || saved_groups->GetAllGroups().empty()) {
++    return;
++  }
++  ScopedDictPrefUpdate update(prefs_, kAutoGroupsPref);
++  std::erase_if(made_, [&](const auto& made) {
++    const auto& [group, name] = made;
++    if (!model_->group_model()->ContainsTabGroup(group)) {
++      return true;
++    }
++    if (const auto entry = saved_groups->GetGroup(group)) {
++      update->Set(entry->saved_guid().AsLowercaseString(),
++                  base::UTF16ToUTF8(name));
++    }
++    return false;
++  });
++  std::vector<std::string> gone;
++  for (const auto [id, name] : *update) {
++    const auto entry =
++        saved_groups->GetGroup(base::Uuid::ParseLowercase(id));
++    if (entry && entry->local_group_id()) {
++      continue;  // Open in a window.
++    }
++    gone.push_back(id);
++    if (entry && name.is_string() &&
++        entry->title() == base::UTF8ToUTF16(name.GetString())) {
++      saved_groups->RemoveGroup(entry->saved_guid());
++    }
++  }
++  for (const std::string& id : gone) {
++    update->Remove(id);
++  }
++}
++
+ void TabHousekeeper::ScheduleGrouping() {
+   if (!group_timer_.IsRunning()) {
+     group_timer_.Start(FROM_HERE, kGroupingDelay,
+@@ -267,6 +314,7 @@ tab_groups::TabGroupId TabHousekeeper::M
+   model_->ChangeTabGroupVisuals(group,
+                                 tab_groups::TabGroupVisualData(name, color),
+                                 /*is_customized=*/true);
++  made_.insert_or_assign(group, name);
+   return group;
+ }
+ 
+@@ -318,6 +366,8 @@ bool TabHousekeeper::GroupOnce(const std
+ 
+   for (const auto& [site, indices] : loose) {
+     if (const auto existing = FindGroup(site)) {
++      // Such as one restored with the session.
++      made_.emplace(*existing, GroupName(site));
+       model_->AddToExistingGroup(indices, *existing);
+       return true;
+     }
+--- a/chrome/browser/hydrogen/tab_housekeeper.h
++++ b/chrome/browser/hydrogen/tab_housekeeper.h
+@@ -56,6 +56,7 @@ class TabHousekeeper : public TabStripMo
+   std::optional<base::TimeDelta> CloseAfter() const;
+   bool MayClose(int index, base::TimeDelta unused_for) const;
+   void CloseUnusedTabs();
++  void ForgetClosedGroups();
+ 
+   void ScheduleGrouping();
+   std::optional<tab_groups::TabGroupId> FindGroup(
+@@ -73,6 +74,8 @@ class TabHousekeeper : public TabStripMo
+   base::OneShotTimer group_timer_;
+   // The groups made here, by the site they hold.
+   std::map<std::string, tab_groups::TabGroupId> groups_;
++  // The groups that grouping made or took over, with the name it gave them.
++  std::map<tab_groups::TabGroupId, std::u16string> made_;
+   bool grouping_ = false;
+   PrefChangeRegistrar pref_changes_;
+ };
+--- a/chrome/installer/setup/BUILD.gn
++++ b/chrome/installer/setup/BUILD.gn
+@@ -74,6 +74,8 @@ if (is_win) {
+       "installer_crash_reporter_client.h",
+       "installer_crash_reporting.cc",
+       "installer_crash_reporting.h",
++      "hydrogen_progress_window.cc",
++      "hydrogen_progress_window.h",
+       "installer_state.cc",
+       "installer_state.h",
+       "last_breaking_installer_version.cc",
+--- /dev/null
++++ b/chrome/installer/setup/hydrogen_progress_window.cc
+@@ -0,0 +1,153 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/installer/setup/hydrogen_progress_window.h"
++
++#include <windows.h>
++
++#include <stdio.h>
++
++#include <algorithm>
++#include <atomic>
++
++namespace installer {
++
++namespace {
++
++constexpr wchar_t kClassName[] = L"HydrogenInstallProgress";
++constexpr UINT kProgressChanged = WM_APP + 1;
++// Subzero Cherenkov: dark surface, Abyssal Navy track, Arc Cyan bar, Glacial
++// Ice text.
++constexpr COLORREF kPage = RGB(0x10, 0x13, 0x1C);
++constexpr COLORREF kTrack = RGB(0x1E, 0x3A, 0x8A);
++constexpr COLORREF kBar = RGB(0x06, 0xB6, 0xD4);
++constexpr COLORREF kText = RGB(0xE0, 0xF2, 0xFE);
++// Client area, in pixels at 100%.
++constexpr int kWidth = 400;
++constexpr int kHeight = 104;
++constexpr int kMargin = 24;
++
++std::atomic<int> g_percent{0};
++std::atomic<HWND> g_window{nullptr};
++
++int Scale(HWND hwnd, int value) {
++  return MulDiv(value, GetDpiForWindow(hwnd), USER_DEFAULT_SCREEN_DPI);
++}
++
++void Fill(HDC dc, const RECT& rect, COLORREF color) {
++  HBRUSH brush = CreateSolidBrush(color);
++  FillRect(dc, &rect, brush);
++  DeleteObject(brush);
++}
++
++void Paint(HWND hwnd) {
++  PAINTSTRUCT paint;
++  HDC dc = BeginPaint(hwnd, &paint);
++  RECT client;
++  GetClientRect(hwnd, &client);
++  Fill(dc, client, kPage);
++
++  const int margin = Scale(hwnd, kMargin);
++  const int percent = g_percent.load();
++  wchar_t label[64];
++  swprintf_s(label, L"Installing Hydrogen…  %d%%", percent);
++  HFONT font = CreateFontW(-Scale(hwnd, 15), 0, 0, 0, FW_SEMIBOLD, FALSE,
++                           FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS,
++                           CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
++                           DEFAULT_PITCH, L"Segoe UI");
++  HGDIOBJ old_font = SelectObject(dc, font);
++  SetBkMode(dc, TRANSPARENT);
++  SetTextColor(dc, kText);
++  RECT text = {margin, margin, client.right - margin,
++               margin + Scale(hwnd, 24)};
++  DrawTextW(dc, label, -1, &text, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
++  SelectObject(dc, old_font);
++  DeleteObject(font);
++
++  const RECT track = {margin, client.bottom - margin - Scale(hwnd, 6),
++                      client.right - margin, client.bottom - margin};
++  Fill(dc, track, kTrack);
++  RECT bar = track;
++  bar.right = track.left + (track.right - track.left) * percent / 100;
++  Fill(dc, bar, kBar);
++  EndPaint(hwnd, &paint);
++}
++
++LRESULT CALLBACK WindowProc(HWND hwnd,
++                            UINT message,
++                            WPARAM wparam,
++                            LPARAM lparam) {
++  switch (message) {
++    case kProgressChanged:
++      InvalidateRect(hwnd, nullptr, FALSE);
++      return 0;
++    case WM_ERASEBKGND:
++      return 1;  // Paint() fills it all.
++    case WM_PAINT:
++      Paint(hwnd);
++      return 0;
++  }
++  return DefWindowProcW(hwnd, message, wparam, lparam);
++}
++
++DWORD WINAPI RunWindow(void* ready) {
++  SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
++  WNDCLASSEXW window_class = {sizeof(window_class)};
++  window_class.lpfnWndProc = WindowProc;
++  window_class.hInstance = GetModuleHandleW(nullptr);
++  window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
++  window_class.lpszClassName = kClassName;
++  RegisterClassExW(&window_class);
++
++  // A caption without a close button: an install can't be stopped halfway.
++  constexpr DWORD kStyle = WS_OVERLAPPED | WS_CAPTION;
++  RECT work;
++  SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
++  const UINT dpi = GetDpiForSystem();
++  RECT frame = {0, 0, MulDiv(kWidth, dpi, USER_DEFAULT_SCREEN_DPI),
++                MulDiv(kHeight, dpi, USER_DEFAULT_SCREEN_DPI)};
++  AdjustWindowRectExForDpi(&frame, kStyle, FALSE, 0, dpi);
++  const int width = frame.right - frame.left;
++  const int height = frame.bottom - frame.top;
++  HWND hwnd = CreateWindowExW(
++      0, kClassName, L"Hydrogen", kStyle,
++      work.left + (work.right - work.left - width) / 2,
++      work.top + (work.bottom - work.top - height) / 2, width, height, nullptr,
++      nullptr, window_class.hInstance, nullptr);
++  g_window = hwnd;
++  SetEvent(ready);
++  if (!hwnd) {
++    return 1;
++  }
++  ShowWindow(hwnd, SW_SHOWNORMAL);
++  MSG message;
++  while (GetMessageW(&message, nullptr, 0, 0) > 0) {
++    TranslateMessage(&message);
++    DispatchMessageW(&message);
++  }
++  return 0;
++}
++
++}  // namespace
++
++void ShowInstallProgress(int percent) {
++  g_percent = std::clamp(percent, 0, 100);
++  // The window has a thread of its own, as setup's main thread is busy
++  // installing. It ends with the process.
++  [[maybe_unused]] static const bool started = [] {
++    HANDLE ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
++    HANDLE thread = CreateThread(nullptr, 0, &RunWindow, ready, 0, nullptr);
++    if (thread) {
++      WaitForSingleObject(ready, 2000);
++      CloseHandle(thread);
++    }
++    CloseHandle(ready);
++    return true;
++  }();
++  if (HWND hwnd = g_window.load()) {
++    PostMessageW(hwnd, kProgressChanged, 0, 0);
++  }
++}
++
++}  // namespace installer
+--- /dev/null
++++ b/chrome/installer/setup/hydrogen_progress_window.h
+@@ -0,0 +1,16 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_INSTALLER_SETUP_HYDROGEN_PROGRESS_WINDOW_H_
++#define CHROME_INSTALLER_SETUP_HYDROGEN_PROGRESS_WINDOW_H_
++
++namespace installer {
++
++// Shows how far an install has come, from 0 to 100, in a small window of its
++// own. The window opens on the first call and lasts until setup exits.
++void ShowInstallProgress(int percent);
++
++}  // namespace installer
++
++#endif  // CHROME_INSTALLER_SETUP_HYDROGEN_PROGRESS_WINDOW_H_
+--- a/chrome/installer/setup/installer_state.cc
++++ b/chrome/installer/setup/installer_state.cc
+@@ -13,6 +13,7 @@
+ #include "base/logging.h"
+ #include "base/win/registry.h"
+ #include "chrome/install_static/install_util.h"
++#include "chrome/installer/setup/hydrogen_progress_window.h"
+ #include "chrome/installer/setup/setup_util.h"
+ #include "chrome/installer/util/google_update_settings.h"
+ #include "chrome/installer/util/helper.h"
+@@ -166,8 +167,13 @@ void InstallerState::Clear() {
+ }
+ 
+ void InstallerState::SetStage(InstallerStage stage) const {
+-  GoogleUpdateSettings::SetProgress(system_install(), state_key_,
+-                                    progress_calculator_.Calculate(stage));
++  const int progress = progress_calculator_.Calculate(stage);
++  GoogleUpdateSettings::SetProgress(system_install(), state_key_, progress);
++  // Hydrogen: per-user installs and updates show it. A system-level update
++  // runs in the update service, where no one would see a window.
++  if (!system_install()) {
++    ShowInstallProgress(progress);
++  }
+ }
+ 
+ void InstallerState::WriteInstallerResult(
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -10939,7 +10939,10 @@ void RenderFrameHostImpl::CreateNewWindo
+     was_consumed = true;
+   }
+ 
+-  if (!params->is_form_submission &&
++  // Hydrogen: only a window the page can't reach (noopener) loads in place. A
++  // page that keeps the window may script it, as fusion.sophos.com sets the
++  // location of the window it opens.
++  if (!params->is_form_submission && params->opener_suppressed &&
+       GetContentClient()->browser()->LoadNewWindowInOpener(
+           this, params->target_url, params->referrer.To<Referrer>(),
+           params->disposition, effective_transient_activation_state)) {

@@ -1,0 +1,288 @@
+--- a/chrome/browser/ui/tabs/helium_pins_util.h
++++ b/chrome/browser/ui/tabs/helium_pins_util.h
+@@ -9,6 +9,7 @@
+ #include <vector>
+ 
+ #include "components/tabs/public/tab_interface.h"
++#include "ui/base/window_open_disposition.h"
+ 
+ class BrowserWindowInterface;
+ class GURL;
+@@ -17,6 +18,8 @@
+ 
+ namespace content {
+ class NavigationHandle;
++class RenderFrameHost;
++struct Referrer;
+ class WebContents;
+ }  // namespace content
+ 
+@@ -66,6 +69,14 @@
+ // another app.
+ bool IsOutsidePin(tabs::TabInterface* tab, const GURL& url);
+ 
++// Hydrogen: loads a link of a pin's own site that asks for a new foreground tab
++// in the pin instead, and returns whether it did.
++bool LoadNewWindowInPin(content::RenderFrameHost* opener,
++                        const GURL& url,
++                        const content::Referrer& referrer,
++                        WindowOpenDisposition disposition,
++                        bool user_gesture);
++
+ // Handles the user closing tab_handles in browser: persistent pins and
+ // their split partners are hibernated instead. When the active tab goes away,
+ // a loaded tab takes its place. If none is left, hibernating the last loaded
+--- a/chrome/browser/ui/tabs/helium_pins_util.cc
++++ b/chrome/browser/ui/tabs/helium_pins_util.cc
+@@ -15,6 +15,7 @@
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/devtools/devtools_window.h"
++#include "chrome/browser/hydrogen/site.h"
+ #include "chrome/browser/performance_manager/public/user_tuning/user_tuning_utils.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom.h"
+@@ -36,8 +37,12 @@
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/page_navigator.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/site_instance.h"
+ #include "content/public/browser/web_contents.h"
+ #include "content/public/browser/web_contents_user_data.h"
++#include "content/public/common/referrer.h"
+ #include "content/public/common/url_constants.h"
+ #include "url/gurl.h"
+ #include "url/origin.h"
+@@ -322,10 +327,62 @@
+ bool IsOutsidePin(tabs::TabInterface* tab, const GURL& url) {
+   HeliumPinsTabController* const controller = GetPersistentPinController(tab);
+   const GURL page_url = GetPageUrl(url);
+-  return controller && controller->pinned_url().is_valid() &&
+-         page_url.SchemeIsHTTPOrHTTPS() &&
+-         !url::Origin::Create(GetPageUrl(controller->pinned_url()))
+-              .IsSameOriginWith(page_url);
++  if (!controller || !controller->pinned_url().is_valid() ||
++      !page_url.SchemeIsHTTPOrHTTPS()) {
++    return false;
++  }
++  // Hydrogen: a pin keeps the site (registrable domain) it is showing, so that
++  // for example a sign-in on another site can be completed in it.
++  content::WebContents* const contents = tab->GetContents();
++  GURL showing =
++      contents ? GetPageUrl(contents->GetLastCommittedURL()) : GURL();
++  if (!showing.SchemeIsHTTPOrHTTPS()) {
++    showing = GetPageUrl(controller->pinned_url());
++  }
++  return !hydrogen::IsSameSite(showing, page_url);
++}
++
++bool LoadNewWindowInPin(content::RenderFrameHost* opener,
++                        const GURL& url,
++                        const content::Referrer& referrer,
++                        WindowOpenDisposition disposition,
++                        bool user_gesture) {
++  // Pop-ups (sign-in windows that talk to their opener) and background tabs
++  // (Ctrl or middle click) open as usual.
++  if (disposition != WindowOpenDisposition::kNewForegroundTab ||
++      !user_gesture || !opener->IsInPrimaryMainFrame()) {
++    return false;
++  }
++  content::WebContents* const contents =
++      content::WebContents::FromRenderFrameHost(opener);
++  tabs::TabInterface* const tab =
++      tabs::TabInterface::MaybeGetFromContents(contents);
++  HeliumPinsTabController* const controller =
++      tab ? GetPersistentPinController(tab) : nullptr;
++  if (!controller || !controller->pinned_url().is_valid() ||
++      !hydrogen::IsSameSite(contents->GetLastCommittedURL(), url)) {
++    return false;
++  }
++
++  content::OpenURLParams params(url, referrer,
++                                WindowOpenDisposition::kCurrentTab,
++                                ui::PAGE_TRANSITION_LINK,
++                                /*is_renderer_initiated=*/true);
++  params.initiator_origin = opener->GetLastCommittedOrigin();
++  params.source_site_instance = opener->GetSiteInstance();
++  params.user_gesture = true;
++  // The opener is still handling its request for a window.
++  base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++      FROM_HERE,
++      base::BindOnce(
++          [](base::WeakPtr<content::WebContents> contents,
++             const content::OpenURLParams& params) {
++            if (contents) {
++              contents->OpenURL(params, /*navigation_handle_callback=*/{});
++            }
++          },
++          contents->GetWeakPtr(), params));
++  return true;
+ }
+ 
+ std::vector<tabs::TabHandle> HandleUserClosingTabs(
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -245,6 +245,8 @@
+   bool split_ = false;
+   bool collapsed_ = false;
+   bool pinned_ = false;
++  // Hydrogen: where the mouse went down on the pin that was already showing.
++  std::optional<gfx::Point> return_to_pin_press_;
+   bool shift_pressed_on_mouse_down_ = false;
+   bool should_fill_background_tab_color_ = false;
+ 
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -23,6 +23,7 @@
+ #include "chrome/browser/ui/layout_constants.h"
+ #include "chrome/browser/ui/tab_contents/core_tab_helper.h"
+ #include "chrome/browser/ui/tabs/alert/tab_alert_controller.h"
++#include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/tabs/tab_change_type.h"
+ #include "chrome/browser/ui/tabs/tab_data.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
+@@ -632,6 +633,11 @@
+ 
+   auto* controller = collection_node_->GetController();
+   shift_pressed_on_mouse_down_ = event.IsShiftDown();
++  return_to_pin_press_.reset();
++  if (pinned_ && event.IsOnlyLeftMouseButton() && !event.IsShiftDown() &&
++      !IsSelectionModifierDown(event) && GetTabInterface()->IsActivated()) {
++    return_to_pin_press_ = event.root_location();
++  }
+   RecordMousePressedInTab();
+   UpdateHoverCard(nullptr, TabSlotController::HoverCardUpdateType::kEvent);
+ 
+@@ -683,6 +689,15 @@
+ 
+   auto* controller = collection_node_->GetController();
+   base::WeakPtr<TabView> self = weak_ptr_factory_.GetWeakPtr();
++  // Hydrogen: a second click on the showing pin goes back to its pinned page.
++  if (return_to_pin_press_ && event.IsOnlyLeftMouseButton() &&
++      HitTestPoint(event.location()) &&
++      !views::View::ExceededDragThreshold(event.root_location() -
++                                          *return_to_pin_press_)) {
++    helium_pins::ReturnToPinnedUrl(
++        const_cast<tabs::TabInterface*>(GetTabInterface()));
++  }
++  return_to_pin_press_.reset();
+   if (event.IsOnlyMiddleMouseButton()) {
+     if (HitTestPoint(event.location())) {
+       controller->CloseTab(GetTabInterface(), CloseTabSource::kFromMouse);
+@@ -854,6 +869,16 @@
+   tab_styling()->PaintTab(canvas);
+ 
+   views::View::OnPaint(canvas);
++
++  // Hydrogen: a dot under the icon of a pin that has left its pinned page.
++  if (pinned_ && collection_node_ &&
++      helium_pins::CanReturnToPinnedUrl(
++          const_cast<tabs::TabInterface*>(GetTabInterface()))) {
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(GetColorProvider()->GetColor(ui::kColorAccent));
++    canvas->DrawCircle(gfx::PointF(width() / 2.0f, height() - 4.5f), 2, flags);
++  }
+ }
+ 
+ void TabView::AddedToWidget() {
+--- a/content/public/browser/content_browser_client.h
++++ b/content/public/browser/content_browser_client.h
+@@ -1307,6 +1307,15 @@
+       bool opener_suppressed,
+       bool* no_javascript_access);
+ 
++  // Whether a window that `opener` asks for should load in the opener's own tab
++  // instead. When this returns true, the embedder has started that load and no
++  // window is created. Not asked for form submissions, whose data would be lost.
++  virtual bool LoadNewWindowInOpener(RenderFrameHost* opener,
++                                     const GURL& target_url,
++                                     const Referrer& referrer,
++                                     WindowOpenDisposition disposition,
++                                     bool user_gesture);
++
+   // Allows the embedder to return a delegate for the SpeechRecognitionManager.
+   // The delegate will be owned by the manager. It's valid to return nullptr.
+   virtual SpeechRecognitionManagerDelegate*
+--- a/content/public/browser/content_browser_client.cc
++++ b/content/public/browser/content_browser_client.cc
+@@ -849,6 +849,15 @@
+   return true;
+ }
+ 
++bool ContentBrowserClient::LoadNewWindowInOpener(
++    RenderFrameHost* opener,
++    const GURL& target_url,
++    const Referrer& referrer,
++    WindowOpenDisposition disposition,
++    bool user_gesture) {
++  return false;
++}
++
+ SpeechRecognitionManagerDelegate*
+ ContentBrowserClient::CreateSpeechRecognitionManagerDelegate() {
+   return nullptr;
+--- a/content/browser/renderer_host/render_frame_host_impl.cc
++++ b/content/browser/renderer_host/render_frame_host_impl.cc
+@@ -10939,6 +10939,14 @@
+     was_consumed = true;
+   }
+ 
++  if (!params->is_form_submission &&
++      GetContentClient()->browser()->LoadNewWindowInOpener(
++          this, params->target_url, params->referrer.To<Referrer>(),
++          params->disposition, effective_transient_activation_state)) {
++    std::move(callback).Run(mojom::CreateNewWindowStatus::kBlocked, nullptr);
++    return;
++  }
++
+   // For Android WebView, we support a pop-up like behavior for window.open()
+   // even if the embedding app doesn't support multiple windows. In this case,
+   // window.open() will return "window" and navigate it to whatever URL was
+--- a/chrome/browser/chrome_content_browser_client.h
++++ b/chrome/browser/chrome_content_browser_client.h
+@@ -521,6 +521,11 @@
+                        bool user_gesture,
+                        bool opener_suppressed,
+                        bool* no_javascript_access) override;
++  bool LoadNewWindowInOpener(content::RenderFrameHost* opener,
++                             const GURL& target_url,
++                             const content::Referrer& referrer,
++                             WindowOpenDisposition disposition,
++                             bool user_gesture) override;
+   content::SpeechRecognitionManagerDelegate*
+   CreateSpeechRecognitionManagerDelegate() override;
+   std::unique_ptr<optimization_guide::ModelBrokerClient>
+--- a/chrome/browser/chrome_content_browser_client.cc
++++ b/chrome/browser/chrome_content_browser_client.cc
+@@ -216,6 +216,7 @@
+ #include "chrome/browser/ui/startup/google_chrome_scheme_util.h"
+ #include "chrome/browser/ui/startup/url_util.h"
+ #include "chrome/browser/ui/tab_contents/chrome_web_contents_view_delegate.h"
++#include "chrome/browser/ui/tabs/helium_pins_util.h"
+ #include "chrome/browser/ui/ui_features.h"
+ #include "chrome/browser/ui/webid/identity_dialog_controller.h"
+ #include "chrome/browser/ui/webui/chrome_web_ui_controller_factory.h"
+@@ -4501,6 +4502,20 @@
+   return origin.IsSameOriginWith(GURL(chrome::kChromeUINewTabPageURL));
+ }
+ 
++bool ChromeContentBrowserClient::LoadNewWindowInOpener(
++    content::RenderFrameHost* opener,
++    const GURL& target_url,
++    const content::Referrer& referrer,
++    WindowOpenDisposition disposition,
++    bool user_gesture) {
++#if BUILDFLAG(IS_ANDROID)
++  return false;
++#else
++  return helium_pins::LoadNewWindowInPin(opener, target_url, referrer,
++                                         disposition, user_gesture);
++#endif
++}
++
+ bool ChromeContentBrowserClient::CanCreateWindow(
+     RenderFrameHost* opener,
+     const GURL& opener_url,

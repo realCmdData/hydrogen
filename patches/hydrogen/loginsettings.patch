@@ -1,0 +1,354 @@
+--- a/chrome/browser/hydrogen/separate_login.cc
++++ b/chrome/browser/hydrogen/separate_login.cc
+@@ -148,6 +148,18 @@
+   }
+ }
+ 
++std::vector<content::StoragePartition*> SeparateLoginPartitions(
++    content::BrowserContext* context) {
++  std::vector<content::StoragePartition*> partitions;
++  if (!context->IsOffTheRecord()) {
++    for (const std::string& name : Remembered(context)) {
++      partitions.push_back(
++          context->GetStoragePartition(PartitionOf(context, name)));
++    }
++  }
++  return partitions;
++}
++
+ void DeleteUnusedSeparateLogins(content::BrowserContext* context,
+                                 const std::set<std::string>& in_use) {
+   for (const std::string& name : Remembered(context)) {
+--- a/chrome/browser/hydrogen/separate_login.h
++++ b/chrome/browser/hydrogen/separate_login.h
+@@ -8,6 +8,7 @@
+ #include <memory>
+ #include <set>
+ #include <string>
++#include <vector>
+ 
+ #include "base/functional/callback_forward.h"
+ #include "base/memory/scoped_refptr.h"
+@@ -23,6 +24,7 @@
+ class BrowserContext;
+ class BrowsingDataFilterBuilder;
+ class SiteInstance;
++class StoragePartition;
+ class WebContents;
+ }  // namespace content
+ 
+@@ -75,6 +77,10 @@
+                          uint64_t origin_type_mask,
+                          content::BrowsingDataFilterBuilder& filter);
+ 
++// The storage partitions of the separate logins that have data.
++std::vector<content::StoragePartition*> SeparateLoginPartitions(
++    content::BrowserContext* context);
++
+ // Deletes the data of every separate login that isn't in `in_use`.
+ void DeleteUnusedSeparateLogins(content::BrowserContext* context,
+                                 const std::set<std::string>& in_use);
+--- a/chrome/browser/ui/webui/settings/BUILD.gn
++++ b/chrome/browser/ui/webui/settings/BUILD.gn
+@@ -250,6 +250,7 @@
+     "//chrome/browser/hid",
+     "//chrome/browser/history",
+     "//chrome/browser/history_embeddings",
++    "//chrome/browser/hydrogen:separate_login",
+     "//chrome/browser/indigo/resources:indigo_strings",
+     "//chrome/browser/lifetime",
+     "//chrome/browser/media",
+--- a/chrome/browser/ui/webui/settings/site_settings_handler.cc
++++ b/chrome/browser/ui/webui/settings/site_settings_handler.cc
+@@ -12,6 +12,7 @@
+ #include <variant>
+ #include <vector>
+ 
++#include "base/barrier_callback.h"
+ #include "base/barrier_closure.h"
+ #include "base/byte_size.h"
+ #include "base/check_deref.h"
+@@ -46,6 +47,7 @@
+ #include "chrome/browser/glic/selection/inline_cue_blocklist_utils.h"
+ #include "chrome/browser/hid/hid_chooser_context.h"
+ #include "chrome/browser/hid/hid_chooser_context_factory.h"
++#include "chrome/browser/hydrogen/separate_login.h"
+ #include "chrome/browser/infobars/browser_infobar_manager.h"
+ #include "chrome/browser/infobars/infobar_features.h"
+ #include "chrome/browser/media/unified_autoplay_config.h"
+@@ -933,15 +935,16 @@
+   // the browsing data (hostname is insufficient) in the BrowsingDataModel.
+   int num_cookies = 0;
+   auto usage_origin = url::Origin::Create(GURL(usage_origin_));
+-  for (const BrowsingDataModel::BrowsingDataEntryView& entry :
+-       *browsing_data_model_) {
+-    if (!entry.Matches(usage_origin)) {
+-      continue;
+-    }
+-    size += entry.data_details->storage_size;
+-    // Display only first party cookies.
+-    if (!entry.GetThirdPartyPartitioningSite().has_value()) {
+-      num_cookies += entry.data_details->cookie_count;
++  for (BrowsingDataModel* model : AllModels()) {
++    for (const BrowsingDataModel::BrowsingDataEntryView& entry : *model) {
++      if (!entry.Matches(usage_origin)) {
++        continue;
++      }
++      size += entry.data_details->storage_size;
++      // Display only first party cookies.
++      if (!entry.GetThirdPartyPartitioningSite().has_value()) {
++        num_cookies += entry.data_details->cookie_count;
++      }
+     }
+   }
+ 
+@@ -1096,14 +1099,12 @@
+   // can result in an interleaving of actions that means this pointer is
+   // null (as it hasn't loaded yet, but the user can delete an entry which has
+   // been created by permission info).
+-  if (browsing_data_model_) {
++  for (BrowsingDataModel* model : AllModels()) {
+     // The provided origin may be an IWA, or a regular site.
+     if (origin.GetURL().SchemeIsHTTPOrHTTPS()) {
+-      browsing_data_model_->RemoveUnpartitionedBrowsingData(origin.host(),
+-                                                            base::DoNothing());
++      model->RemoveUnpartitionedBrowsingData(origin.host(), base::DoNothing());
+     } else {
+-      browsing_data_model_->RemoveUnpartitionedBrowsingData(origin,
+-                                                            base::DoNothing());
++      model->RemoveUnpartitionedBrowsingData(origin, base::DoNothing());
+     }
+   }
+ 
+@@ -1138,13 +1139,14 @@
+ 
+   net::SchemefulSite https_top_level_site(
+       ConvertEtldToOrigin(*group_etld_plus1, true));
+-  browsing_data_model_->RemovePartitionedBrowsingData(
+-      origin.host(), https_top_level_site, base::DoNothing());
+-
+   net::SchemefulSite http_top_level_site =
+       net::SchemefulSite(ConvertEtldToOrigin(*group_etld_plus1, false));
+-  browsing_data_model_->RemovePartitionedBrowsingData(
+-      origin.host(), http_top_level_site, base::DoNothing());
++  for (BrowsingDataModel* model : AllModels()) {
++    model->RemovePartitionedBrowsingData(origin.host(), https_top_level_site,
++                                         base::DoNothing());
++    model->RemovePartitionedBrowsingData(origin.host(), http_top_level_site,
++                                         base::DoNothing());
++  }
+ }
+ 
+ void SiteSettingsHandler::HandleSetDefaultValueForContentType(
+@@ -2304,13 +2306,47 @@
+   // A stronger call ordering enforcement, or stronger guarantees around when
+   // the models exist, could remove the requirement for this.
+   browsing_data_model_.reset();
++  login_models_.clear();
+ 
+   BrowsingDataModel::BuildFromDisk(
+       profile_, ChromeBrowsingDataModelDelegate::CreateForProfile(profile_),
+-      base::BindOnce(&SiteSettingsHandler::BrowsingDataModelCreated,
++      base::BindOnce(&SiteSettingsHandler::BuildLoginModels,
+                      weak_ptr_factory_.GetWeakPtr()));
+ }
+ 
++void SiteSettingsHandler::BuildLoginModels(
++    std::unique_ptr<BrowsingDataModel> model) {
++  const std::vector<content::StoragePartition*> partitions =
++      hydrogen::SeparateLoginPartitions(profile_);
++  auto done = base::BarrierCallback<std::unique_ptr<BrowsingDataModel>>(
++      partitions.size(),
++      base::BindOnce(&SiteSettingsHandler::LoginModelsCreated,
++                     weak_ptr_factory_.GetWeakPtr(), std::move(model)));
++  for (content::StoragePartition* partition : partitions) {
++    // No delegate: what it adds belongs to the profile, which `model` lists.
++    BrowsingDataModel::BuildFromNonDefaultStoragePartition(
++        partition, /*delegate=*/nullptr, done);
++  }
++}
++
++void SiteSettingsHandler::LoginModelsCreated(
++    std::unique_ptr<BrowsingDataModel> model,
++    std::vector<std::unique_ptr<BrowsingDataModel>> login_models) {
++  login_models_ = std::move(login_models);
++  BrowsingDataModelCreated(std::move(model));
++}
++
++std::vector<BrowsingDataModel*> SiteSettingsHandler::AllModels() {
++  std::vector<BrowsingDataModel*> models;
++  if (browsing_data_model_) {
++    models.push_back(browsing_data_model_.get());
++  }
++  for (const std::unique_ptr<BrowsingDataModel>& model : login_models_) {
++    models.push_back(model.get());
++  }
++  return models;
++}
++
+ void SiteSettingsHandler::ServicePendingRequests() {
+   if (!IsJavascriptAllowed()) {
+     return;
+@@ -2437,26 +2473,29 @@
+ void SiteSettingsHandler::GetOriginStorage(
+     AllSitesMap* all_sites_map,
+     PerPartitionOriginSizeMap* per_partition_origin_size_map) {
+-  for (const auto& entry : *browsing_data_model_) {
+-    if (entry.data_details->storage_size == 0) {
+-      continue;
+-    }
++  for (BrowsingDataModel* model : AllModels()) {
++    for (const auto& entry : *model) {
++      if (entry.data_details->storage_size == 0) {
++        continue;
++      }
+ 
+-    url::Origin origin =
+-        BrowsingDataModel::GetOriginForDataKey(entry.data_key.get());
++      url::Origin origin =
++          BrowsingDataModel::GetOriginForDataKey(entry.data_key.get());
+ 
+-    // If the storage is partitioned on a third party we need to ensure the
+-    // grouping key matches the top-site and doesn't default to the origin
+-    // in the UI.
+-    std::optional<GroupingKey> partition_grouping_key;
+-    auto third_party_partitioning_site = entry.GetThirdPartyPartitioningSite();
+-    if (third_party_partitioning_site) {
+-      partition_grouping_key = GroupingKey::Create(url::Origin::Create(
+-          GURL(third_party_partitioning_site->Serialize())));
++      // If the storage is partitioned on a third party we need to ensure the
++      // grouping key matches the top-site and doesn't default to the origin
++      // in the UI.
++      std::optional<GroupingKey> partition_grouping_key;
++      auto third_party_partitioning_site =
++          entry.GetThirdPartyPartitioningSite();
++      if (third_party_partitioning_site) {
++        partition_grouping_key = GroupingKey::Create(url::Origin::Create(
++            GURL(third_party_partitioning_site->Serialize())));
++      }
++      UpdateDataFromModel(all_sites_map, per_partition_origin_size_map, origin,
++                          entry.data_details->storage_size,
++                          partition_grouping_key);
+     }
+-    UpdateDataFromModel(all_sites_map, per_partition_origin_size_map, origin,
+-                        entry.data_details->storage_size,
+-                        partition_grouping_key);
+   }
+ }
+ 
+@@ -2464,27 +2503,29 @@
+     AllSitesMap* all_sites_map,
+     std::map<std::pair<std::string, std::optional<std::string>>, int>*
+         host_cookie_map) {
+-  for (const auto& [owner, key, details] : *browsing_data_model_) {
+-    const net::CanonicalCookie* cookie =
+-        std::get_if<net::CanonicalCookie>(&key.get());
+-    // Skip data keys that don't have cookies.
+-    if (!cookie) {
+-      continue;
+-    }
+-    std::optional<std::string> partition_etld_plus1;
+-    std::optional<GroupingKey> partition_grouping_key;
+-    if (cookie->IsPartitioned()) {
+-      partition_etld_plus1 = cookie->PartitionKey()->site().GetURL().host();
+-      partition_grouping_key =
+-          GroupingKey::CreateFromEtldPlus1(*partition_etld_plus1);
+-    }
++  for (BrowsingDataModel* model : AllModels()) {
++    for (const auto& [owner, key, details] : *model) {
++      const net::CanonicalCookie* cookie =
++          std::get_if<net::CanonicalCookie>(&key.get());
++      // Skip data keys that don't have cookies.
++      if (!cookie) {
++        continue;
++      }
++      std::optional<std::string> partition_etld_plus1;
++      std::optional<GroupingKey> partition_grouping_key;
++      if (cookie->IsPartitioned()) {
++        partition_etld_plus1 = cookie->PartitionKey()->site().GetURL().host();
++        partition_grouping_key =
++            GroupingKey::CreateFromEtldPlus1(*partition_etld_plus1);
++      }
+ 
+-    const auto owner_host = BrowsingDataModel::GetHost(owner.get());
+-    const auto origin = BrowsingDataModel::GetOriginForDataKey(*cookie);
+-    InsertOriginIntoGroup(all_sites_map, origin,
+-                          /*is_origin_with_cookies=*/true,
+-                          partition_grouping_key);
+-    (*host_cookie_map)[{owner_host, partition_etld_plus1}]++;
++      const auto owner_host = BrowsingDataModel::GetHost(owner.get());
++      const auto origin = BrowsingDataModel::GetOriginForDataKey(*cookie);
++      InsertOriginIntoGroup(all_sites_map, origin,
++                            /*is_origin_with_cookies=*/true,
++                            partition_grouping_key);
++      (*host_cookie_map)[{owner_host, partition_etld_plus1}]++;
++    }
+   }
+ }
+ 
+@@ -2516,13 +2557,13 @@
+       CHECK(http_top_level_site.GetURL().is_valid());
+ 
+       // Partitioned entries must be removed from the browsing data model.
+-      if (browsing_data_model_) {
+-        browsing_data_model_->RemovePartitionedBrowsingData(
+-            origin_is_partitioned.first.host(), https_top_level_site,
+-            base::DoNothing());
+-        browsing_data_model_->RemovePartitionedBrowsingData(
+-            origin_is_partitioned.first.host(), http_top_level_site,
+-            base::DoNothing());
++      for (BrowsingDataModel* model : AllModels()) {
++        model->RemovePartitionedBrowsingData(origin_is_partitioned.first.host(),
++                                             https_top_level_site,
++                                             base::DoNothing());
++        model->RemovePartitionedBrowsingData(origin_is_partitioned.first.host(),
++                                             http_top_level_site,
++                                             base::DoNothing());
+       }
+     } else {
+       affected_origins.emplace_back(
+@@ -2543,14 +2584,13 @@
+         ConvertEtldToOrigin(*etld_plus1, /*secure=*/true));
+   }
+ 
+-  if (browsing_data_model_) {
++  for (BrowsingDataModel* model : AllModels()) {
+     for (const auto& origin : affected_origins) {
+       if (origin.GetURL().SchemeIsHTTPOrHTTPS()) {
+-        browsing_data_model_->RemoveUnpartitionedBrowsingData(
+-            origin.host(), base::DoNothing());
++        model->RemoveUnpartitionedBrowsingData(origin.host(),
++                                               base::DoNothing());
+       } else {
+-        browsing_data_model_->RemoveUnpartitionedBrowsingData(
+-            origin, base::DoNothing());
++        model->RemoveUnpartitionedBrowsingData(origin, base::DoNothing());
+       }
+     }
+   }
+--- a/chrome/browser/ui/webui/settings/site_settings_handler.h
++++ b/chrome/browser/ui/webui/settings/site_settings_handler.h
+@@ -257,6 +257,15 @@
+   // browsing data model is built.
+   void RebuildModel();
+ 
++  // Hydrogen: separate logins keep data of their own, which is listed and
++  // deleted along with the normal login's.
++  void BuildLoginModels(std::unique_ptr<BrowsingDataModel> model);
++  void LoginModelsCreated(
++      std::unique_ptr<BrowsingDataModel> model,
++      std::vector<std::unique_ptr<BrowsingDataModel>> login_models);
++  // `browsing_data_model_`, if it is built, and the separate logins' models.
++  std::vector<BrowsingDataModel*> AllModels();
++
+   // Add or remove this class as an observer for content settings and chooser
+   // contexts corresponding to |profile|.
+   void ObserveSourcesForProfile(Profile* profile);
+@@ -364,6 +373,7 @@
+ 
+   // Data interface between storage backends and UI.
+   std::unique_ptr<BrowsingDataModel> browsing_data_model_;
++  std::vector<std::unique_ptr<BrowsingDataModel>> login_models_;
+ 
+   // Whether the model was set for testing. Allows the handler to avoid
+   // resetting the model.

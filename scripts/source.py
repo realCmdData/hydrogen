@@ -98,6 +98,10 @@ def substitute():
 
     i18n_apply.apply_translations(SOURCE_TREE)
 
+    # After the translations, whose message IDs are computed from the Helium name.
+    subprocess.run([sys.executable, str(ROOT_DIR / 'scripts' / 'branding.py'), '--sub',
+                    '-t', str(SOURCE_TREE)], check=True)
+
 
 def set_version():
     """Append Helium's version components to chrome/VERSION."""
@@ -111,8 +115,9 @@ def set_version():
 
 
 def copy_resources():
-    """Generate and copy the Windows resources, then the shared ones."""
+    """Generate and copy the Windows resources, the shared ones, then Hydrogen's."""
     for resources, listing in ((ROOT_DIR / 'resources', 'platform_resources.txt'),
-                               (HELIUM_REPO / 'resources', 'helium_resources.txt')):
+                               (HELIUM_REPO / 'resources', 'helium_resources.txt'),
+                               (ROOT_DIR / 'resources' / 'hydrogen', 'hydrogen_resources.txt')):
         generate_resources.generate_resources(resources / 'generate_resources.txt', resources)
         replace_resources.copy_resources(resources / listing, resources, SOURCE_TREE)

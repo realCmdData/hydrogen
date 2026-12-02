@@ -1,0 +1,733 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -51,11 +51,15 @@
+   sources = [
+     "frame_surface.cc",
+     "frame_surface.h",
++    "wallpaper_palette.cc",
++    "wallpaper_palette.h",
+   ]
+   public_deps = [ "//skia" ]
+   deps = [
+     ":color_math",
+     ":prefs",
++    "//services/data_decoder/public/cpp",
++    "//services/data_decoder/public/mojom",
+     "//base",
+     "//build:buildflag_header_h",
+     "//cc/paint",
+--- a/chrome/browser/hydrogen/color_math.cc
++++ b/chrome/browser/hydrogen/color_math.cc
+@@ -8,6 +8,8 @@
+ #include <array>
+ #include <cmath>
+ #include <cstddef>
++#include <functional>
++#include <utility>
+ 
+ namespace hydrogen {
+ 
+@@ -90,7 +92,10 @@
+   return 0xFF000000u | (r << 16) | (g << 8) | b;
+ }
+ 
+-std::optional<Argb> DominantColor(const std::vector<Argb>& pixels) {
++namespace {
++
++// The colourful clusters of the pixels, the leading one first.
++std::vector<Argb> RankedColors(const std::vector<Argb>& pixels) {
+   std::vector<Oklab> samples;
+   samples.reserve(pixels.size());
+   for (const Argb pixel : pixels) {
+@@ -99,7 +104,7 @@
+     }
+   }
+   if (samples.empty()) {
+-    return std::nullopt;
++    return {};
+   }
+ 
+   // Deterministic start: each next centre is the sample farthest from the
+@@ -145,23 +150,66 @@
+     }
+   }
+ 
+-  // The largest colourful cluster wins, weighted towards the more saturated.
+-  std::optional<size_t> best;
+-  float best_score = 0;
++  // The largest colourful clusters lead, weighted towards the more saturated.
++  std::vector<std::pair<float, Argb>> ranked;
+   for (size_t k = 0; k < kClusters; ++k) {
+     const float chroma = Chroma(centers[k]);
+-    const float score = static_cast<float>(counts[k]) * chroma;
+-    // Specks of colour, under 5% of the image, don't set the tint.
+-    if (chroma >= kMinChroma && counts[k] * 20 >= samples.size() &&
+-        score > best_score) {
+-      best = k;
+-      best_score = score;
++    // Specks of colour, under 5% of the image, don't count.
++    if (chroma >= kMinChroma && counts[k] * 20 >= samples.size()) {
++      ranked.emplace_back(static_cast<float>(counts[k]) * chroma,
++                          FromOklab(centers[k]));
+     }
+   }
+-  if (!best) {
++  std::ranges::stable_sort(ranked, std::ranges::greater(),
++                           [](const auto& color) { return color.first; });
++  std::vector<Argb> colors;
++  for (const auto& [score, color] : ranked) {
++    colors.push_back(color);
++  }
++  return colors;
++}
++
++}  // namespace
++
++std::optional<Argb> DominantColor(const std::vector<Argb>& pixels) {
++  const std::vector<Argb> colors = RankedColors(pixels);
++  return colors.empty() ? std::nullopt : std::optional<Argb>(colors.front());
++}
++
++std::optional<Palette3> ThreeColors(const std::vector<Argb>& pixels) {
++  const std::vector<Argb> colors = RankedColors(pixels);
++  if (colors.empty()) {
++    return std::nullopt;
++  }
++  return Palette3{colors[0], colors[1 % colors.size()],
++                  colors[2 % colors.size()]};
++}
++
++std::optional<Palette3> ParsePalette(std::string_view text) {
++  constexpr size_t kLength = 7;  // "#rrggbb"
++  Palette3 palette;
++  if (text.size() != palette.size() * (kLength + 1) - 1) {
+     return std::nullopt;
+   }
+-  return FromOklab(centers[*best]);
++  for (size_t i = 0; i < palette.size(); ++i) {
++    const size_t start = i * (kLength + 1);
++    if (text[start] != '#' || (i > 0 && text[start - 1] != ',')) {
++      return std::nullopt;
++    }
++    Argb color = 0;
++    for (const char digit : text.substr(start + 1, kLength - 1)) {
++      const int value = digit >= '0' && digit <= '9'   ? digit - '0'
++                        : digit >= 'a' && digit <= 'f' ? digit - 'a' + 10
++                        : digit >= 'A' && digit <= 'F' ? digit - 'A' + 10
++                                                       : -1;
++      if (value < 0) {
++        return std::nullopt;
++      }
++      color = color * 16 + static_cast<Argb>(value);
++    }
++    palette[i] = 0xFF000000u | color;
++  }
++  return palette;
+ }
+ 
+ Argb SoftenForTint(Argb color) {
+--- a/chrome/browser/hydrogen/color_math.h
++++ b/chrome/browser/hydrogen/color_math.h
+@@ -8,8 +8,10 @@
+ #ifndef CHROME_BROWSER_HYDROGEN_COLOR_MATH_H_
+ #define CHROME_BROWSER_HYDROGEN_COLOR_MATH_H_
+ 
++#include <array>
+ #include <cstdint>
+ #include <optional>
++#include <string_view>
+ #include <vector>
+ 
+ namespace hydrogen {
+@@ -45,6 +47,16 @@
+ // MixOklab(base, tint, amount).
+ float ReadableTintAmount(Argb base, Argb tint, Argb text, float wanted);
+ 
++// The three colours washed over the frame, from top to bottom.
++using Palette3 = std::array<Argb, 3>;
++
++// The three leading colours of a picture, the largest and most colourful
++// first. Colours repeat where it has fewer, and a grey picture has none.
++std::optional<Palette3> ThreeColors(const std::vector<Argb>& pixels);
++
++// Reads "#rrggbb,#rrggbb,#rrggbb".
++std::optional<Palette3> ParsePalette(std::string_view text);
++
+ }  // namespace hydrogen
+ 
+ #endif  // CHROME_BROWSER_HYDROGEN_COLOR_MATH_H_
+--- a/chrome/browser/hydrogen/color_math_test.cc
++++ b/chrome/browser/hydrogen/color_math_test.cc
+@@ -105,6 +105,25 @@
+     CHECK_TRUE(SplitAiPrompt(u", why").keyword.empty());
+     CHECK_TRUE(SplitAiPrompt(u"   ").keyword.empty());
+   }
++  {
++    using hydrogen::ParsePalette;
++    using hydrogen::ThreeColors;
++    const auto parsed = ParsePalette("#3554E6,#d95f86,#FF8E3C");
++    CHECK_TRUE(parsed && (*parsed)[0] == 0xFF3554E6u &&
++               (*parsed)[1] == 0xFFD95F86u && (*parsed)[2] == 0xFFFF8E3Cu);
++    CHECK_TRUE(!ParsePalette(""));
++    CHECK_TRUE(!ParsePalette("#3554E6,#d95f86"));
++    CHECK_TRUE(!ParsePalette("#3554E6;#d95f86;#FF8E3C"));
++    CHECK_TRUE(!ParsePalette("#3554E6,#d95f86,#FF8E3G"));
++    CHECK_TRUE(!ParsePalette("x3554E6,#d95f86,#FF8E3C"));
++    // Mostly blue, some red: both come out, blue first, and one repeats.
++    std::vector<Argb> two(48, 0xFF2040E0u);
++    two.insert(two.end(), 16, 0xFFE02020u);
++    const auto three = ThreeColors(two);
++    CHECK_TRUE(three && Near((*three)[0], 0xFF2040E0u, 3) &&
++               Near((*three)[1], 0xFFE02020u, 3) && (*three)[2] == (*three)[0]);
++    CHECK_TRUE(!ThreeColors(std::vector<Argb>(64, 0xFF808080u)));
++  }
+   CHECK_TRUE(TitleBadge(u"(3) Inbox") == u"3");
+   CHECK_TRUE(TitleBadge(u"(42) Chat") == u"42");
+   CHECK_TRUE(TitleBadge(u"(20+) Feed") == u"20+");
+--- a/chrome/browser/hydrogen/frame_surface.cc
++++ b/chrome/browser/hydrogen/frame_surface.cc
+@@ -13,6 +13,7 @@
+ #include "cc/paint/paint_shader.h"
+ #include "chrome/browser/hydrogen/color_math.h"
+ #include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/hydrogen/wallpaper_palette.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
+@@ -89,6 +90,28 @@
+   canvas->DrawRect(bounds, flags);
+ }
+ 
++// The colours of a palette the user made or took from the wallpaper, softened
++// so that the frame's text stays readable. Nothing for the other palettes.
++std::optional<Palette3> OwnPalette(const PrefService& prefs) {
++  std::optional<Palette3> colors;
++  switch (static_cast<Palette>(prefs.GetInteger(kPalettePref))) {
++    case Palette::kWallpaper:
++      colors = WallpaperColors();
++      break;
++    case Palette::kCustom:
++      colors = ParsePalette(prefs.GetString(kCustomColorsPref));
++      break;
++    default:
++      break;
++  }
++  if (colors) {
++    for (Argb& color : *colors) {
++      color = SoftenForTint(color);
++    }
++  }
++  return colors;
++}
++
+ }  // namespace
+ 
+ bool SurfacesEnabled(const BrowserView& browser_view) {
+@@ -193,12 +216,17 @@
+     const float from_edge = fraction * kWashWidth;
+     return right ? bounds.width() - from_edge : from_edge;
+   };
+-  PaintWash(canvas, bounds, {x(0.18f), height * 0.12f}, radius,
+-            accent.value_or(kCobalt), 0.20f * strength);
++  const std::optional<Palette3> own = OwnPalette(*prefs);
++  const Palette3 washes =
++      own ? *own
++          : Palette3{accent.value_or(kCobalt), accent.value_or(kPink),
++                     accent.value_or(kOrange)};
++  PaintWash(canvas, bounds, {x(0.18f), height * 0.12f}, radius, washes[0],
++            0.20f * strength);
+   PaintWash(canvas, bounds, {x(0.84f), height * 0.50f}, radius * 0.85f,
+-            accent.value_or(kPink), (accent ? 0.08f : 0.13f) * strength);
++            washes[1], (accent ? 0.08f : 0.13f) * strength);
+   PaintWash(canvas, bounds, {x(0.50f), height * 0.94f}, radius * 0.9f,
+-            accent.value_or(kOrange), (accent ? 0.10f : 0.14f) * strength);
++            washes[2], (accent ? 0.10f : 0.14f) * strength);
+ }
+ 
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -15,6 +15,8 @@
+                                 std::to_underlying(TintStrength::kMedium));
+   registry->RegisterIntegerPref(kPalettePref,
+                                 std::to_underlying(Palette::kHydrogen));
++  // The brand colours, as a start for editing.
++  registry->RegisterStringPref(kCustomColorsPref, "#3554e6,#d95f86,#ff8e3c");
+   registry->RegisterIntegerPref(kAutoCloseHoursPref, 0);
+   registry->RegisterBooleanPref(kAutoGroupPref, true);
+   registry->RegisterBooleanPref(kAiKeywordsAddedPref, false);
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -17,7 +17,15 @@
+ 
+ // The colours washed over the frame: a Palette.
+ inline constexpr char kPalettePref[] = "hydrogen.theme.palette";
+-enum class Palette { kHydrogen = 0, kWindowsAccent = 1 };
++enum class Palette {
++  kHydrogen = 0,
++  kWindowsAccent = 1,
++  kWallpaper = 2,
++  kCustom = 3,
++};
++
++// The colours of the custom palette, as ParsePalette() reads them.
++inline constexpr char kCustomColorsPref[] = "hydrogen.theme.colors";
+ 
+ // Hours after which an unused tab is closed. 0 means never.
+ inline constexpr char kAutoCloseHoursPref[] = "hydrogen.tabs.auto_close_hours";
+--- a/chrome/browser/hydrogen/tint_controller.cc
++++ b/chrome/browser/hydrogen/tint_controller.cc
+@@ -15,6 +15,7 @@
+ #include "chrome/browser/hydrogen/color_math.h"
+ #include "chrome/browser/hydrogen/frame_surface.h"
+ #include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/hydrogen/wallpaper_palette.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+@@ -78,10 +79,11 @@
+   prefs_.Init(browser_view.GetProfile()->GetPrefs());
+   prefs_.Add(kTintStrengthPref, base::BindRepeating(&TintController::Update,
+                                                     base::Unretained(this)));
+-  prefs_.Add(kPalettePref,
+-             base::BindRepeating(
+-                 [](BrowserView* view) { view->SchedulePaint(); },
+-                 base::Unretained(&browser_view)));
++  for (const char* pref : {kPalettePref, kCustomColorsPref}) {
++    prefs_.Add(pref, base::BindRepeating(&TintController::OnPaletteChanged,
++                                         base::Unretained(this)));
++  }
++  OnPaletteChanged();
+   TabStripModel* const model = browser_view.browser()->GetTabStripModel();
+   model->AddObserver(this);
+   Observe(model->GetActiveWebContents());
+@@ -90,6 +92,18 @@
+ 
+ TintController::~TintController() = default;
+ 
++void TintController::OnPaletteChanged() {
++  const bool wallpaper =
++      browser_view_->GetProfile()->GetPrefs()->GetInteger(kPalettePref) ==
++      std::to_underlying(Palette::kWallpaper);
++  wallpaper_ = wallpaper
++                   ? WatchWallpaper(base::BindRepeating(
++                         [](BrowserView* view) { view->SchedulePaint(); },
++                         base::Unretained(&*browser_view_)))
++                   : base::CallbackListSubscription();
++  browser_view_->SchedulePaint();
++}
++
+ void TintController::OnTabStripModelChanged(
+     TabStripModel* tab_strip_model,
+     const TabStripModelChange& change,
+--- a/chrome/browser/hydrogen/tint_controller.h
++++ b/chrome/browser/hydrogen/tint_controller.h
+@@ -7,6 +7,7 @@
+ 
+ #include <optional>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ref.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "components/prefs/pref_change_registrar.h"
+@@ -48,12 +49,16 @@
+   void AnimationEnded(const gfx::Animation* animation) override;
+ 
+  private:
++  // Repaints the frame for the chosen palette.
++  void OnPaletteChanged();
+   std::optional<SkColor> PageColor();
+   void Update();
+   void Apply(double progress);
+ 
+   const raw_ref<BrowserView> browser_view_;
+   PrefChangeRegistrar prefs_;
++  // Held while the frame takes its colours from the wallpaper.
++  base::CallbackListSubscription wallpaper_;
+   gfx::LinearAnimation animation_;
+   SkColor start_ = SK_ColorTRANSPARENT;
+   SkColor target_ = SK_ColorTRANSPARENT;
+--- /dev/null
++++ b/chrome/browser/hydrogen/wallpaper_palette.cc
+@@ -0,0 +1,187 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/wallpaper_palette.h"
++
++#include <algorithm>
++#include <cstdint>
++#include <string>
++#include <utility>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/functional/bind.h"
++#include "base/no_destructor.h"
++#include "base/path_service.h"
++#include "base/task/thread_pool.h"
++#include "build/build_config.h"
++#include "services/data_decoder/public/cpp/decode_image.h"
++#include "services/data_decoder/public/mojom/image_decoder.mojom.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/geometry/size.h"
++
++#if BUILDFLAG(IS_WIN)
++#include "base/win/registry.h"
++#endif
++
++namespace hydrogen {
++
++namespace {
++
++// Wallpapers larger than this are ignored.
++constexpr size_t kMaxFileSize = 64 * 1024 * 1024;
++// Enough pixels to tell the colours of a picture.
++constexpr int kSampleSide = 64;
++
++#if BUILDFLAG(IS_WIN)
++
++constexpr wchar_t kDesktopKey[] = L"Control Panel\\Desktop";
++// For tests, which don't change the desktop: the picture to use instead.
++constexpr char kWallpaperSwitch[] = "hydrogen-wallpaper";
++
++class Wallpaper {
++ public:
++  static Wallpaper& Get() {
++    static base::NoDestructor<Wallpaper> wallpaper;
++    return *wallpaper;
++  }
++
++  const std::optional<Palette3>& colors() const { return colors_; }
++
++  base::CallbackListSubscription Watch(base::RepeatingClosure changed) {
++    base::CallbackListSubscription subscription =
++        changed_.Add(std::move(changed));
++    if (!key_.Valid() &&
++        key_.Open(HKEY_CURRENT_USER, kDesktopKey, KEY_QUERY_VALUE | KEY_NOTIFY) ==
++            ERROR_SUCCESS) {
++      Wait();
++    }
++    Read();
++    return subscription;
++  }
++
++ private:
++  void Wait() {
++    key_.StartWatching(
++        base::BindOnce(&Wallpaper::OnRegistryChanged, base::Unretained(this)));
++  }
++
++  // Windows writes to the key when the picture changes, also in a slideshow.
++  void OnRegistryChanged() {
++    Wait();
++    Read();
++  }
++
++  void Read() {
++    const base::FilePath test =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValuePath(
++            kWallpaperSwitch);
++    if (!test.empty()) {
++      ReadInBackground(test, /*windows_copy=*/false);
++      return;
++    }
++    std::wstring path;
++    if (!key_.Valid() ||
++        key_.ReadValue(L"WallPaper", &path) != ERROR_SUCCESS || path.empty()) {
++      // A plain colour as the background has nothing to take colours from.
++      Set(std::nullopt);
++      return;
++    }
++    ReadInBackground(base::FilePath(path), /*windows_copy=*/true);
++  }
++
++  void ReadInBackground(const base::FilePath& chosen, bool windows_copy) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::BEST_EFFORT},
++        base::BindOnce(&ReadPicture, chosen, windows_copy),
++        base::BindOnce(&Wallpaper::Decode, base::Unretained(this)));
++  }
++
++  // Windows shows its own copy of the picture, which stays when the file that
++  // `chosen` names is moved or deleted.
++  static std::string ReadPicture(const base::FilePath& chosen,
++                                 bool windows_copy) {
++    base::FilePath app_data;
++    std::string bytes;
++    if (windows_copy &&
++        base::PathService::Get(base::DIR_ROAMING_APP_DATA, &app_data) &&
++        base::ReadFileToStringWithMaxSize(
++            app_data.Append(FILE_PATH_LITERAL("Microsoft"))
++                .Append(FILE_PATH_LITERAL("Windows"))
++                .Append(FILE_PATH_LITERAL("Themes"))
++                .Append(FILE_PATH_LITERAL("TranscodedWallpaper")),
++            &bytes, kMaxFileSize)) {
++      return bytes;
++    }
++    if (!base::ReadFileToStringWithMaxSize(chosen, &bytes, kMaxFileSize)) {
++      bytes.clear();
++    }
++    return bytes;
++  }
++
++  // The picture is decoded in a sandboxed process, not in the browser's.
++  void Decode(std::string bytes) {
++    if (bytes.empty()) {
++      Set(std::nullopt);
++      return;
++    }
++    data_decoder::DecodeImageIsolated(
++        base::as_byte_span(bytes), data_decoder::mojom::ImageCodec::kDefault,
++        /*shrink_to_fit=*/true, data_decoder::kDefaultMaxSizeInBytes,
++        gfx::Size(kSampleSide, kSampleSide),
++        base::BindOnce(&Wallpaper::OnDecoded, base::Unretained(this)));
++  }
++
++  void OnDecoded(const SkBitmap& bitmap) {
++    if (bitmap.drawsNothing()) {
++      Set(std::nullopt);
++      return;
++    }
++    // The decoder may return a larger picture than asked for.
++    const int step = std::max(
++        1, std::max(bitmap.width(), bitmap.height()) / kSampleSide);
++    std::vector<Argb> pixels;
++    for (int y = 0; y < bitmap.height(); y += step) {
++      for (int x = 0; x < bitmap.width(); x += step) {
++        pixels.push_back(bitmap.getColor(x, y));
++      }
++    }
++    Set(ThreeColors(pixels));
++  }
++
++  void Set(std::optional<Palette3> colors) {
++    if (colors != colors_) {
++      colors_ = colors;
++      changed_.Notify();
++    }
++  }
++
++  base::win::RegKey key_;
++  std::optional<Palette3> colors_;
++  base::RepeatingClosureList changed_;
++};
++
++#endif  // BUILDFLAG(IS_WIN)
++
++}  // namespace
++
++std::optional<Palette3> WallpaperColors() {
++#if BUILDFLAG(IS_WIN)
++  return Wallpaper::Get().colors();
++#else
++  return std::nullopt;
++#endif
++}
++
++base::CallbackListSubscription WatchWallpaper(base::RepeatingClosure changed) {
++#if BUILDFLAG(IS_WIN)
++  return Wallpaper::Get().Watch(std::move(changed));
++#else
++  return {};
++#endif
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/wallpaper_palette.h
+@@ -0,0 +1,26 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_WALLPAPER_PALETTE_H_
++#define CHROME_BROWSER_HYDROGEN_WALLPAPER_PALETTE_H_
++
++#include <optional>
++
++#include "base/callback_list.h"
++#include "base/functional/callback.h"
++#include "chrome/browser/hydrogen/color_math.h"
++
++namespace hydrogen {
++
++// The colours of the desktop wallpaper, or nothing until they have been read
++// and where there are none.
++std::optional<Palette3> WallpaperColors();
++
++// Reads the wallpaper's colours, now and whenever it changes, and runs
++// `changed` each time they turn out different.
++base::CallbackListSubscription WatchWallpaper(base::RepeatingClosure changed);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_WALLPAPER_PALETTE_H_
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -243,6 +243,8 @@
+   (*s_allowlist)[::hydrogen::kTintStrengthPref] =
+       settings_api::PrefType::kNumber;
+   (*s_allowlist)[::hydrogen::kPalettePref] = settings_api::PrefType::kNumber;
++  (*s_allowlist)[::hydrogen::kCustomColorsPref] =
++      settings_api::PrefType::kString;
+   (*s_allowlist)[::hydrogen::kAutoCloseHoursPref] =
+       settings_api::PrefType::kNumber;
+   (*s_allowlist)[::hydrogen::kAutoGroupPref] =
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -95,6 +95,22 @@
+           .menuOptions="${this.hydrogenPaletteOptions_}">
+       </settings-dropdown-menu>
+     </div>
++    <div class="cr-row" id="hydrogenColors"
++        ?hidden="${this.hydrogenPalettePref_?.value !== 3}">
++      <div class="flex cr-padded-text">Your colours</div>
++      ${['Top colour', 'Middle colour', 'Bottom colour'].map(
++          (label, index) => html`
++        <input type="color" aria-label="${label}" title="${label}"
++            data-index="${index}" .value="${this.hydrogenColor_(index)}"
++            @input="${this.onHydrogenColorInput_}">
++      `)}
++      <cr-button id="hydrogenFromImage"
++          @click="${this.onHydrogenFromImageClick_}">
++        From an image…
++      </cr-button>
++      <input type="file" id="hydrogenImage" accept="image/*" hidden
++          @change="${this.onHydrogenImageChange_}">
++    </div>
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">
+         Open questions to an assistant
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -118,6 +118,52 @@
+     SettingsViewMixinLit(HelpBubbleMixinLit(RelaunchMixinLit(
+         I18nMixinLit(PrefServiceObserverMixinLit(CrLitElement)))));
+ 
++/**
++ * Three leading colours of a picture, ordered from its top to its bottom, or
++ * null for a grey one. Pixels are sorted into twelve hues; the hues with the
++ * most colourful pixels win.
++ */
++async function hydrogenImageColors(file: File): Promise<string[]|null> {
++  const side = 48;
++  const bitmap = await createImageBitmap(
++      file, {resizeWidth: side, resizeHeight: side});
++  const context = new OffscreenCanvas(side, side).getContext('2d')!;
++  context.drawImage(bitmap, 0, 0);
++  const data = context.getImageData(0, 0, side, side).data;
++  const hues = Array.from(
++      {length: 12}, () => ({weight: 0, r: 0, g: 0, b: 0, y: 0}));
++  for (let i = 0; i < data.length; i += 4) {
++    const [r, g, b, a] = [data[i], data[i + 1], data[i + 2], data[i + 3]];
++    const max = Math.max(r, g, b);
++    const range = max - Math.min(r, g, b);
++    if (a < 128 || range < 24) {
++      continue;
++    }
++    const sector = max === r ? (g - b) / range :
++        max === g           ? 2 + (b - r) / range :
++                              4 + (r - g) / range;
++    const hue = hues[Math.floor((sector * 2 + 12) % 12)];
++    hue.weight += range;
++    hue.r += r * range;
++    hue.g += g * range;
++    hue.b += b * range;
++    hue.y += (i / 4 / side) * range;
++  }
++  const best = hues.filter(hue => hue.weight > 0)
++                   .sort((a, b) => b.weight - a.weight)
++                   .slice(0, 3);
++  if (!best.length) {
++    return null;
++  }
++  const picked = [0, 1, 2].map(index => best[index % best.length])
++                     .sort((a, b) => a.y / a.weight - b.y / b.weight);
++  const hex = (sum: number, weight: number) =>
++      Math.round(sum / weight).toString(16).padStart(2, '0');
++  return picked.map(
++      hue => '#' + hex(hue.r, hue.weight) + hex(hue.g, hue.weight) +
++          hex(hue.b, hue.weight));
++}
++
+ export class SettingsAppearancePageElement extends
+     SettingsAppearancePageElementBase {
+   static get is() {
+@@ -170,6 +216,8 @@
+       showManagedThemeDialog_: {type: Boolean},
+       hydrogenTintOptions_: {type: Array},
+       hydrogenPaletteOptions_: {type: Array},
++      hydrogenPalettePref_: {type: Object},
++      hydrogenColorsPref_: {type: Object},
+       hydrogenAiDestinationOptions_: {type: Array},
+       glassEffectOptions_: {type: Array},
+       tabStripOptions_: {type: Array},
+@@ -264,8 +312,15 @@
+   protected accessor hydrogenPaletteOptions_: DropdownMenuOptionList = [
+     {value: 0, name: 'Hydrogen'},
+     {value: 1, name: 'Windows accent colour'},
++    {value: 2, name: 'Wallpaper'},
++    {value: 3, name: 'Your colours'},
+   ];
+ 
++  protected accessor hydrogenPalettePref_: PrefObject<number>|undefined =
++      undefined;
++  protected accessor hydrogenColorsPref_: PrefObject<string>|undefined =
++      undefined;
++
+   protected accessor hydrogenAiDestinationOptions_: DropdownMenuOptionList = [
+     {value: 0, name: 'In a new tab'},
+     {value: 1, name: 'Beside the page'},
+@@ -356,6 +411,8 @@
+       'browser.show_forward_button': 'showForwardButtonPref_',
+       'browser.show_home_button': 'showHomeButtonPref_',
+       'extensions.theme.id': 'themeIdPref_',
++      'hydrogen.theme.colors': 'hydrogenColorsPref_',
++      'hydrogen.theme.palette': 'hydrogenPalettePref_',
+       // <if expr="is_linux">
+       'extensions.theme.system_theme': 'themeSystemThemePref_',
+       // </if>
+@@ -489,6 +546,39 @@
+         this.defaultFontSizePref_!.value - SIZE_DIFFERENCE_FIXED_STANDARD);
+   }
+ 
++  protected hydrogenColor_(index: number): string {
++    return this.hydrogenColorsPref_?.value.split(',')[index] || '#000000';
++  }
++
++  protected onHydrogenColorInput_(e: Event) {
++    const input = e.target as HTMLInputElement;
++    const colors = [0, 1, 2].map(index => this.hydrogenColor_(index));
++    colors[Number(input.dataset['index'])] = input.value;
++    // Saved while the colour is being picked, so the frame follows along.
++    PrefService.getInstance().setPrefValue(
++        'hydrogen.theme.colors', colors.join(','));
++  }
++
++  protected onHydrogenFromImageClick_() {
++    this.shadowRoot.querySelector<HTMLInputElement>('#hydrogenImage')!.click();
++  }
++
++  protected async onHydrogenImageChange_(e: Event) {
++    const input = e.target as HTMLInputElement;
++    const file = input.files?.[0];
++    // So that choosing the same file again counts as a change.
++    const done = () => input.value = '';
++    if (!file) {
++      return;
++    }
++    const colors = await hydrogenImageColors(file).catch(() => null);
++    done();
++    if (colors) {
++      PrefService.getInstance().setPrefValue(
++          'hydrogen.theme.colors', colors.join(','));
++    }
++  }
++
+   protected onThemeClick_() {
+     this.appearanceBrowserProxy_.openCustomizeChrome();
+   }

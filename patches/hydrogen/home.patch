@@ -1,0 +1,3277 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -119,6 +119,33 @@ source_set("ai_keywords") {
+   ]
+ }
+ 
++source_set("ai_services") {
++  sources = [
++    "ai_services.cc",
++    "ai_services.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    ":ai_keywords",
++    ":prefs",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/search_engines",
++    "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/navigator",
++    "//chrome/common:constants",
++    "//components/input",
++    "//components/prefs",
++    "//components/search_engines",
++    "//content/public/browser",
++    "//net",
++    "//services/network/public/mojom",
++    "//third_party/blink/public/common",
++    "//ui/base",
++    "//ui/events",
++    "//url",
++  ]
++}
++
+ source_set("command_bar") {
+   sources = [
+     "ai_prompt.h",
+@@ -132,6 +159,7 @@ source_set("command_bar") {
+   ]
+   deps = [
+     ":ai_keywords",
++    ":ai_services",
+     ":prefs",
+     ":site",
+     ":surface",
+@@ -177,6 +205,7 @@ source_set("window_features") {
+   ]
+   deps = [
+     ":ai_keywords",
++    ":ai_services",
+     ":color_math",
+     ":command_bar",
+     ":prefs",
+--- a/chrome/browser/hydrogen/ai_keywords.cc
++++ b/chrome/browser/hydrogen/ai_keywords.cc
+@@ -9,6 +9,7 @@
+ #include <vector>
+ 
+ #include "base/callback_list.h"
++#include "base/command_line.h"
+ #include "base/functional/bind.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+@@ -24,22 +25,46 @@ namespace hydrogen {
+ 
+ namespace {
+ 
+-struct Assistant {
+-  const char16_t* name;
+-  const char16_t* keyword;
+-  const char* url;
++// New ones go at the end: kAiKeywordsCountPref counts how many were added.
++constexpr AiService kAssistants[] = {
++    {u"Claude", u"claude", "https://claude.ai/new?q={searchTerms}",
++     "https://claude.ai/login", "https://claude.ai", "sessionKey"},
++    {u"ChatGPT", u"chatgpt", "https://chatgpt.com/?q={searchTerms}",
++     "https://chatgpt.com/auth/login", "https://chatgpt.com",
++     "__Secure-next-auth.session-token"},
++    {u"Copilot", u"copilot", "https://copilot.microsoft.com/?q={searchTerms}",
++     "https://copilot.microsoft.com/", nullptr, nullptr},
++    {u"Gemini", u"gemini", "https://gemini.google.com/app?q={searchTerms}",
++     "https://accounts.google.com/ServiceLogin?continue="
++     "https://gemini.google.com/app",
++     "https://gemini.google.com", "__Secure-1PSID"},
++    {u"Perplexity", u"perplexity",
++     "https://www.perplexity.ai/search?q={searchTerms}",
++     "https://www.perplexity.ai/", "https://www.perplexity.ai",
++     "__Secure-next-auth.session-token"},
++    {u"Grok", u"grok", "https://grok.com/?q={searchTerms}",
++     "https://accounts.x.ai/sign-in?redirect=grok-com", "https://grok.com",
++     "sso"},
++    {u"Le Chat", u"mistral", "https://chat.mistral.ai/chat?q={searchTerms}",
++     "https://chat.mistral.ai/", nullptr, nullptr},
++    {u"DeepSeek", u"deepseek", "https://chat.deepseek.com/?q={searchTerms}",
++     "https://chat.deepseek.com/sign_in", nullptr, nullptr},
+ };
+ 
+-// Each takes the prompt as a URL parameter and uses the normal web login.
+-constexpr Assistant kAssistants[] = {
+-    {u"Claude", u"claude", "https://claude.ai/new?q={searchTerms}"},
+-    {u"ChatGPT", u"chatgpt", "https://chatgpt.com/?q={searchTerms}"},
+-    {u"Copilot", u"copilot",
+-     "https://copilot.microsoft.com/?q={searchTerms}"},
+-};
++// Tests point "claude" at a local page, so that no question leaves the
++// machine: --hydrogen-assistant-url=http://claude.test:8765/assistant?q={searchTerms}
++constexpr char kAssistantUrlSwitch[] = "hydrogen-assistant-url";
++
++int AddedCount(const PrefService& prefs) {
++  // Builds before the count added the first three at once.
++  return prefs.GetBoolean(kAiKeywordsAddedPref)
++             ? std::max(prefs.GetInteger(kAiKeywordsCountPref), 3)
++             : prefs.GetInteger(kAiKeywordsCountPref);
++}
+ 
+ void Add(base::WeakPtr<Profile> profile) {
+-  if (!profile || profile->GetPrefs()->GetBoolean(kAiKeywordsAddedPref)) {
++  if (!profile ||
++      AddedCount(*profile->GetPrefs()) >= std::ssize(kAssistants)) {
+     return;
+   }
+   TemplateURLService* const service =
+@@ -47,7 +72,9 @@ void Add(base::WeakPtr<Profile> profile)
+   if (!service || !service->loaded()) {
+     return;
+   }
+-  for (const Assistant& assistant : kAssistants) {
++  for (const AiService& assistant :
++       base::span(kAssistants).subspan(
++           static_cast<size_t>(AddedCount(*profile->GetPrefs())))) {
+     // An existing engine with the keyword stays as it is.
+     if (service->GetTemplateURLForKeyword(assistant.keyword)) {
+       continue;
+@@ -55,24 +82,45 @@ void Add(base::WeakPtr<Profile> profile)
+     TemplateURLData data;
+     data.SetShortName(assistant.name);
+     data.SetKeyword(assistant.keyword);
+-    data.SetURL(assistant.url);
++    const std::string test_url =
++        base::CommandLine::ForCurrentProcess()->GetSwitchValueASCII(
++            kAssistantUrlSwitch);
++    data.SetURL(!test_url.empty() &&
++                        std::u16string_view(assistant.keyword) == u"claude"
++                    ? test_url
++                    : assistant.prompt_url);
+     data.safe_for_autoreplace = false;
+     data.is_active = TemplateURLData::ActiveStatus::kTrue;
+     service->Add(std::make_unique<TemplateURL>(data));
+   }
+   profile->GetPrefs()->SetBoolean(kAiKeywordsAddedPref, true);
++  profile->GetPrefs()->SetInteger(kAiKeywordsCountPref,
++                                  std::ssize(kAssistants));
+ }
+ 
+ }  // namespace
+ 
++base::span<const AiService> AiServices() {
++  return kAssistants;
++}
++
++const AiService* FindAiService(std::u16string_view keyword) {
++  for (const AiService& service : kAssistants) {
++    if (keyword == service.keyword) {
++      return &service;
++    }
++  }
++  return nullptr;
++}
++
+ bool IsAiKeyword(std::u16string_view keyword) {
+-  return std::ranges::any_of(kAssistants, [keyword](const Assistant& each) {
++  return std::ranges::any_of(kAssistants, [keyword](const AiService& each) {
+     return keyword == each.keyword;
+   });
+ }
+ 
+ void EnsureAiKeywords(Profile& profile) {
+-  if (profile.GetPrefs()->GetBoolean(kAiKeywordsAddedPref)) {
++  if (AddedCount(*profile.GetPrefs()) >= std::ssize(kAssistants)) {
+     return;
+   }
+   TemplateURLService* const service =
+--- a/chrome/browser/hydrogen/ai_keywords.h
++++ b/chrome/browser/hydrogen/ai_keywords.h
+@@ -7,12 +7,33 @@
+ 
+ #include <string_view>
+ 
++#include "base/containers/span.h"
++
+ class Profile;
+ 
+ namespace hydrogen {
+ 
+-// Adds the AI assistants as site searches ("claude, question") to a profile
+-// once. They are edited and removed in the search engine settings.
++// An AI assistant used through its own web page, with the normal web login.
++struct AiService {
++  const char16_t* name;
++  const char16_t* keyword;
++  // The page that takes a question in place of {searchTerms}. Pages that
++  // ignore it get the question typed in (ai_services.h).
++  const char* prompt_url;
++  // Where to sign in.
++  const char* login_url;
++  // The site whose cookie `session_cookie` shows that the user is signed in;
++  // null where no cookie tells.
++  const char* site;
++  const char* session_cookie;
++};
++
++// The assistants Hydrogen knows, in the order they were added to Hydrogen.
++base::span<const AiService> AiServices();
++const AiService* FindAiService(std::u16string_view keyword);
++
++// Adds the AI assistants as site searches ("claude, question") to a profile,
++// each once. They are edited and removed in the search engine settings.
+ void EnsureAiKeywords(Profile& profile);
+ 
+ // Whether `keyword` is one of those assistants'.
+--- a/chrome/browser/hydrogen/ai_prompt.h
++++ b/chrome/browser/hydrogen/ai_prompt.h
+@@ -5,6 +5,7 @@
+ #ifndef CHROME_BROWSER_HYDROGEN_AI_PROMPT_H_
+ #define CHROME_BROWSER_HYDROGEN_AI_PROMPT_H_
+ 
++#include <optional>
+ #include <string_view>
+ 
+ namespace hydrogen {
+@@ -36,6 +37,47 @@ constexpr AiPrompt SplitAiPrompt(std::u1
+           text.substr(prompt, last + 1 - prompt)};
+ }
+ 
++// A question asked every day: "08:00 claude, what's new in Rust?" asks Claude
++// at eight in the morning.
++struct SummaryLine {
++  int hour = 0;
++  int minute = 0;
++  AiPrompt question;
++};
++
++constexpr std::optional<SummaryLine> ParseSummaryLine(std::u16string_view line) {
++  const size_t start = line.find_first_not_of(u" \t");
++  if (start == std::u16string_view::npos) {
++    return std::nullopt;
++  }
++  line.remove_prefix(start);
++  const size_t colon = line.find(u':');
++  if (colon == 0 || colon > 2 || colon + 3 > line.size()) {
++    return std::nullopt;
++  }
++  const auto digit = [](char16_t c) { return c >= u'0' && c <= u'9'; };
++  int hour = 0;
++  for (size_t i = 0; i < colon; ++i) {
++    if (!digit(line[i])) {
++      return std::nullopt;
++    }
++    hour = hour * 10 + (line[i] - u'0');
++  }
++  if (!digit(line[colon + 1]) || !digit(line[colon + 2])) {
++    return std::nullopt;
++  }
++  const int minute = (line[colon + 1] - u'0') * 10 + (line[colon + 2] - u'0');
++  if (hour > 23 || minute > 59) {
++    return std::nullopt;
++  }
++  const AiPrompt question = SplitAiPrompt(line.substr(colon + 3));
++  if (question.keyword.empty() || line.size() == colon + 3 ||
++      (line[colon + 3] != u' ' && line[colon + 3] != u'\t')) {
++    return std::nullopt;
++  }
++  return SummaryLine{hour, minute, question};
++}
++
+ }  // namespace hydrogen
+ 
+ #endif  // CHROME_BROWSER_HYDROGEN_AI_PROMPT_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/ai_services.cc
+@@ -0,0 +1,583 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/ai_services.h"
++
++#include <algorithm>
++#include <map>
++#include <memory>
++#include <optional>
++#include <utility>
++
++#include "base/barrier_closure.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
++#include "base/json/json_writer.h"
++#include "base/memory/ref_counted.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_split.h"
++#include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
++#include "base/strings/utf_string_conversions.h"
++#include "base/supports_user_data.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/hydrogen/ai_keywords.h"
++#include "chrome/browser/hydrogen/ai_prompt.h"
++#include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/profile_browser_collection.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
++#include "components/input/native_web_keyboard_event.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_service.h"
++#include "content/public/browser/render_frame_host.h"
++#include "content/public/browser/render_widget_host.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "net/cookies/canonical_cookie.h"
++#include "net/cookies/cookie_access_result.h"
++#include "net/cookies/cookie_options.h"
++#include "net/cookies/cookie_partition_key_collection.h"
++#include "services/network/public/mojom/cookie_manager.mojom.h"
++#include "third_party/blink/public/common/input/web_input_event.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/gfx/geometry/size.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/events/base_event_utils.h"
++#include "ui/events/keycodes/dom/dom_code.h"
++#include "ui/events/keycodes/dom/dom_key.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "url/gurl.h"
++
++namespace hydrogen {
++
++namespace {
++
++// The sign-in pop-ups that are open, by keyword.
++std::map<std::u16string, base::WeakPtr<content::WebContents>>& LoginPopups() {
++  static base::NoDestructor<
++      std::map<std::u16string, base::WeakPtr<content::WebContents>>>
++      popups;
++  return *popups;
++}
++
++// The page that asks `prompt` of the assistant with `keyword`: its site
++// search's, which the user may have edited, else Hydrogen's own.
++GURL PromptUrl(Profile& profile,
++               const std::u16string& keyword,
++               const std::u16string& prompt) {
++  TemplateURLService* const service =
++      TemplateURLServiceFactory::GetForProfile(&profile);
++  const TemplateURL* const engine =
++      service && service->loaded() ? service->GetTemplateURLForKeyword(keyword)
++                                   : nullptr;
++  if (!engine) {
++    return GURL();
++  }
++  return GURL(engine->url_ref().ReplaceSearchTerms(
++      TemplateURLRef::SearchTermsArgs(prompt), service->search_terms_data()));
++}
++
++// The scripts below run in an isolated world of the assistant's page. They
++// look for its message box as the largest visible text field.
++constexpr char kFindBox[] = R"JS(
++  const visible = e => {
++    const r = e.getBoundingClientRect();
++    return r.width > 40 && r.height > 10;
++  };
++  const area = e => {
++    const r = e.getBoundingClientRect();
++    return r.width * r.height;
++  };
++  const boxes = [...document.querySelectorAll(
++      'textarea, [contenteditable="true"], [role="textbox"]')].filter(visible);
++  const box = boxes.length ?
++      boxes.reduce((a, b) => area(b) > area(a) ? b : a) : null;
++  const text = box ? (box.value ?? box.innerText ?? '').trim() : '';
++)JS";
++
++// Answers "none" without a box, "ready" once it has text, "empty" while it has
++// none and may not be filled yet, and "filled" once the question is typed in.
++std::string FillScript(const std::u16string& prompt, bool may_fill) {
++  std::string json;
++  base::JSONWriter::Write(base::Value(prompt), &json);
++  return base::StringPrintf(R"JS((() => {
++    %s
++    if (!box) return 'none';
++    if (text) { box.focus(); return 'ready'; }
++    if (!%s) return 'empty';
++    box.focus();
++    if (box instanceof HTMLTextAreaElement) {
++      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')
++          .set.call(box, %s);
++      box.dispatchEvent(new Event('input', {bubbles: true}));
++    } else {
++      document.execCommand('insertText', false, %s);
++    }
++    return 'filled';
++  })())JS",
++                            kFindBox, may_fill ? "true" : "false",
++                            json.c_str(), json.c_str());
++}
++
++// The text still in the box.
++std::string BoxTextScript() {
++  return base::StringPrintf("(() => { %s return text; })()", kFindBox);
++}
++
++// For pages that ignored the Enter key: their send button, or Enter as a
++// script event.
++constexpr char kClickSendScript[] = R"JS((() => {
++  const button = [...document.querySelectorAll(
++      'button[data-testid="send-button"], button[aria-label*="Send" i],' +
++      'button[aria-label*="Submit" i], button[type="submit"]')]
++      .find(b => !b.disabled);
++  if (button) {
++    button.click();
++    return true;
++  }
++  const box = document.activeElement;
++  for (const type of ['keydown', 'keypress', 'keyup']) {
++    box?.dispatchEvent(new KeyboardEvent(type, {key: 'Enter', code: 'Enter',
++        keyCode: 13, which: 13, bubbles: true, cancelable: true}));
++  }
++  return false;
++})())JS";
++
++// The text of the last answer on the page. shortcut: the selectors follow the
++// assistants' pages as of 2026-11 and break when those change; update them
++// here.
++constexpr char kAnswerScript[] = R"JS((() => {
++  const selectors = ['[data-message-author-role="assistant"]',
++      '.font-claude-response', '.font-claude-message', 'model-response',
++      'message-content', '[id^="markdown-content"]', '.prose'];
++  for (const selector of selectors) {
++    const all = document.querySelectorAll(selector);
++    if (all.length) return all[all.length - 1].innerText.trim();
++  }
++  return '';
++})())JS";
++
++// Types a question into an assistant's page and presses Enter, then, for a
++// daily question, keeps the answer once it stops changing.
++class AutoSend : public content::WebContentsObserver,
++                 public content::WebContentsUserData<AutoSend> {
++ public:
++  ~AutoSend() override = default;
++
++  // content::WebContentsObserver:
++  void DidFinishLoad(content::RenderFrameHost* frame,
++                     const GURL& url) override {
++    if (frame->IsInPrimaryMainFrame() && stage_ == Stage::kFill &&
++        !timer_.IsRunning()) {
++      Every(base::Milliseconds(500));
++    }
++  }
++
++ private:
++  friend WebContentsUserData;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++
++  AutoSend(content::WebContents* contents,
++           std::u16string prompt,
++           std::string summary)
++      : content::WebContentsObserver(contents),
++        content::WebContentsUserData<AutoSend>(*contents),
++        prompt_(std::move(prompt)),
++        summary_(std::move(summary)) {
++    // A daily question's tab stays in the background, where Chromium stops
++    // rendering and assistant pages never take the question. Render it as
++    // if it were showing, as tab capture does, until the answer is read.
++    if (!summary_.empty()) {
++      keep_visible_ = contents->IncrementCapturerCount(
++          gfx::Size(), /*stay_hidden=*/false, /*stay_awake=*/true,
++          /*is_activity=*/false);
++    }
++  }
++
++  enum class Stage { kFill, kSent, kRead };
++
++  // Polls, as the page loads and answers.
++  static constexpr int kFillTicks = 40;      // 20 s, at 500 ms
++  static constexpr int kSentTicks = 10;      // 5 s
++  static constexpr int kReadTicks = 120;     // 4 min, at 2 s
++  // Pages that take the question from their address show it within this time;
++  // only after it is the question typed in.
++  static constexpr int kFillAfterTicks = 5;  // 2.5 s
++
++  void Every(base::TimeDelta period) {
++    ticks_ = 0;
++    timer_.Start(FROM_HERE, period,
++                 base::BindRepeating(&AutoSend::Tick, base::Unretained(this)));
++  }
++
++  void Run(const std::string& script,
++           void (AutoSend::*done)(base::Value result)) {
++    waiting_ = true;
++    web_contents()->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++        base::UTF8ToUTF16(script),
++        base::BindOnce(done, weak_factory_.GetWeakPtr()),
++        ISOLATED_WORLD_ID_CHROME_INTERNAL);
++  }
++
++  void Tick() {
++    ++ticks_;
++    // A script of the last tick may still run, for example while the page
++    // is busy.
++    if (waiting_) {
++      return;
++    }
++    switch (stage_) {
++      case Stage::kFill:
++        if (ticks_ > kFillTicks) {
++          return Finish();
++        }
++        return Run(FillScript(prompt_, ticks_ >= kFillAfterTicks),
++                   &AutoSend::OnFill);
++      case Stage::kSent:
++        return Run(BoxTextScript(), &AutoSend::OnSent);
++      case Stage::kRead:
++        if (ticks_ > kReadTicks) {
++          Store();
++          return Finish();
++        }
++        return Run(kAnswerScript, &AutoSend::OnAnswer);
++    }
++  }
++
++  void OnFill(base::Value result) {
++    waiting_ = false;
++    const std::string* const state = result.GetIfString();
++    // Twice in a row, so that the page has taken the text in.
++    ready_ = state && *state == "ready" ? ready_ + 1 : 0;
++    if (ready_ >= 2) {
++      PressEnter();
++    }
++  }
++
++  // A real key press, which pages treat like the user's.
++  void PressEnter() {
++    content::RenderWidgetHost* const widget =
++        web_contents()->GetPrimaryMainFrame()->GetRenderWidgetHost();
++    for (const blink::WebInputEvent::Type type :
++         {blink::WebInputEvent::Type::kRawKeyDown,
++          blink::WebInputEvent::Type::kChar,
++          blink::WebInputEvent::Type::kKeyUp}) {
++      input::NativeWebKeyboardEvent event(
++          type, blink::WebInputEvent::kNoModifiers, ui::EventTimeForNow());
++      event.windows_key_code = ui::VKEY_RETURN;
++      event.dom_code = static_cast<int>(ui::DomCode::ENTER);
++      event.dom_key = ui::DomKey::ENTER;
++      event.text[0] = event.unmodified_text[0] = u'\r';
++      widget->ForwardKeyboardEvent(event);
++    }
++    stage_ = Stage::kSent;
++    ticks_ = 0;
++  }
++
++  void OnSent(base::Value result) {
++    waiting_ = false;
++    const std::string* const text = result.GetIfString();
++    const bool sent = text && text->empty();
++    if (!sent && !clicked_ && ticks_ >= 3) {
++      // The page ignored the key, as a page in a background tab may.
++      clicked_ = true;
++      web_contents()->GetPrimaryMainFrame()->ExecuteJavaScriptInIsolatedWorld(
++          base::UTF8ToUTF16(std::string(kClickSendScript)), base::DoNothing(),
++          ISOLATED_WORLD_ID_CHROME_INTERNAL);
++      return;
++    }
++    if (!sent && ticks_ <= kSentTicks) {
++      return;
++    }
++    if (summary_.empty()) {
++      return Finish();
++    }
++    stage_ = Stage::kRead;
++    Every(base::Seconds(2));
++  }
++
++  void OnAnswer(base::Value result) {
++    waiting_ = false;
++    const std::string* const text = result.GetIfString();
++    if (!text || text->empty()) {
++      return;
++    }
++    // Three polls without a change: the answer is complete.
++    stable_ = *text == answer_ ? stable_ + 1 : 0;
++    answer_ = *text;
++    if (stable_ >= 3) {
++      Store();
++      Finish();
++    }
++  }
++
++  void Store() {
++    Profile* const profile =
++        Profile::FromBrowserContext(web_contents()->GetBrowserContext());
++    ScopedDictPrefUpdate update(profile->GetPrefs(), kHomeSummaryResultsPref);
++    base::DictValue* const entry = update->EnsureDict(summary_);
++    entry->Set("text", answer_.substr(0, 4000));
++    entry->Set("url", web_contents()->GetLastCommittedURL().spec());
++    entry->Set("pending", false);
++  }
++
++  void Finish() {
++    timer_.Stop();
++    // Not from inside a timer or script callback: this goes away.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(
++                       [](base::WeakPtr<AutoSend> self) {
++                         if (!self) {
++                           return;
++                         }
++                         content::WebContents* const contents =
++                             self->web_contents();
++                         const bool close = !self->summary_.empty();
++                         contents->RemoveUserData(UserDataKey());
++                         // The answer is kept; the tab was opened for it.
++                         if (close) {
++                           contents->ClosePage();
++                         }
++                       },
++                       weak_factory_.GetWeakPtr()));
++  }
++
++  const std::u16string prompt_;
++  const std::string summary_;
++  Stage stage_ = Stage::kFill;
++  base::RepeatingTimer timer_;
++  int ticks_ = 0;
++  int ready_ = 0;
++  bool waiting_ = false;
++  bool clicked_ = false;
++  std::string answer_;
++  int stable_ = 0;
++  base::ScopedClosureRunner keep_visible_;
++  base::WeakPtrFactory<AutoSend> weak_factory_{this};
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(AutoSend);
++
++// Asks the daily questions of one profile.
++class SummarySchedule : public base::SupportsUserData::Data {
++ public:
++  explicit SummarySchedule(Profile& profile) : profile_(profile) {
++    // The first look waits for the window that is opening.
++    timer_.Start(FROM_HERE, base::Seconds(20),
++                 base::BindRepeating(&SummarySchedule::Check,
++                                     base::Unretained(this)));
++  }
++
++  static const void* Key() {
++    static const int key = 0;
++    return &key;
++  }
++
++ private:
++  void Check() {
++    if (timer_.GetCurrentDelay() != base::Minutes(1)) {
++      timer_.Start(FROM_HERE, base::Minutes(1),
++                   base::BindRepeating(&SummarySchedule::Check,
++                                       base::Unretained(this)));
++    }
++    PrefService* const prefs = profile_->GetPrefs();
++    const base::Time now = base::Time::Now();
++    const base::Time midnight = now.LocalMidnight();
++    for (const std::string& line :
++         base::SplitString(prefs->GetString(kHomeSummariesPref), "\n",
++                           base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++      const std::u16string text = base::UTF8ToUTF16(line);
++      const std::optional<SummaryLine> summary = ParseSummaryLine(text);
++      if (!summary) {
++        continue;
++      }
++      const base::Time due = midnight + base::Hours(summary->hour) +
++                             base::Minutes(summary->minute);
++      const base::DictValue* const last =
++          prefs->GetDict(kHomeSummaryResultsPref).FindDict(line);
++      const std::optional<double> asked =
++          last ? last->FindDouble("time") : std::nullopt;
++      if (now < due || (asked && base::Time::FromSecondsSinceUnixEpoch(
++                                     *asked) >= due)) {
++        continue;
++      }
++      Ask(line, *summary);
++    }
++  }
++
++  void Ask(const std::string& line, const SummaryLine& summary) {
++    BrowserWindowInterface* window = nullptr;
++    ProfileBrowserCollection::GetForProfile(&*profile_)->ForEach(
++        [&window](BrowserWindowInterface* browser) {
++          if (browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++            window = browser;
++            return false;
++          }
++          return true;
++        });
++    const std::u16string prompt(summary.question.prompt);
++    const GURL url = PromptUrl(
++        *profile_, base::ToLowerASCII(summary.question.keyword), prompt);
++    if (!window || !url.is_valid()) {
++      return;
++    }
++    {
++      // Asked today, even if the answer never comes.
++      ScopedDictPrefUpdate update(profile_->GetPrefs(),
++                                  kHomeSummaryResultsPref);
++      base::DictValue* const entry = update->EnsureDict(line);
++      entry->Set("time", base::Time::Now().InSecondsFSinceUnixEpoch());
++      entry->Set("pending", true);
++    }
++    NavigateParams params(window, url, ui::PAGE_TRANSITION_AUTO_TOPLEVEL);
++    params.disposition = WindowOpenDisposition::kNewBackgroundTab;
++    Navigate(&params);
++    if (params.navigated_or_inserted_contents) {
++      AutoSendAiPrompt(*params.navigated_or_inserted_contents, prompt, line);
++    }
++  }
++
++  const raw_ref<Profile> profile_;
++  base::RepeatingTimer timer_;
++};
++
++}  // namespace
++
++void OpenAiLogin(Profile& profile, std::u16string_view keyword) {
++  const AiService* const service = FindAiService(keyword);
++  if (!service) {
++    return;
++  }
++  base::WeakPtr<content::WebContents>& popup =
++      LoginPopups()[service->keyword];
++  if (popup) {
++    return;
++  }
++  NavigateParams params(&profile, GURL(service->login_url),
++                        ui::PAGE_TRANSITION_LINK);
++  params.disposition = WindowOpenDisposition::kNewPopup;
++  params.window_action = NavigateParams::WindowAction::kShowWindow;
++  params.window_features.bounds = gfx::Rect(0, 0, 520, 720);
++  params.window_features.has_width = params.window_features.has_height = true;
++  Navigate(&params);
++  if (params.navigated_or_inserted_contents) {
++    popup = params.navigated_or_inserted_contents->GetWeakPtr();
++  }
++}
++
++void GetAiLoginStatus(Profile& profile,
++                      base::OnceCallback<void(base::DictValue)> callback) {
++  auto status = base::MakeRefCounted<base::RefCountedData<base::DictValue>>();
++  const size_t count = std::ranges::count_if(
++      AiServices(), [](const AiService& each) { return each.site; });
++  const base::RepeatingClosure done = base::BarrierClosure(
++      count, base::BindOnce(
++                 [](scoped_refptr<base::RefCountedData<base::DictValue>> status,
++                    base::OnceCallback<void(base::DictValue)> callback) {
++                   std::move(callback).Run(std::move(status->data));
++                 },
++                 status, std::move(callback)));
++  network::mojom::CookieManager* const cookies =
++      profile.GetDefaultStoragePartition()->GetCookieManagerForBrowserProcess();
++  for (const AiService& service : AiServices()) {
++    if (!service.site) {
++      continue;
++    }
++    cookies->GetCookieList(
++        GURL(service.site), net::CookieOptions::MakeAllInclusive(),
++        net::CookiePartitionKeyCollection(),
++        base::BindOnce(
++            [](scoped_refptr<base::RefCountedData<base::DictValue>> status,
++               const AiService* service, base::RepeatingClosure done,
++               const net::CookieAccessResultList& included,
++               const net::CookieAccessResultList& excluded) {
++              // A long session token is split into "<name>.0", "<name>.1"
++              // (ChatGPT, Perplexity).
++              const std::string chunk =
++                  std::string(service->session_cookie) + ".";
++              const bool signed_in = std::ranges::any_of(
++                  included, [&](const net::CookieWithAccessResult& each) {
++                    const std::string& name = each.cookie.Name();
++                    return name == service->session_cookie ||
++                           base::StartsWith(name, chunk);
++                  });
++              status->data.Set(base::UTF16ToUTF8(service->keyword), signed_in);
++              // Signed in: the pop-up has done its job.
++              auto popup = LoginPopups().find(service->keyword);
++              if (signed_in && popup != LoginPopups().end()) {
++                if (popup->second) {
++                  popup->second->ClosePage();
++                }
++                LoginPopups().erase(popup);
++              }
++              done.Run();
++            },
++            status, &service, done));
++  }
++}
++
++base::ListValue AiServicesForNewTabPage(Profile& profile) {
++  TemplateURLService* const search =
++      TemplateURLServiceFactory::GetForProfile(&profile);
++  const std::u16string first =
++      base::UTF8ToUTF16(profile.GetPrefs()->GetString(kAiDefaultPref));
++  base::ListValue list;
++  for (const AiService& service : AiServices()) {
++    // Only those the user kept as site searches, under their own names.
++    const TemplateURL* const engine =
++        search && search->loaded()
++            ? search->GetTemplateURLForKeyword(service.keyword)
++            : nullptr;
++    if (!engine) {
++      continue;
++    }
++    base::DictValue entry;
++    entry.Set("name", engine->short_name());
++    entry.Set("keyword", service.keyword);
++    if (service.keyword == first) {
++      list.Insert(list.begin(), base::Value(std::move(entry)));
++    } else {
++      list.Append(std::move(entry));
++    }
++  }
++  return list;
++}
++
++void AutoSendAiPrompt(content::WebContents& contents,
++                      std::u16string prompt,
++                      std::string summary) {
++  Profile* const profile =
++      Profile::FromBrowserContext(contents.GetBrowserContext());
++  // Daily questions are always sent: nobody is there to press Enter.
++  if (summary.empty() && !profile->GetPrefs()->GetBoolean(kAiAutoSendPref)) {
++    return;
++  }
++  contents.RemoveUserData(AutoSend::UserDataKey());
++  AutoSend::CreateForWebContents(&contents, std::move(prompt),
++                                 std::move(summary));
++}
++
++void StartSummarySchedule(Profile& profile) {
++  if (profile.IsOffTheRecord() ||
++      profile.GetUserData(SummarySchedule::Key())) {
++    return;
++  }
++  profile.SetUserData(SummarySchedule::Key(),
++                      std::make_unique<SummarySchedule>(profile));
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/ai_services.h
+@@ -0,0 +1,49 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_AI_SERVICES_H_
++#define CHROME_BROWSER_HYDROGEN_AI_SERVICES_H_
++
++#include <string>
++#include <string_view>
++
++#include "base/functional/callback_forward.h"
++#include "base/values.h"
++
++class Profile;
++
++namespace content {
++class WebContents;
++}
++
++namespace hydrogen {
++
++// Opens the sign-in page of the assistant with `keyword` in a pop-up window.
++// The pop-up closes once GetAiLoginStatus() finds the user signed in.
++void OpenAiLogin(Profile& profile, std::u16string_view keyword);
++
++// Whether the user is signed in to each assistant whose cookie tells, by
++// keyword. Assistants that can't be told are missing.
++void GetAiLoginStatus(Profile& profile,
++                      base::OnceCallback<void(base::DictValue)> callback);
++
++// The assistants for the New Tab page, the default one first: a list of
++// {name, keyword}, of those that are site searches of the profile.
++base::ListValue AiServicesForNewTabPage(Profile& profile);
++
++// Once `contents` has loaded the assistant's page, types `prompt` into its
++// message box if the page didn't put it there, and presses Enter. With a
++// `summary` name, also keeps the answer in kHomeSummaryResultsPref under that
++// name, then closes the tab.
++void AutoSendAiPrompt(content::WebContents& contents,
++                      std::u16string prompt,
++                      std::string summary = std::string());
++
++// Asks the profile's daily questions (kHomeSummariesPref) at their time, or at
++// the first chance after it, while the profile has a window.
++void StartSummarySchedule(Profile& profile);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_AI_SERVICES_H_
+--- a/chrome/browser/hydrogen/color_math_test.cc
++++ b/chrome/browser/hydrogen/color_math_test.cc
+@@ -105,6 +105,19 @@ int main() {
+     CHECK_TRUE(SplitAiPrompt(u"claude, ").keyword.empty());
+     CHECK_TRUE(SplitAiPrompt(u", why").keyword.empty());
+     CHECK_TRUE(SplitAiPrompt(u"   ").keyword.empty());
++
++    using hydrogen::ParseSummaryLine;
++    const auto line = ParseSummaryLine(u" 8:05 claude, the news?");
++    CHECK_TRUE(line && line->hour == 8 && line->minute == 5 &&
++               line->question.keyword == u"claude" &&
++               line->question.prompt == u"the news?");
++    CHECK_TRUE(ParseSummaryLine(u"23:59 gemini hi")->question.prompt == u"hi");
++    CHECK_TRUE(!ParseSummaryLine(u"24:00 claude, hi"));
++    CHECK_TRUE(!ParseSummaryLine(u"08:60 claude, hi"));
++    CHECK_TRUE(!ParseSummaryLine(u"08:00claude, hi"));
++    CHECK_TRUE(!ParseSummaryLine(u"08:00 claude"));
++    CHECK_TRUE(!ParseSummaryLine(u"claude, hi"));
++    CHECK_TRUE(!ParseSummaryLine(u""));
+   }
+   {
+     using hydrogen::ParsePalette;
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -19,6 +19,7 @@
+ #include "chrome/browser/autocomplete/chrome_autocomplete_scheme_classifier.h"
+ #include "chrome/browser/hydrogen/ai_keywords.h"
+ #include "chrome/browser/hydrogen/ai_prompt.h"
++#include "chrome/browser/hydrogen/ai_services.h"
+ #include "chrome/browser/hydrogen/frame_surface.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/site.h"
+@@ -56,6 +57,7 @@
+ #include "ui/compositor/layer.h"
+ #include "ui/compositor/layer_animator.h"
+ #include "ui/events/event.h"
++#include "ui/gfx/range/range.h"
+ #include "ui/events/keycodes/keyboard_codes.h"
+ #include "ui/gfx/animation/animation.h"
+ #include "ui/gfx/animation/tween.h"
+@@ -452,7 +454,7 @@ NewTabPageCoveredCallbacks() {
+   return *callbacks;
+ }
+ 
+-void CommandBar::Show() {
++void CommandBar::Show(const std::u16string& text) {
+   // The tab may have changed since the bar was asked for.
+   if (!IsOnNewTabPage()) {
+     return;
+@@ -462,6 +464,11 @@ void CommandBar::Show() {
+   } else {
+     Open();
+   }
++  if (!text.empty()) {
++    panel_->field()->SetText(text);
++    panel_->field()->SetSelectedRange(gfx::Range(text.size()));
++    Update();
++  }
+ }
+ 
+ bool CommandBar::IsOnNewTabPage() const {
+@@ -948,11 +955,18 @@ void CommandBar::OpenUrl(const Item& ite
+   BrowserWindowInterface* const browser = browser_view_->browser();
+   TabStripModel* const model = browser->GetTabStripModel();
+   tabs::TabInterface* const active = model->GetActiveTab();
++  // A question is sent as if Enter were pressed on the assistant's page.
++  const auto send = [&](content::WebContents* contents) {
++    if (contents && item.kind == Item::Kind::kAssistant) {
++      AutoSendAiPrompt(*contents, item.detail);
++    }
++  };
+   const auto load_in = [&](tabs::TabInterface* tab) {
+     model->ActivateTabAt(model->GetIndexOfTab(tab));
+     tab->GetContents()->GetController().LoadURL(
+         item.url, content::Referrer(), item.transition, std::string());
+     tab->GetContents()->Focus();
++    send(tab->GetContents());
+   };
+ 
+   if (beside && active && active->GetSplit()) {
+@@ -984,6 +998,7 @@ void CommandBar::OpenUrl(const Item& ite
+                            ? WindowOpenDisposition::kCurrentTab
+                            : WindowOpenDisposition::kNewForegroundTab;
+   Navigate(&params);
++  send(params.navigated_or_inserted_contents);
+ }
+ 
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/command_bar.h
++++ b/chrome/browser/hydrogen/command_bar.h
+@@ -61,8 +61,9 @@ class CommandBar : public views::Textfie
+ 
+   // Opens the bar, or closes it if it's open.
+   void Toggle();
+-  // Opens the bar on the New Tab page, or gives it the typing if it's open.
+-  void Show();
++  // Opens the bar on the New Tab page, or gives it the typing if it's open,
++  // with `text` in its field unless that is empty.
++  void Show(const std::u16string& text = {});
+   // Whether the window shows the New Tab page, where the bar is the search box
+   // of the page. Not in incognito, whose page has its own text there.
+   bool IsOnNewTabPage() const;
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -28,6 +28,21 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterBooleanPref(kAiKeywordsAddedPref, false);
+   registry->RegisterIntegerPref(kAiDestinationPref,
+                                 std::to_underlying(AiDestination::kTab));
++  registry->RegisterIntegerPref(kAiKeywordsCountPref, 0);
++  registry->RegisterStringPref(kAiDefaultPref, "claude");
++  registry->RegisterBooleanPref(kAiAutoSendPref, true);
++  registry->RegisterIntegerPref(kHomeFontPref,
++                                std::to_underlying(HomeFont::kSystem));
++  registry->RegisterStringPref(kHomeMessagePref, std::string());
++  registry->RegisterBooleanPref(kHomeShortcutsPref, true);
++  registry->RegisterBooleanPref(kHomeWeatherPref, false);
++  registry->RegisterStringPref(kHomeWeatherPlacePref, std::string());
++  registry->RegisterIntegerPref(kHomeBackgroundPref,
++                                std::to_underlying(HomeBackground::kWash));
++  registry->RegisterStringPref(kHomeBackgroundImagePref, std::string());
++  registry->RegisterStringPref(kHomeSummariesPref, std::string());
++  registry->RegisterDictionaryPref(kHomeSummaryResultsPref);
++  registry->RegisterBooleanPref(kHomeLogosMonoPref, false);
+ }
+ 
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -56,6 +56,36 @@ inline constexpr char kSavedTabLoginsPre
+ inline constexpr char kAiDestinationPref[] = "hydrogen.ai.destination";
+ enum class AiDestination { kTab = 0, kBeside = 1 };
+ 
++// How many of the assistants in ai_services.cc were added as site searches,
++// so that ones added to Hydrogen later are added once too.
++inline constexpr char kAiKeywordsCountPref[] = "hydrogen.ai.keywords_count";
++// The keyword of the assistant the New Tab page offers first.
++inline constexpr char kAiDefaultPref[] = "hydrogen.ai.default";
++// Whether a question is sent once the assistant's page has it, as if Enter
++// were pressed.
++inline constexpr char kAiAutoSendPref[] = "hydrogen.ai.auto_send";
++
++// The New Tab page: its font (a HomeFont), a message in place of the
++// greeting, whether it shows shortcuts, and the weather of a place.
++inline constexpr char kHomeFontPref[] = "hydrogen.home.font";
++enum class HomeFont { kSystem = 0, kSerif = 1, kMono = 2, kLight = 3 };
++inline constexpr char kHomeMessagePref[] = "hydrogen.home.message";
++inline constexpr char kHomeShortcutsPref[] = "hydrogen.home.shortcuts";
++inline constexpr char kHomeWeatherPref[] = "hydrogen.home.weather";
++inline constexpr char kHomeWeatherPlacePref[] = "hydrogen.home.weather_place";
++// Its background (a HomeBackground), and the picture as a data: URL.
++inline constexpr char kHomeBackgroundPref[] = "hydrogen.home.background";
++enum class HomeBackground { kWash = 0, kPlain = 1, kImage = 2 };
++inline constexpr char kHomeBackgroundImagePref[] =
++    "hydrogen.home.background_image";
++// Questions asked of an assistant every day, one per line as
++// ParseSummaryLine() reads them, and the last answer to each, by line.
++inline constexpr char kHomeSummariesPref[] = "hydrogen.home.summaries";
++inline constexpr char kHomeSummaryResultsPref[] =
++    "hydrogen.home.summary_results";
++// Assistant logos in black and white instead of their colours.
++inline constexpr char kHomeLogosMonoPref[] = "hydrogen.home.logos_mono";
++
+ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
+ 
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/window_features.cc
++++ b/chrome/browser/hydrogen/window_features.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/hydrogen/window_features.h"
+ 
++#include "chrome/browser/hydrogen/ai_services.h"
++
+ #include <memory>
+ #include <set>
+ #include <string>
+@@ -154,6 +156,7 @@ void AttachWindowFeatures(BrowserView& b
+   if (!profile->IsOffTheRecord()) {
+     EnsureAiKeywords(*profile);
+     ScheduleLoginSweep(*profile);
++    StartSummarySchedule(*profile);
+   }
+   if (base::CommandLine::ForCurrentProcess()->HasSwitch(
+           kSeparateLoginSwitch)) {
+@@ -174,7 +177,8 @@ bool ToggleCommandBar(BrowserView& brows
+   return true;
+ }
+ 
+-void ShowCommandBarForNewTabPage(content::WebContents* contents) {
++void ShowCommandBarForNewTabPage(content::WebContents* contents,
++                                 const std::u16string& text) {
+   for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
+     if (browser->GetTabStripModel()->GetActiveWebContents() != contents) {
+       continue;
+@@ -183,7 +187,7 @@ void ShowCommandBarForNewTabPage(content
+     WindowFeatures* const features =
+         view ? view->GetProperty(kWindowFeaturesKey) : nullptr;
+     if (features) {
+-      features->command_bar.Show();
++      features->command_bar.Show(text);
+     }
+     return;
+   }
+--- a/chrome/browser/hydrogen/window_features.h
++++ b/chrome/browser/hydrogen/window_features.h
+@@ -5,6 +5,8 @@
+ #ifndef CHROME_BROWSER_HYDROGEN_WINDOW_FEATURES_H_
+ #define CHROME_BROWSER_HYDROGEN_WINDOW_FEATURES_H_
+ 
++#include <string>
++
+ #include "base/callback_list.h"
+ #include "base/functional/callback_forward.h"
+ 
+@@ -25,8 +27,9 @@ void DetachWindowFeatures(BrowserView& b
+ // Opens or closes the command bar of the window. False for windows without one.
+ bool ToggleCommandBar(BrowserView& browser_view);
+ // Opens the command bar over the New Tab page `contents` shows, asked for by
+-// the page's own search box.
+-void ShowCommandBarForNewTabPage(content::WebContents* contents);
++// the page's own search box, with `text` typed in.
++void ShowCommandBarForNewTabPage(content::WebContents* contents,
++                                 const std::u16string& text = {});
+ // Calls `callback` as the command bar covers a New Tab page and as it leaves, so
+ // that the page hides its search box meanwhile and only one shows.
+ using NewTabPageCoveredCallback =
+--- a/chrome/browser/resources/new_tab_page/app.css
++++ b/chrome/browser/resources/new_tab_page/app.css
+@@ -592,6 +592,182 @@ ntp-lens-upload-dialog {
+       var(--hydrogen-canvas);
+ }
+ 
++/* Hydrogen: a plain background, or the user's picture. */
++#rhsContent[data-hydrogen-background='1'] {
++  background: var(--hydrogen-canvas);
++}
++
++#rhsContent[data-hydrogen-background='2'] {
++  background: center / cover no-repeat var(--hydrogen-image),
++      var(--hydrogen-canvas);
++}
++
++#rhsContent[data-hydrogen-background='2'] :is(#hydrogenClock,
++    #hydrogenGreeting, #hydrogenWeather) {
++  color: #fff;
++  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
++}
++
++[data-font='1'] {
++  font-family: Georgia, 'Times New Roman', serif;
++}
++
++[data-font='2'] {
++  font-family: 'Cascadia Mono', Consolas, monospace;
++}
++
++[data-font='3'] #hydrogenClock {
++  font-weight: 200;
++}
++
++#hydrogenWeather {
++  color: var(--hydrogen-muted);
++  font-size: 14px;
++  margin-bottom: 12px;
++}
++
++#hydrogenAssistants {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++  justify-content: center;
++  margin: -24px 0 32px;
++  max-width: 680px;
++}
++
++.hydrogen-assistant {
++  align-items: center;
++  background: var(--hydrogen-box);
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 999px;
++  color: var(--hydrogen-text);
++  cursor: pointer;
++  display: inline-flex;
++  font: inherit;
++  font-size: 13px;
++  gap: 7px;
++  padding: 6px 14px 6px 10px;
++  transition: border-color 150ms ease-out, transform 100ms ease-out;
++}
++
++.hydrogen-assistant:hover {
++  border-color: #3554e6;
++}
++
++/* Feedback on press, not on release. */
++.hydrogen-assistant:active,
++#hydrogenSettings:active {
++  transform: scale(0.96);
++}
++
++.hydrogen-assistant-logo {
++  background: var(--hydrogen-logo) center / contain no-repeat;
++  flex-shrink: 0;
++  height: 16px;
++  width: 16px;
++}
++
++/* Black and white logos follow the text colour. */
++.hydrogen-assistant-logo[data-mono] {
++  background: currentColor;
++  mask: var(--hydrogen-logo) center / contain no-repeat;
++}
++
++/* Settings, in the top corner. */
++#hydrogenSettings {
++  align-items: center;
++  backdrop-filter: blur(20px) saturate(180%);
++  background: color-mix(in srgb, var(--hydrogen-box) 60%, transparent);
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 50%;
++  color: var(--hydrogen-muted);
++  cursor: pointer;
++  display: flex;
++  height: 36px;
++  inset-inline-end: 16px;
++  justify-content: center;
++  padding: 0;
++  position: absolute;
++  top: 16px;
++  transition: color 150ms ease-out, transform 100ms ease-out;
++  width: 36px;
++}
++
++#hydrogenSettings:hover {
++  color: var(--hydrogen-text);
++}
++
++#hydrogenSettings:focus-visible {
++  outline: 2px solid #3554e6;
++  outline-offset: 2px;
++}
++
++#hydrogenSettings span {
++  background: currentColor;
++  height: 18px;
++  mask: url(chrome://resources/images/icon_settings.svg) center / contain
++      no-repeat;
++  width: 18px;
++}
++
++@media (prefers-reduced-transparency: reduce) {
++  #hydrogenSettings {
++    backdrop-filter: none;
++    background: var(--hydrogen-box);
++  }
++}
++
++.hydrogen-assistant:focus-visible {
++  outline: 2px solid #3554e6;
++  outline-offset: 2px;
++}
++
++#hydrogenSummaries {
++  display: grid;
++  gap: 12px;
++  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
++  margin-bottom: 32px;
++  width: clamp(280px, 100vw - 64px, 680px);
++}
++
++.hydrogen-summary {
++  background: var(--hydrogen-box);
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 16px;
++  color: var(--hydrogen-text);
++  padding: 14px 16px;
++}
++
++.hydrogen-summary header {
++  align-items: baseline;
++  display: flex;
++  gap: 8px;
++  justify-content: space-between;
++}
++
++.hydrogen-summary h2 {
++  font-size: 14px;
++  font-weight: 600;
++  margin: 0;
++}
++
++.hydrogen-summary header span,
++.hydrogen-summary a {
++  color: var(--hydrogen-muted);
++  font-size: 12px;
++}
++
++.hydrogen-summary p {
++  -webkit-box-orient: vertical;
++  -webkit-line-clamp: 8;
++  display: -webkit-box;
++  font-size: 13px;
++  line-height: 1.45;
++  margin: 8px 0;
++  overflow: hidden;
++  white-space: pre-line;
++}
++
+ /* The box's top and size match CommandBar::Position(). */
+ #hydrogenHome {
+   align-items: center;
+@@ -668,7 +844,9 @@ ntp-lens-upload-dialog {
+ }
+ 
+ @media (forced-colors: active) {
+-  #hydrogenSearchIcon {
++  #hydrogenSearchIcon,
++  #hydrogenSettings span,
++  .hydrogen-assistant-logo[data-mono] {
+     background: ButtonText;
+   }
+ }
+--- a/chrome/browser/resources/new_tab_page/app.html
++++ b/chrome/browser/resources/new_tab_page/app.html
+@@ -1,15 +1,61 @@
+ <div id="content">
+   <div id="rhsWrapper">
+-    <div id="rhsContent" @scroll="${this.onRhsContentScroll_}">
+-      <div id="hydrogenHome">
++    <div id="rhsContent" @scroll="${this.onRhsContentScroll_}"
++        data-hydrogen-background="${this.hydrogenBackground_}"
++        style="${this.hydrogenBackgroundStyle_()}">
++      <button id="hydrogenSettings" title="Home screen settings"
++          aria-label="Home screen settings"
++          @click="${this.onHydrogenSettingsClick_}">
++        <span aria-hidden="true"></span>
++      </button>
++      <div id="hydrogenHome" data-font="${this.hydrogenFont_}">
++        ${this.hydrogenWeather_ ? html`
++          <div id="hydrogenWeather">${this.hydrogenWeather_}</div>
++        ` : ''}
+         <div id="hydrogenClock">${this.hydrogenTime_}</div>
+-        <h1 id="hydrogenGreeting">${this.hydrogenGreeting_}</h1>
++        <h1 id="hydrogenGreeting">
++          ${this.hydrogenMessage_ || this.hydrogenGreeting_}
++        </h1>
+         <button id="hydrogenSearch" @click="${this.onHydrogenSearchClick_}"
+             ?data-covered="${this.hydrogenSearchCovered_}">
+           <span id="hydrogenSearchIcon" aria-hidden="true"></span>
+-          Search, enter an address, or ask "claude, …"
++          ${this.hydrogenPlaceholder_()}
+         </button>
+       </div>
++      ${this.hydrogenAssistants_.length ? html`
++        <div id="hydrogenAssistants" role="group" aria-label="Ask an assistant">
++          ${this.hydrogenAssistants_.map(assistant => html`
++            <button class="hydrogen-assistant"
++                data-keyword="${assistant.keyword}"
++                @click="${this.onHydrogenAssistantClick_}">
++              <span class="hydrogen-assistant-logo" aria-hidden="true"
++                  ?data-mono="${this.hydrogenLogoMono_(assistant.keyword)}"
++                  style="${this.hydrogenLogoStyle_(assistant.keyword)}"></span>
++              ${assistant.name}
++            </button>
++          `)}
++        </div>
++      ` : ''}
++      ${this.hydrogenSummaries_.length ? html`
++        <section id="hydrogenSummaries" data-font="${this.hydrogenFont_}"
++            aria-label="Daily answers">
++          ${this.hydrogenSummaries_.map(summary => html`
++            <article class="hydrogen-summary">
++              <header>
++                <h2>${summary.question}</h2>
++                <span>${this.hydrogenSummaryTime_(summary)}</span>
++              </header>
++              <p>${summary.text ||
++                  (summary.pending ? 'Asking…' :
++                   summary.time ? 'The answer could not be read here.' :
++                                  'Not asked yet today.')}</p>
++              ${summary.url ? html`
++                <a href="${summary.url}">Continue the conversation</a>
++              ` : ''}
++            </article>
++          `)}
++        </section>
++      ` : ''}
+       ${this.lazyRender_ ? html`
+         ${this.shortcutsEnabled_ ? html`
+           <cr-most-visited id="mostVisited" .theme="${this.theme_?.mostVisited || null}"
+--- a/chrome/browser/resources/new_tab_page/app.ts
++++ b/chrome/browser/resources/new_tab_page/app.ts
+@@ -144,6 +144,16 @@ export interface AppElement {
+   };
+ }
+ 
++// Hydrogen: a daily question and its last answer.
++interface HydrogenSummary {
++  question: string;
++  keyword: string;
++  time?: number;
++  text?: string;
++  url?: string;
++  pending?: boolean;
++}
++
+ export class AppElement extends AppElementBase {
+   static get is() {
+     return 'ntp-app';
+@@ -177,6 +187,12 @@ export class AppElement extends AppEleme
+       hydrogenTime_: {type: String},
+       hydrogenGreeting_: {type: String},
+       hydrogenSearchCovered_: {type: Boolean},
++      hydrogenWeather_: {type: String},
++      hydrogenFont_: {type: Number},
++      hydrogenMessage_: {type: String},
++      hydrogenBackground_: {type: Number},
++      hydrogenAssistants_: {type: Array},
++      hydrogenSummaries_: {type: Array},
+ 
+       hasVoiceSearchError: {type: Boolean},
+ 
+@@ -436,6 +452,17 @@ export class AppElement extends AppEleme
+   protected accessor hydrogenGreeting_: string = '';
+   protected accessor hydrogenSearchCovered_: boolean = false;
+   private hydrogenClockTimer_: number = 0;
++  // Hydrogen: the home screen's settings (Settings > Appearance).
++  protected accessor hydrogenFont_: number = loadTimeData.getInteger('hydrogenFont');
++  protected accessor hydrogenMessage_: string =
++      loadTimeData.getString('hydrogenMessage');
++  protected accessor hydrogenBackground_: number =
++      loadTimeData.getInteger('hydrogenBackground');
++  protected accessor hydrogenAssistants_: Array<{name: string, keyword: string}> =
++      JSON.parse(loadTimeData.getString('hydrogenAssistants'));
++  protected accessor hydrogenSummaries_: HydrogenSummary[] =
++      JSON.parse(loadTimeData.getString('hydrogenSummaries'));
++  protected accessor hydrogenWeather_: string = '';
+   private hydrogenCommandBarListenerId_: number|null = null;
+   protected accessor ntpRealboxNextEnabled_: boolean =
+       loadTimeData.getBoolean('ntpRealboxNextEnabled');
+@@ -621,6 +648,11 @@ export class AppElement extends AppEleme
+     this.updateHydrogenClock_();
+     this.hydrogenClockTimer_ =
+         window.setInterval(() => this.updateHydrogenClock_(), 1000);
++    this.updateHydrogenWeather_();
++    // The box is where typing goes on a new tab, not the address bar.
++    if (document.visibilityState === 'visible') {
++      this.pageHandler_.openCommandBar('');
++    }
+ 
+     // Open Customize Chrome if there are Customize Chrome URL params.
+     if (this.showCustomize_) {
+@@ -693,7 +725,97 @@ export class AppElement extends AppEleme
+   }
+ 
+   protected onHydrogenSearchClick_() {
+-    this.pageHandler_.openCommandBar();
++    this.pageHandler_.openCommandBar('');
++  }
++
++  protected onHydrogenAssistantClick_(e: Event) {
++    const keyword = (e.currentTarget as HTMLElement).dataset['keyword'];
++    this.pageHandler_.openCommandBar(`${keyword}, `);
++  }
++
++  protected onHydrogenSettingsClick_() {
++    this.pageHandler_.openHomeSettings();
++  }
++
++  // ChatGPT and Grok have only a black-and-white logo.
++  protected hydrogenLogoMono_(keyword: string): boolean {
++    return loadTimeData.getBoolean('hydrogenLogosMono') ||
++        keyword === 'chatgpt' || keyword === 'grok';
++  }
++
++  protected hydrogenLogoStyle_(keyword: string): string {
++    const file = this.hydrogenLogoMono_(keyword) ? `${keyword}_mono` : keyword;
++    return `--hydrogen-logo: url(chrome://resources/images/hydrogen/ai/${
++        file}.svg)`;
++  }
++
++  protected hydrogenPlaceholder_(): string {
++    const first = this.hydrogenAssistants_[0];
++    return first ? `Search, enter an address, or ask "${first.keyword}, …"` :
++                   'Search or enter an address';
++  }
++
++  protected hydrogenBackgroundStyle_(): string {
++    const image = loadTimeData.getString('hydrogenBackgroundImage');
++    // Only pictures the settings page stored, as data: URLs.
++    return this.hydrogenBackground_ === 2 && image.startsWith('data:image/') ?
++        `--hydrogen-image: url("${image}")` :
++        '';
++  }
++
++  protected hydrogenSummaryTime_(summary: HydrogenSummary): string {
++    if (!summary.time) {
++      return summary.keyword;
++    }
++    const asked = new Date(summary.time * 1000);
++    return `${summary.keyword}, ${
++        asked.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'})}`;
++  }
++
++  // The weather of the place set in Settings, from Open-Meteo, kept for half
++  // an hour.
++  private async updateHydrogenWeather_() {
++    const place = loadTimeData.getString('hydrogenWeatherPlace');
++    if (!place) {
++      return;
++    }
++    const kept = JSON.parse(localStorage.getItem('hydrogenWeather') || '{}');
++    if (kept.place === place && Date.now() - kept.time < 30 * 60 * 1000) {
++      this.hydrogenWeather_ = kept.text;
++      return;
++    }
++    try {
++      const found = await (await fetch(
++          'https://geocoding-api.open-meteo.com/v1/search?count=1&name=' +
++          encodeURIComponent(place))).json();
++      const spot = found.results?.[0];
++      if (!spot) {
++        this.hydrogenWeather_ = `No weather found for ${place}`;
++        return;
++      }
++      const now = await (await fetch(
++          'https://api.open-meteo.com/v1/forecast?current=temperature_2m,' +
++          `weather_code&latitude=${spot.latitude}&longitude=${
++              spot.longitude}`)).json();
++      const code: number = now.current.weather_code;
++      const sky = code === 0 ? 'Clear' :
++          code <= 3          ? 'Partly cloudy' :
++          code <= 48         ? 'Fog' :
++          code <= 57         ? 'Drizzle' :
++          code <= 67         ? 'Rain' :
++          code <= 77         ? 'Snow' :
++          code <= 82         ? 'Showers' :
++          code <= 86         ? 'Snow showers' :
++                               'Thunderstorm';
++      this.hydrogenWeather_ = `${spot.name} · ${
++          Math.round(now.current.temperature_2m)}${
++          now.current_units.temperature_2m} · ${sky}`;
++      localStorage.setItem(
++          'hydrogenWeather',
++          JSON.stringify({place, time: Date.now(), text: this.hydrogenWeather_}));
++    } catch {
++      this.hydrogenWeather_ = '';
++    }
+   }
+ 
+   override willUpdate(changedProperties: PropertyValues<this>) {
+--- a/chrome/browser/ui/webui/BUILD.gn
++++ b/chrome/browser/ui/webui/BUILD.gn
+@@ -727,6 +727,9 @@ source_set("onboarding") {
+     "//base",
+     "//chrome/browser:browser_process",
+     "//chrome/browser/extensions",
++    "//chrome/browser/hydrogen:ai_keywords",
++    "//chrome/browser/hydrogen:ai_services",
++    "//chrome/browser/hydrogen:prefs",
+     "//chrome/browser/profiles",
+     "//chrome/browser/ui/webui/settings",
+     "//components/helium_onboarding:generated_resources",
+--- a/components/helium_onboarding/src/lib/onboarding-flow.ts
++++ b/components/helium_onboarding/src/lib/onboarding-flow.ts
+@@ -10,8 +10,10 @@ import {
+ 
+ export const flow = [
+     "Welcome",
++    "Hydrogen",
+     "HeliumServices",
+     "SearchEngine",
++    "AiService",
+     "DataImport",
+     "PasswordManager",
+     "DefaultBrowser",
+--- /dev/null
++++ b/components/helium_onboarding/src/pages/AiService.svelte
+@@ -0,0 +1,272 @@
++<script lang="ts">
++    // Hydrogen: choose the assistant that "claude, …" and the New Tab page
++    // offer first, and sign in to the assistants in a pop-up. Laid out like
++    // the search engine page.
++    import { Button, IconCheck, IconExternalLink } from "@imput/helium-prism";
++    import { currentPage } from "../lib/onboarding-flow";
++    import {
++        aiLogoIsMono,
++        aiLogoUrl,
++        getAiServices,
++        getHydrogenPrefs,
++        openAiLogin,
++        setDefaultAi,
++        setHydrogenPref,
++        type AiService,
++    } from "../lib/browser";
++
++    import PageHeader from "../components/PageHeader.svelte";
++    import IconSparkles from "../icons/tabler/IconSparkles.svelte";
++
++    const LOGOS_MONO = "hydrogen.home.logos_mono";
++
++    const makers: Record<string, string> = {
++        claude: "By Anthropic",
++        chatgpt: "By OpenAI",
++        copilot: "By Microsoft",
++        gemini: "By Google",
++        perplexity: "Answers with sources",
++        grok: "By xAI",
++        mistral: "By Mistral AI",
++        deepseek: "By DeepSeek",
++    };
++
++    const visible = $derived($currentPage === "AiService");
++    let services = $state<AiService[]>([]);
++    let mono = $state(false);
++
++    const refresh = async () => {
++        services = await getAiServices();
++    };
++
++    // Sign-ins happen in a pop-up: look again every 2 s while the page
++    // shows, and at once when the setup gets focus back.
++    $effect(() => {
++        if (!visible) return;
++        refresh();
++        getHydrogenPrefs().then(p => mono = !!p[LOGOS_MONO]);
++        const timer = window.setInterval(refresh, 2000);
++        window.addEventListener("focus", refresh);
++        return () => {
++            window.clearInterval(timer);
++            window.removeEventListener("focus", refresh);
++        };
++    });
++
++    const choose = (keyword: string) => {
++        setDefaultAi(keyword);
++        services = services.map(s => ({ ...s, isDefault: s.keyword === keyword }));
++    };
++
++    const setMono = (on: boolean) => {
++        mono = on;
++        setHydrogenPref(LOGOS_MONO, on);
++    };
++
++    const status = (service: AiService) =>
++        service.signedIn === undefined ? "Sign in on its page"
++        : service.signedIn ? "Signed in"
++        : "Not signed in";
++</script>
++
++<div id="ai-service-page" class="onboarding-page" class:visible>
++    <div class="scrollable-page">
++        <PageHeader
++            title="Choose an AI assistant"
++            subtitle={'Type "claude, a question" in the command bar or on the New Tab page, and Hydrogen asks it for you with your normal login. The one you pick is offered first.'}
++            Icon={IconSparkles}
++        />
++
++        <div class="page-content">
++            <div class="logo-style" role="radiogroup" aria-label="Assistant logos">
++                <span>Logos</span>
++                <div class="segmented">
++                    <button
++                        role="radio"
++                        aria-checked={!mono}
++                        class:on={!mono}
++                        onclick={() => setMono(false)}
++                    >Colour</button>
++                    <button
++                        role="radio"
++                        aria-checked={mono}
++                        class:on={mono}
++                        onclick={() => setMono(true)}
++                    >Black and white</button>
++                </div>
++            </div>
++            {#each services as service (service.keyword)}
++                <div class="ai-row">
++                    <Button
++                        card
++                        selected={service.isDefault}
++                        aria-pressed={service.isDefault}
++                        aria-label={`${service.name}, type ${service.keyword}. ${status(service)}`}
++                        onclick={() => choose(service.keyword)}
++                    >
++                        <div class="ai-layout">
++                            <div class="ai-icon" aria-hidden="true">
++                                <span
++                                    class="ai-logo"
++                                    class:mono={aiLogoIsMono(service.keyword, mono)}
++                                    style:--logo={`url(${aiLogoUrl(service.keyword, mono)})`}
++                                ></span>
++                            </div>
++                            <div class="ai-text">
++                                <h4>
++                                    {service.name}
++                                    <code>{service.keyword},</code>
++                                </h4>
++                                <p>
++                                    {makers[service.keyword] ?? ""} ·
++                                    <span
++                                        class="ai-status"
++                                        class:signed-in={service.signedIn}
++                                    >{status(service)}</span>
++                                </p>
++                            </div>
++                        </div>
++                    </Button>
++                    <Button
++                        class="ai-action"
++                        aria-label={`${service.signedIn ? "Open your account on" : "Sign in to"} ${service.name}`}
++                        onclick={() => openAiLogin(service.keyword)}
++                    >
++                        {#if service.signedIn}
++                            <IconCheck />
++                            Account
++                        {:else}
++                            <IconExternalLink />
++                            Sign in
++                        {/if}
++                    </Button>
++                </div>
++            {/each}
++
++        </div>
++    </div>
++</div>
++
++<style>
++    .ai-row {
++        display: grid;
++        grid-template-columns: minmax(0, 1fr) 116px;
++        align-items: stretch;
++        gap: 8px;
++        width: 100%;
++
++        & :global(.ai-action) {
++            justify-content: center;
++            height: auto;
++            border-radius: 14px;
++        }
++    }
++
++    .ai-layout {
++        display: grid;
++        grid-template-columns: 32px minmax(0, 1fr);
++        align-items: center;
++        gap: 16px;
++        width: 100%;
++    }
++
++    .ai-icon {
++        display: flex;
++        align-items: center;
++        justify-content: center;
++        width: 32px;
++        height: 32px;
++        border-radius: 8px;
++        background: var(--helium-elevated-10);
++    }
++
++    .ai-logo {
++        width: 20px;
++        height: 20px;
++        background: var(--logo) center / contain no-repeat;
++
++        /* Black and white logos follow the text colour. */
++        &.mono {
++            background: currentColor;
++            mask: var(--logo) center / contain no-repeat;
++        }
++    }
++
++    .ai-text {
++        display: flex;
++        flex-direction: column;
++        gap: 2px;
++        min-width: 0;
++        text-align: left;
++
++        & h4 {
++            display: flex;
++            align-items: baseline;
++            gap: 8px;
++            line-height: 1;
++            margin-bottom: 2px;
++        }
++
++        & code {
++            font-family: inherit;
++            font-size: 13px;
++            font-weight: 400;
++            color: var(--tertiary);
++        }
++    }
++
++    .ai-status.signed-in {
++        color: #16a34a;
++    }
++
++    .logo-style {
++        display: flex;
++        align-items: center;
++        gap: 12px;
++        margin-bottom: 4px;
++        color: var(--secondary);
++    }
++
++    .segmented {
++        display: flex;
++        padding: 3px;
++        border-radius: 10px;
++        background: var(--helium-elevated-10);
++
++        & button {
++            min-height: 0;
++            padding: 6px 12px;
++            border: 0;
++            border-radius: 7px;
++            background: transparent;
++            color: var(--secondary);
++            font: inherit;
++            font-size: 13px;
++            cursor: pointer;
++            transition: background-color 150ms ease-out, color 150ms ease-out;
++
++            &.on {
++                background: var(--bg-surface);
++                color: var(--primary);
++                box-shadow: 0 1px 3px rgba(0, 0, 0, 0.18);
++            }
++
++            &:focus-visible {
++                outline: 2px solid var(--helium-blue);
++                outline-offset: 1px;
++            }
++        }
++    }
++
++    @media (prefers-color-scheme: dark) {
++        .ai-status.signed-in {
++            color: #4ade80;
++        }
++    }
++
++    @media (forced-colors: active) {
++        .ai-logo.mono {
++            background: ButtonText;
++        }
++    }
++</style>
+--- /dev/null
++++ b/components/helium_onboarding/src/pages/Features.svelte
+@@ -0,0 +1,616 @@
++<script lang="ts">
++    // Hydrogen: what Hydrogen adds, as small previews, with its main settings.
++    import { HeliumLogo, Toggle } from "@imput/helium-prism";
++    import { currentPage } from "../lib/onboarding-flow";
++    import {
++        aiLogoIsMono,
++        aiLogoUrl,
++        getHydrogenPrefs,
++        setHydrogenPref,
++        type HydrogenPrefs,
++    } from "../lib/browser";
++
++    import PageHeader from "../components/PageHeader.svelte";
++
++    const visible = $derived($currentPage === "Hydrogen");
++    let prefs = $state<HydrogenPrefs>({});
++
++    $effect(() => {
++        if (visible) getHydrogenPrefs().then(p => prefs = p);
++    });
++
++    const set = (name: string, value: boolean | number) => {
++        prefs[name] = value;
++        setHydrogenPref(name, value);
++    };
++
++    const mono = $derived(!!prefs["hydrogen.home.logos_mono"]);
++    const logo = (keyword: string) => `url(${aiLogoUrl(keyword, mono)})`;
++</script>
++
++<div id="hydrogen-page" class="onboarding-page" class:visible>
++    <div class="scrollable-page">
++        <PageHeader
++            title="What Hydrogen adds"
++            subtitle="A quick look. You can change all of it later in Settings."
++            Icon={HeliumLogo}
++            iconHeight="32px"
++        />
++
++        <div class="page-content">
++            <ul class="bento" class:play={visible}>
++                <li class="tile essentials">
++                    <div class="art" aria-hidden="true">
++                        <div class="tiles">
++                            {#each Array(9) as _}<span></span>{/each}
++                            <span class="grown"></span>
++                        </div>
++                    </div>
++                    <h4>Essentials</h4>
++                    <p>Sites you keep, as tiles. Drag a corner to make one bigger. Each can have its own login.</p>
++                </li>
++
++                <li class="tile command">
++                    <div class="art" aria-hidden="true">
++                        <div class="bar">
++                            <span class="glass"></span>
++                            <span class="typed">claude, what's on today?</span>
++                        </div>
++                        <div class="answer">
++                            <span
++                                class="ai-logo"
++                                class:mono={aiLogoIsMono("claude", mono)}
++                                style:--logo={logo("claude")}
++                            ></span>
++                            Ask Claude
++                            <kbd>Enter</kbd>
++                        </div>
++                    </div>
++                    <h4>Command bar <kbd>Ctrl+T</kbd></h4>
++                    <p>Search, tabs, history and assistants in one box.</p>
++                </li>
++
++                <li class="tile pinned">
++                    <div class="art" aria-hidden="true">
++                        <div class="row"><i></i><b></b><span class="back">↩</span></div>
++                        <div class="row"><i></i><b style="width: 60%"></b></div>
++                        <div class="row"><i></i><b style="width: 45%"></b></div>
++                    </div>
++                    <h4>Pinned list</h4>
++                    <p>Tabs that stay, with a way back to where they started.</p>
++                </li>
++
++                <li class="tile colours">
++                    <div class="art" aria-hidden="true">
++                        <div class="window">
++                            <div class="frame"></div>
++                            <div class="tabs">
++                                <span style="--c: #d95f86"></span>
++                                <span style="--c: #3554e6"></span>
++                                <span style="--c: #ff8e3c"></span>
++                            </div>
++                        </div>
++                    </div>
++                    <h4>Colours that follow</h4>
++                    <p>The window takes each site's colour.</p>
++                </li>
++
++                <li class="tile home">
++                    <div class="art" aria-hidden="true">
++                        <div class="clock">09:41</div>
++                        <div class="chips">
++                            {#each ["claude", "chatgpt", "gemini"] as keyword}
++                                <span
++                                    class="ai-logo"
++                                    class:mono={aiLogoIsMono(keyword, mono)}
++                                    style:--logo={logo(keyword)}
++                                ></span>
++                            {/each}
++                            <!-- Tabler's "settings" icon. -->
++                            <svg class="cog" viewBox="0 0 24 24" fill="none"
++                                stroke="currentColor" stroke-width="2"
++                                stroke-linecap="round" stroke-linejoin="round">
++                                <path d="M10.325 4.317c.426 -1.756 2.924 -1.756 3.35 0a1.724 1.724 0 0 0 2.573 1.066c1.543 -.94 3.31 .826 2.37 2.37a1.724 1.724 0 0 0 1.065 2.572c1.756 .426 1.756 2.924 0 3.35a1.724 1.724 0 0 0 -1.066 2.573c.94 1.543 -.826 3.31 -2.37 2.37a1.724 1.724 0 0 0 -2.572 1.065c-.426 1.756 -2.924 1.756 -3.35 0a1.724 1.724 0 0 0 -2.573 -1.066c-1.543 .94 -3.31 -.826 -2.37 -2.37a1.724 1.724 0 0 0 -1.065 -2.572c-1.756 -.426 -1.756 -2.924 0 -3.35a1.724 1.724 0 0 0 1.066 -2.573c-.94 -1.543 .826 -3.31 2.37 -2.37c1 .608 2.296 .07 2.572 -1.065z" />
++                                <path d="M9 12a3 3 0 1 0 6 0a3 3 0 0 0 -6 0" />
++                            </svg>
++                        </div>
++                    </div>
++                    <div class="home-text">
++                        <h4>Your New Tab page</h4>
++                        <p>Clock, weather, a picture and daily answers from an assistant. The cog in its corner sets them up.</p>
++                    </div>
++                </li>
++            </ul>
++
++            <div class="group">
++                <Toggle
++                    name="Group tabs by site"
++                    desc="Three or more tabs of one site get a group."
++                    checked={!!prefs["hydrogen.tabs.auto_group"]}
++                    onchange={(on) => set("hydrogen.tabs.auto_group", on)}
++                />
++                <Toggle
++                    name="Close tabs unused for a day"
++                    desc="Never Essentials, pinned tabs, or tabs playing sound."
++                    checked={(prefs["hydrogen.tabs.auto_close_hours"] ?? 0) !== 0}
++                    onchange={(on) => set("hydrogen.tabs.auto_close_hours", on ? 24 : 0)}
++                />
++                <Toggle
++                    name="Send questions right away"
++                    desc={'After "claude, …" opens the assistant, Hydrogen presses Enter.'}
++                    checked={!!prefs["hydrogen.ai.auto_send"]}
++                    onchange={(on) => set("hydrogen.ai.auto_send", on)}
++                />
++                <label class="tint">
++                    <span>
++                        <h4>Colour the browser after the page</h4>
++                        <p>From off to strong.</p>
++                    </span>
++                    <input
++                        type="range"
++                        min="0"
++                        max="100"
++                        step="10"
++                        aria-label="Colour the browser after the page"
++                        value={prefs["hydrogen.theme.tint_amount"] ?? 40}
++                        onchange={(e) => set("hydrogen.theme.tint_amount",
++                            +(e.currentTarget as HTMLInputElement).value)}
++                    />
++                </label>
++            </div>
++        </div>
++    </div>
++</div>
++
++<style>
++    /* A grid of previews, one per feature. */
++    .bento {
++        --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
++
++        display: grid;
++        grid-template-columns: repeat(3, minmax(0, 1fr));
++        grid-template-areas:
++            "essentials command command"
++            "essentials pinned colours"
++            "home home home";
++        gap: 10px;
++        width: 100%;
++        margin: 0;
++        padding: 0;
++        list-style: none;
++        text-align: left;
++    }
++
++    .tile {
++        display: flex;
++        flex-direction: column;
++        gap: 4px;
++        padding: 14px;
++        border-radius: 18px;
++        background: var(--helium-elevated-10);
++        opacity: 0;
++        translate: 0 12px;
++
++        & h4 {
++            display: flex;
++            align-items: center;
++            gap: 8px;
++            font-size: 15px;
++            font-weight: 600;
++            letter-spacing: -0.01em;
++        }
++
++        & p {
++            font-size: 13px;
++            line-height: 1.35;
++            color: var(--secondary);
++            text-wrap: pretty;
++        }
++    }
++
++    /* The tiles come in one after the other as the page shows. */
++    .play .tile {
++        animation: tile-in 500ms var(--ease) forwards;
++    }
++
++    .play .tile:nth-child(2) { animation-delay: 60ms; }
++    .play .tile:nth-child(3) { animation-delay: 120ms; }
++    .play .tile:nth-child(4) { animation-delay: 180ms; }
++    .play .tile:nth-child(5) { animation-delay: 240ms; }
++
++    @keyframes tile-in {
++        to {
++            opacity: 1;
++            translate: 0 0;
++        }
++    }
++
++    .art {
++        position: relative;
++        display: flex;
++        flex-direction: column;
++        justify-content: center;
++        gap: 6px;
++        min-height: 64px;
++        margin-bottom: 8px;
++    }
++
++    kbd {
++        padding: 1px 6px;
++        border-radius: 5px;
++        background: var(--helium-elevated-10);
++        font: inherit;
++        font-size: 11px;
++        font-weight: 500;
++        color: var(--secondary);
++    }
++
++    .ai-logo {
++        flex-shrink: 0;
++        width: 16px;
++        height: 16px;
++        background: var(--logo) center / contain no-repeat;
++
++        &.mono {
++            background: currentColor;
++            mask: var(--logo) center / contain no-repeat;
++        }
++    }
++
++    /* Essentials: a tile grows from one cell to four. */
++    .essentials {
++        grid-area: essentials;
++
++        & .art {
++            flex: 1;
++        }
++    }
++
++    .tiles {
++        --cell: 34px;
++
++        position: relative;
++        display: grid;
++        grid-template-columns: repeat(3, var(--cell));
++        gap: 6px;
++        margin: 4px auto 0;
++
++        & span {
++            height: var(--cell);
++            border-radius: 8px;
++            background: var(--helium-elevated-10);
++        }
++
++        & .grown {
++            position: absolute;
++            top: 0;
++            left: 0;
++            width: calc(var(--cell) * 2 + 6px);
++            height: calc(var(--cell) * 2 + 6px);
++            border-radius: 10px;
++            background: linear-gradient(135deg, #3554e6, #d95f86 60%, #ff8e3c);
++            box-shadow: 0 6px 18px rgba(53, 84, 230, 0.35);
++            transform-origin: top left;
++            scale: 0.47;
++        }
++    }
++
++    .play .grown {
++        animation: grow 700ms var(--ease) 450ms forwards;
++    }
++
++    @keyframes grow {
++        to {
++            scale: 1;
++        }
++    }
++
++    /* Command bar: a question is typed in. */
++    .command {
++        grid-area: command;
++    }
++
++    .bar,
++    .answer {
++        display: flex;
++        align-items: center;
++        gap: 8px;
++        padding: 0 12px;
++        border-radius: 10px;
++        font-size: 13px;
++    }
++
++    .bar {
++        height: 34px;
++        background: var(--bg-surface);
++        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18);
++        color: var(--primary);
++    }
++
++    .glass {
++        flex-shrink: 0;
++        width: 10px;
++        height: 10px;
++        border: 2px solid var(--tertiary);
++        border-radius: 50%;
++    }
++
++    .typed {
++        overflow: hidden;
++        white-space: nowrap;
++        border-right: 1.5px solid var(--helium-blue);
++        width: 0;
++    }
++
++    .play .typed {
++        /* 24 characters. */
++        animation:
++            type 1.1s steps(24, end) 500ms forwards,
++            caret 0.8s step-end 1.6s 3 forwards;
++    }
++
++    @keyframes type {
++        to {
++            width: 24ch;
++        }
++    }
++
++    @keyframes caret {
++        50% {
++            border-color: transparent;
++        }
++        to {
++            border-color: transparent;
++        }
++    }
++
++    .answer {
++        height: 28px;
++        background: color-mix(in srgb, var(--helium-blue) 14%, transparent);
++        color: var(--primary);
++        opacity: 0;
++    }
++
++    .answer kbd {
++        margin-left: auto;
++    }
++
++    .play .answer {
++        animation: tile-in 300ms var(--ease) 1.6s forwards;
++    }
++
++    /* Pinned list. */
++    .pinned {
++        grid-area: pinned;
++    }
++
++    .row {
++        display: flex;
++        align-items: center;
++        gap: 6px;
++        height: 16px;
++
++        & i {
++            flex-shrink: 0;
++            width: 12px;
++            height: 12px;
++            border-radius: 4px;
++            background: var(--helium-elevated-30, var(--helium-elevated-10));
++        }
++
++        & b {
++            width: 70%;
++            height: 6px;
++            border-radius: 3px;
++            background: var(--helium-elevated-10);
++        }
++
++        & .back {
++            margin-left: auto;
++            padding: 0 5px;
++            border-radius: 6px;
++            background: color-mix(in srgb, var(--helium-blue) 18%, transparent);
++            color: var(--helium-blue);
++            font-size: 11px;
++            line-height: 16px;
++        }
++    }
++
++    /* Colours: the frame and tabs take the site's colour. */
++    .colours {
++        grid-area: colours;
++    }
++
++    .window {
++        overflow: hidden;
++        height: 56px;
++        border-radius: 10px;
++        background: var(--bg-surface);
++        box-shadow: inset 0 0 0 1px var(--helium-elevated-10);
++    }
++
++    .frame {
++        height: 14px;
++        background: var(--helium-elevated-10);
++        transition: background-color 600ms var(--ease);
++    }
++
++    .play .frame {
++        background: color-mix(in srgb, #d95f86 45%, transparent);
++        transition-delay: 600ms;
++    }
++
++    .tabs {
++        display: flex;
++        gap: 4px;
++        padding: 6px;
++
++        & span {
++            flex: 1;
++            height: 10px;
++            border-radius: 4px;
++            background: color-mix(in srgb, var(--c) 30%, transparent);
++        }
++
++        & span:first-child {
++            background: color-mix(in srgb, var(--c) 60%, transparent);
++            box-shadow: 0 0 0 1px var(--c);
++        }
++    }
++
++    /* New Tab page. */
++    .home {
++        grid-area: home;
++        flex-direction: row;
++        align-items: center;
++        gap: 18px;
++
++        & .art {
++            flex-shrink: 0;
++            align-items: center;
++            margin: 0;
++            padding: 0 8px;
++        }
++    }
++
++    .home-text {
++        display: flex;
++        flex-direction: column;
++        gap: 4px;
++    }
++
++    .clock {
++        font-size: 30px;
++        font-weight: 600;
++        font-variant-numeric: tabular-nums;
++        letter-spacing: -0.03em;
++        line-height: 1;
++    }
++
++    .chips {
++        display: flex;
++        align-items: center;
++        gap: 6px;
++
++        & .ai-logo {
++            width: 14px;
++            height: 14px;
++        }
++    }
++
++    .cog {
++        width: 16px;
++        height: 16px;
++        margin-left: 4px;
++        color: var(--secondary);
++    }
++
++    /* The settings, as one grouped list. */
++    .group {
++        display: flex;
++        flex-direction: column;
++        width: 100%;
++        overflow: hidden;
++        border-radius: 18px;
++        background: var(--helium-elevated-10);
++        text-align: left;
++
++        & > :global(*) {
++            border-radius: 0;
++            background: transparent;
++        }
++
++        & > :global(* + *) {
++            box-shadow: inset 0 1px 0 var(--helium-elevated-10);
++        }
++
++        & :global(.toggle-button) {
++            padding: 12px 16px;
++            background: transparent;
++        }
++
++        & :global(.toggle-button p),
++        & p {
++            font-size: 13px;
++            color: var(--secondary);
++        }
++
++        & :global(.toggle-button h4),
++        & h4 {
++            font-size: 15px;
++        }
++    }
++
++    .tint {
++        display: flex;
++        align-items: center;
++        justify-content: space-between;
++        gap: 16px;
++        padding: 12px 16px;
++
++        & span {
++            display: flex;
++            flex-direction: column;
++            gap: 4px;
++        }
++
++        & input {
++            flex-shrink: 0;
++            width: 160px;
++            accent-color: var(--helium-blue);
++        }
++    }
++
++    @media (max-width: 600px) {
++        .bento {
++            grid-template-columns: repeat(2, minmax(0, 1fr));
++            grid-template-areas:
++                "command command"
++                "essentials pinned"
++                "essentials colours"
++                "home home";
++        }
++
++        .home {
++            flex-direction: column;
++            align-items: flex-start;
++        }
++    }
++
++    /* Everything shows in place, without moving. */
++    @media (prefers-reduced-motion: reduce) {
++        .tile,
++        .answer {
++            translate: none;
++        }
++
++        .play .tile,
++        .play .answer {
++            animation: fade 200ms forwards;
++        }
++
++        .play .grown,
++        .play .typed {
++            animation: none;
++        }
++
++        .grown {
++            scale: 1;
++        }
++
++        .typed {
++            width: 24ch;
++            border-color: transparent;
++        }
++
++        .frame {
++            transition: none;
++        }
++    }
++
++    @keyframes fade {
++        to {
++            opacity: 1;
++        }
++    }
++</style>
+--- a/components/helium_onboarding/src/pages/index.ts
++++ b/components/helium_onboarding/src/pages/index.ts
+@@ -1,6 +1,8 @@
+ export { default as Welcome } from "./Welcome.svelte";
+ export { default as HeliumServices } from "./HeliumServices.svelte";
+ export { default as SearchEngine } from "./SearchEngine.svelte";
++export { default as AiService } from "./AiService.svelte";
++export { default as Hydrogen } from "./Features.svelte";
+ export { default as DataImport } from "./DataImport.svelte";
+ export { default as PasswordManager } from "./PasswordManager.svelte";
+ export { default as DefaultBrowser } from "./DefaultBrowser.svelte";
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -244,6 +244,26 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kNumber;
+   (*s_allowlist)[::hydrogen::kTintAmountPref] =
+       settings_api::PrefType::kNumber;
++  (*s_allowlist)[::hydrogen::kAiAutoSendPref] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::hydrogen::kAiDefaultPref] = settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kHomeFontPref] = settings_api::PrefType::kNumber;
++  (*s_allowlist)[::hydrogen::kHomeMessagePref] =
++      settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kHomeShortcutsPref] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::hydrogen::kHomeWeatherPref] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::hydrogen::kHomeWeatherPlacePref] =
++      settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kHomeBackgroundPref] =
++      settings_api::PrefType::kNumber;
++  (*s_allowlist)[::hydrogen::kHomeBackgroundImagePref] =
++      settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kHomeSummariesPref] =
++      settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kHomeLogosMonoPref] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kPalettePref] = settings_api::PrefType::kNumber;
+   (*s_allowlist)[::hydrogen::kCustomColorsPref] =
+       settings_api::PrefType::kString;
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -128,6 +128,100 @@ export function getHtml(this: SettingsAp
+           .menuOptions="${this.hydrogenAiDestinationOptions_}">
+       </settings-dropdown-menu>
+     </div>
++    <settings-toggle-button
++        pref-key="hydrogen.ai.auto_send"
++        label="Send questions to the assistant right away"
++        sub-label="Once its page opens with your question, Hydrogen presses Enter">
++    </settings-toggle-button>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Assistant offered first
++        <div class="secondary">On the New Tab page</div>
++      </div>
++      <settings-dropdown-menu id="hydrogenAiDefault"
++          label="Assistant offered first" pref-key="hydrogen.ai.default"
++          .menuOptions="${this.hydrogenAiDefaultOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row hr" id="hydrogenHomeScreen">
++      <div class="flex cr-padded-text">
++        <strong>Home screen</strong>
++        <div class="secondary">The New Tab page</div>
++      </div>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">Font</div>
++      <settings-dropdown-menu id="hydrogenHomeFont" label="Home screen font"
++          pref-key="hydrogen.home.font"
++          .menuOptions="${this.hydrogenFontOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text">
++        <label for="hydrogenHomeMessage">Message</label>
++        <div class="secondary">
++          Shown in place of the greeting. Leave empty for "Good morning".
++        </div>
++      </div>
++      <input id="hydrogenHomeMessage" data-pref="hydrogen.home.message"
++          maxlength="80" style="width: 240px"
++          .value="${this.hydrogenHomeMessagePref_?.value ?? ''}"
++          @change="${this.onHydrogenTextChange_}">
++    </div>
++    <settings-toggle-button pref-key="hydrogen.home.shortcuts"
++        label="Shortcuts">
++    </settings-toggle-button>
++    <settings-toggle-button pref-key="hydrogen.home.logos_mono"
++        label="Assistant logos in black and white"
++        sub-label="Under the search box and in the setup. Off shows their colours.">
++    </settings-toggle-button>
++    <settings-toggle-button pref-key="hydrogen.home.weather" label="Weather"
++        sub-label="From Open-Meteo, which is sent the place below">
++    </settings-toggle-button>
++    <div class="cr-row" ?hidden="${!this.hydrogenHomeWeatherPref_?.value}">
++      <div class="flex cr-padded-text">
++        <label for="hydrogenHomePlace">Place</label>
++      </div>
++      <input id="hydrogenHomePlace" data-pref="hydrogen.home.weather_place"
++          placeholder="A town or city" style="width: 240px"
++          .value="${this.hydrogenHomePlacePref_?.value ?? ''}"
++          @change="${this.onHydrogenTextChange_}">
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">Background</div>
++      <settings-dropdown-menu id="hydrogenHomeBackground"
++          label="Home screen background"
++          pref-key="hydrogen.home.background"
++          .menuOptions="${this.hydrogenBackgroundOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row"
++        ?hidden="${this.hydrogenHomeBackgroundPref_?.value !== 2}">
++      <div class="flex cr-padded-text">Picture</div>
++      <cr-button id="hydrogenHomePicture"
++          @click="${this.onHydrogenPictureClick_}">
++        Choose a picture…
++      </cr-button>
++      <input type="file" id="hydrogenHomePictureFile" accept="image/*" hidden
++          @change="${this.onHydrogenPictureChange_}">
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text">
++        <label for="hydrogenSummaries">Daily answers from an assistant</label>
++        <div class="secondary">
++          One per line: a time and a question, such as
++          "08:00 claude, summarise today's tech news". At that time, or when
++          Hydrogen next runs, it asks in a background tab and shows the answer
++          on the home screen.
++        </div>
++      </div>
++    </div>
++    <div class="cr-row">
++      <textarea id="hydrogenSummaries" data-pref="hydrogen.home.summaries"
++          rows="4" style="width: 100%; box-sizing: border-box; font: inherit"
++          .value="${this.hydrogenHomeSummariesPref_?.value ?? ''}"
++          @change="${this.onHydrogenTextChange_}"></textarea>
++    </div>
+     <settings-toggle-button class="hr" elide-label
+         ?hidden="${!this.pageVisibility_.homeButton}"
+         pref-key="browser.show_home_button" label="$i18n{showHomeButton}"
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -216,6 +216,14 @@ export class SettingsAppearancePageEleme
+       showHoverCardImagesOption_: {type: Boolean},
+       showManagedThemeDialog_: {type: Boolean},
+       hydrogenTintTicks_: {type: Array},
++      hydrogenAiDefaultOptions_: {type: Array},
++      hydrogenFontOptions_: {type: Array},
++      hydrogenBackgroundOptions_: {type: Array},
++      hydrogenHomeMessagePref_: {type: Object},
++      hydrogenHomeWeatherPref_: {type: Object},
++      hydrogenHomePlacePref_: {type: Object},
++      hydrogenHomeBackgroundPref_: {type: Object},
++      hydrogenHomeSummariesPref_: {type: Object},
+       hydrogenPaletteOptions_: {type: Array},
+       hydrogenPalettePref_: {type: Object},
+       hydrogenColorsPref_: {type: Object},
+@@ -303,6 +311,41 @@ export class SettingsAppearancePageEleme
+     {value: 24, name: loadTimeData.getString('veryLarge')},
+   ];
+ 
++  protected accessor hydrogenAiDefaultOptions_: DropdownMenuOptionList = [
++    {value: 'claude', name: 'Claude'},
++    {value: 'chatgpt', name: 'ChatGPT'},
++    {value: 'gemini', name: 'Gemini'},
++    {value: 'perplexity', name: 'Perplexity'},
++    {value: 'copilot', name: 'Copilot'},
++    {value: 'grok', name: 'Grok'},
++    {value: 'mistral', name: 'Le Chat'},
++    {value: 'deepseek', name: 'DeepSeek'},
++  ];
++
++  protected accessor hydrogenFontOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'System'},
++    {value: 1, name: 'Serif'},
++    {value: 2, name: 'Monospace'},
++    {value: 3, name: 'Light'},
++  ];
++
++  protected accessor hydrogenBackgroundOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'Hydrogen colours'},
++    {value: 1, name: 'Plain'},
++    {value: 2, name: 'A picture'},
++  ];
++
++  protected accessor hydrogenHomeMessagePref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeWeatherPref_: PrefObject<boolean>|undefined =
++      undefined;
++  protected accessor hydrogenHomePlacePref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeBackgroundPref_: PrefObject<number>|
++      undefined = undefined;
++  protected accessor hydrogenHomeSummariesPref_: PrefObject<string>|undefined =
++      undefined;
++
+   // 0 to 100, in steps of 10.
+   protected accessor hydrogenTintTicks_: number[] =
+       Array.from({length: 11}, (_, i) => i * 10);
+@@ -411,6 +454,11 @@ export class SettingsAppearancePageEleme
+       'extensions.theme.id': 'themeIdPref_',
+       'hydrogen.theme.colors': 'hydrogenColorsPref_',
+       'hydrogen.theme.palette': 'hydrogenPalettePref_',
++      'hydrogen.home.message': 'hydrogenHomeMessagePref_',
++      'hydrogen.home.weather': 'hydrogenHomeWeatherPref_',
++      'hydrogen.home.weather_place': 'hydrogenHomePlacePref_',
++      'hydrogen.home.background': 'hydrogenHomeBackgroundPref_',
++      'hydrogen.home.summaries': 'hydrogenHomeSummariesPref_',
+       // <if expr="is_linux">
+       'extensions.theme.system_theme': 'themeSystemThemePref_',
+       // </if>
+@@ -577,6 +625,37 @@ export class SettingsAppearancePageEleme
+     }
+   }
+ 
++  // Hydrogen: the home screen's text fields, saved as they are left.
++  protected onHydrogenTextChange_(e: Event) {
++    const field = e.target as HTMLInputElement | HTMLTextAreaElement;
++    PrefService.getInstance().setPrefValue(
++        field.dataset['pref']!, field.value.trim());
++  }
++
++  protected onHydrogenPictureClick_() {
++    this.shadowRoot.querySelector<HTMLInputElement>(
++        '#hydrogenHomePictureFile')!.click();
++  }
++
++  // Stored scaled to at most 1920 pixels wide, as a JPEG data: URL.
++  protected async onHydrogenPictureChange_(e: Event) {
++    const input = e.target as HTMLInputElement;
++    const file = input.files?.[0];
++    input.value = '';
++    const bitmap = file ? await createImageBitmap(file).catch(() => null) : null;
++    if (!bitmap) {
++      return;
++    }
++    const scale = Math.min(1, 1920 / bitmap.width);
++    const canvas = document.createElement('canvas');
++    canvas.width = Math.round(bitmap.width * scale);
++    canvas.height = Math.round(bitmap.height * scale);
++    canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width,
++                                       canvas.height);
++    PrefService.getInstance().setPrefValue(
++        'hydrogen.home.background_image', canvas.toDataURL('image/jpeg', 0.85));
++  }
++
+   protected onThemeClick_() {
+     this.appearanceBrowserProxy_.openCustomizeChrome();
+   }
+--- a/chrome/browser/ui/webui/new_tab_page/BUILD.gn
++++ b/chrome/browser/ui/webui/new_tab_page/BUILD.gn
+@@ -83,6 +83,8 @@ source_set("impl") {
+     "//build:branding_buildflags",
+     "//chrome/app:branded_strings",
+     "//chrome/app:generated_resources_grit",
++    "//chrome/browser/hydrogen:ai_services",
++    "//chrome/browser/hydrogen:prefs",
+     "//chrome/browser/hydrogen:window_features",
+     "//chrome/app/theme:theme_resources",
+     "//chrome/browser:browser_features",
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
+@@ -211,8 +211,11 @@ interface PageHandler {
+   IncrementComposeButtonShownCount();
+   // Opens Customize Chrome if eligibility conditions are met.
+   MaybeTriggerAutomaticCustomizeChromePromo();
+-  // Hydrogen: opens the command bar over the page's search box.
+-  OpenCommandBar();
++  // Hydrogen: opens the command bar over the page's search box, with `text`
++  // typed in.
++  OpenCommandBar(string text);
++  // Hydrogen: opens Settings > Appearance, where the home screen is set up.
++  OpenHomeSettings();
+ 
+   // ======= METRICS =======
+   // Logs that the One Google Bar was added to the DOM / loaded in an iframe at
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
+@@ -57,6 +57,8 @@
+ #include "chrome/browser/themes/theme_properties.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/chrome_pages.h"
++#include "chrome/common/webui_url_constants.h"
+ #include "chrome/browser/ui/color/chrome_color_id.h"
+ #include "chrome/browser/ui/hats/hats_service.h"
+ #include "chrome/browser/ui/hats/hats_service_factory.h"
+@@ -899,8 +901,13 @@ void NewTabPageHandler::UpdateFooterVisi
+ #endif  // !BUILDFLAG(IS_ANDROID)
+ }
+ 
+-void NewTabPageHandler::OpenCommandBar() {
+-  hydrogen::ShowCommandBarForNewTabPage(web_contents_);
++void NewTabPageHandler::OpenCommandBar(const std::string& text) {
++  hydrogen::ShowCommandBarForNewTabPage(web_contents_,
++                                        base::UTF8ToUTF16(text));
++}
++
++void NewTabPageHandler::OpenHomeSettings() {
++  chrome::ShowSettingsSubPageForProfile(profile_, chrome::kAppearanceSubPage);
+ }
+ 
+ void NewTabPageHandler::OnAppRendered(double time) {
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
+@@ -134,7 +134,8 @@ class NewTabPageHandler
+                           bool is_user_action) override;
+   void UpdateDisabledModules() override;
+   void UpdateFooterVisibility() override;
+-  void OpenCommandBar() override;
++  void OpenCommandBar(const std::string& text) override;
++  void OpenHomeSettings() override;
+   void OnModulesLoadedWithData(
+       const std::vector<std::string>& module_ids) override;
+   void OnModuleUsed(const std::string& module_id) override;
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
+@@ -26,7 +26,13 @@
+ #include "base/values.h"
+ #include "build/branding_buildflags.h"
+ #include "chrome/browser/autocomplete/aim_eligibility_service_factory.h"
++#include "base/json/json_writer.h"
++#include "base/strings/string_split.h"
++#include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/browser_features.h"
++#include "chrome/browser/hydrogen/ai_prompt.h"
++#include "chrome/browser/hydrogen/ai_services.h"
++#include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/buildflags.h"
+ #include "chrome/browser/contextual_search/contextual_search_service_factory.h"
+@@ -268,6 +274,57 @@ bool IsThreadsRailEnabled(bool aim_eligi
+ }  // namespace
+ 
+ // static
++namespace {
++
++// Hydrogen: the home screen's settings, assistants and daily answers. The page
++// reads them as it loads.
++void AddHydrogenHomeData(Profile& profile, base::DictValue& dict) {
++  const PrefService* const prefs = profile.GetPrefs();
++  dict.Set("hydrogenFont", prefs->GetInteger(hydrogen::kHomeFontPref));
++  dict.Set("hydrogenMessage", prefs->GetString(hydrogen::kHomeMessagePref));
++  dict.Set("hydrogenWeatherPlace",
++           prefs->GetBoolean(hydrogen::kHomeWeatherPref)
++               ? prefs->GetString(hydrogen::kHomeWeatherPlacePref)
++               : std::string());
++  dict.Set("hydrogenBackground",
++           prefs->GetInteger(hydrogen::kHomeBackgroundPref));
++  dict.Set("hydrogenBackgroundImage",
++           prefs->GetString(hydrogen::kHomeBackgroundImagePref));
++  dict.Set("hydrogenLogosMono", prefs->GetBoolean(hydrogen::kHomeLogosMonoPref));
++
++  std::string json;
++  base::JSONWriter::Write(
++      base::Value(hydrogen::AiServicesForNewTabPage(profile)), &json);
++  dict.Set("hydrogenAssistants", json);
++
++  // [{question, keyword, time, text, url, pending}], in the order written.
++  base::ListValue summaries;
++  const base::DictValue& results =
++      prefs->GetDict(hydrogen::kHomeSummaryResultsPref);
++  for (const std::string& line :
++       base::SplitString(prefs->GetString(hydrogen::kHomeSummariesPref), "\n",
++                         base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++    const std::u16string text = base::UTF8ToUTF16(line);
++    const std::optional<hydrogen::SummaryLine> summary =
++        hydrogen::ParseSummaryLine(text);
++    if (!summary) {
++      continue;
++    }
++    base::DictValue entry;
++    entry.Set("question", std::u16string(summary->question.prompt));
++    entry.Set("keyword", std::u16string(summary->question.keyword));
++    if (const base::DictValue* const result = results.FindDict(line)) {
++      entry.Merge(result->Clone());
++    }
++    summaries.Append(std::move(entry));
++  }
++  json.clear();
++  base::JSONWriter::Write(base::Value(std::move(summaries)), &json);
++  dict.Set("hydrogenSummaries", json);
++}
++
++}  // namespace
++
+ base::DictValue NewTabPageUI::GetLoadTimeData(
+     Profile* profile,
+     bool session_allows_drag_and_drop) {
+@@ -364,7 +421,9 @@ base::DictValue NewTabPageUI::GetLoadTim
+   dict.Set("oneGoogleBarEnabled",
+            base::FeatureList::IsEnabled(ntp_features::kNtpOneGoogleBar));
+   dict.Set("shortcutsEnabled",
+-           base::FeatureList::IsEnabled(ntp_features::kNtpShortcuts));
++           base::FeatureList::IsEnabled(ntp_features::kNtpShortcuts) &&
++               profile->GetPrefs()->GetBoolean(hydrogen::kHomeShortcutsPref));
++  AddHydrogenHomeData(*profile, dict);
+   dict.Set("logoEnabled", base::FeatureList::IsEnabled(ntp_features::kNtpLogo));
+   dict.Set("animatedDoodlesEnabled",
+            base::FeatureList::IsEnabled(ntp_features::kNtpAnimatedDoodles));
+@@ -986,6 +1045,11 @@ content::WebUIDataSource* CreateAndAddNe
+   source->OverrideContentSecurityPolicy(
+       network::mojom::CSPDirectiveName::MediaSrc,
+       "media-src blob: data: 'self';");
++  // Hydrogen: the weather, which the page asks Open-Meteo for when it is on.
++  source->OverrideContentSecurityPolicy(
++      network::mojom::CSPDirectiveName::ConnectSrc,
++      "connect-src chrome://resources chrome://theme 'self' "
++      "https://geocoding-api.open-meteo.com https://api.open-meteo.com;");
+   source->OverrideContentSecurityPolicy(
+       network::mojom::CSPDirectiveName::TrustedTypes,
+       base::StrCat(
+--- a/chrome/browser/ui/webui/onboarding/onboarding_handler.cc
++++ b/chrome/browser/ui/webui/onboarding/onboarding_handler.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/webui/onboarding/onboarding_handler.h"
+ 
++#include <algorithm>
++
+ #include "base/functional/bind.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+@@ -11,6 +13,9 @@
+ #include "build/build_config.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/extensions/webstore_install_with_prompt.h"
++#include "chrome/browser/hydrogen/ai_keywords.h"
++#include "chrome/browser/hydrogen/ai_services.h"
++#include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_attributes_storage.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+@@ -30,6 +35,16 @@
+ #include "base/mac/mac_util.h"
+ #endif
+ 
++namespace {
++
++// Hydrogen: the settings the setup offers.
++constexpr const char* kSetupHydrogenPrefs[] = {
++    hydrogen::kAutoGroupPref, hydrogen::kAutoCloseHoursPref,
++    hydrogen::kTintAmountPref, hydrogen::kAiAutoSendPref,
++    hydrogen::kHomeLogosMonoPref};
++
++}  // namespace
++
+ OnboardingMessageHandler::OnboardingMessageHandler(
+     content::BrowserContext* browser_context)
+     : browser_context_(browser_context),
+@@ -122,6 +137,26 @@ void OnboardingMessageHandler::RegisterM
+       "installExtension",
+       base::BindRepeating(&OnboardingMessageHandler::HandleInstallExtension,
+                           base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "getAiServices",
++      base::BindRepeating(&OnboardingMessageHandler::HandleGetAiServices,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "openAiLogin",
++      base::BindRepeating(&OnboardingMessageHandler::HandleOpenAiLogin,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "setDefaultAi",
++      base::BindRepeating(&OnboardingMessageHandler::HandleSetDefaultAi,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "getHydrogenPrefs",
++      base::BindRepeating(&OnboardingMessageHandler::HandleGetHydrogenPrefs,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "setHydrogenPref",
++      base::BindRepeating(&OnboardingMessageHandler::HandleSetHydrogenPref,
++                          base::Unretained(this)));
+ #if BUILDFLAG(IS_MAC)
+   web_ui()->RegisterMessageCallback(
+       "openFilesAndFoldersSettings",
+@@ -299,3 +334,76 @@ void OnboardingMessageHandler::HandleOpe
+       base::mac::SystemSettingsPane::kPrivacySecurity_FilesAndFolders);
+ }
+ #endif
++
++// Answers [{keyword, name, signedIn, isDefault}], with signedIn missing where
++// the browser can't tell.
++void OnboardingMessageHandler::HandleGetAiServices(
++    const base::ListValue& args) {
++  CHECK_EQ(1U, args.size());
++  hydrogen::GetAiLoginStatus(
++      *profile_,
++      base::BindOnce(
++          [](base::WeakPtr<OnboardingMessageHandler> self,
++             std::string callback_id, base::DictValue status) {
++            if (!self) {
++              return;
++            }
++            const std::string& chosen =
++                self->pref_service_->GetString(hydrogen::kAiDefaultPref);
++            base::ListValue services;
++            for (const hydrogen::AiService& service : hydrogen::AiServices()) {
++              const std::string keyword = base::UTF16ToUTF8(service.keyword);
++              base::DictValue entry;
++              entry.Set("keyword", keyword);
++              entry.Set("name", service.name);
++              entry.Set("isDefault", keyword == chosen);
++              if (std::optional<bool> in = status.FindBool(keyword)) {
++                entry.Set("signedIn", *in);
++              }
++              services.Append(std::move(entry));
++            }
++            self->AllowJavascript();
++            self->ResolveJavascriptCallback(base::Value(callback_id),
++                                            base::Value(std::move(services)));
++          },
++          weak_ptr_factory_.GetWeakPtr(), args[0].GetString()));
++}
++
++void OnboardingMessageHandler::HandleOpenAiLogin(const base::ListValue& args) {
++  if (args.size() == 1 && args[0].is_string()) {
++    hydrogen::OpenAiLogin(*profile_, base::UTF8ToUTF16(args[0].GetString()));
++  }
++}
++
++void OnboardingMessageHandler::HandleSetDefaultAi(const base::ListValue& args) {
++  if (args.size() == 1 && args[0].is_string() &&
++      hydrogen::FindAiService(base::UTF8ToUTF16(args[0].GetString()))) {
++    pref_service_->SetString(hydrogen::kAiDefaultPref, args[0].GetString());
++  }
++}
++
++void OnboardingMessageHandler::HandleGetHydrogenPrefs(
++    const base::ListValue& args) {
++  CHECK_EQ(1U, args.size());
++  base::DictValue values;
++  for (const char* name : kSetupHydrogenPrefs) {
++    values.Set(name, pref_service_->GetValue(name).Clone());
++  }
++  AllowJavascript();
++  ResolveJavascriptCallback(args[0], base::Value(std::move(values)));
++}
++
++void OnboardingMessageHandler::HandleSetHydrogenPref(
++    const base::ListValue& args) {
++  if (args.size() != 2 || !args[0].is_string()) {
++    return;
++  }
++  const std::string& name = args[0].GetString();
++  const PrefService::Preference* const pref =
++      std::ranges::contains(kSetupHydrogenPrefs, name)
++          ? pref_service_->FindPreference(name)
++          : nullptr;
++  if (pref && pref->GetType() == args[1].type()) {
++    pref_service_->Set(name, args[1].Clone());
++  }
++}
+--- a/chrome/browser/ui/webui/onboarding/onboarding_handler.h
++++ b/chrome/browser/ui/webui/onboarding/onboarding_handler.h
+@@ -43,6 +43,12 @@ class OnboardingMessageHandler : public
+   void HandleSetProfileName(const base::ListValue& args);
+   void HandleGetExtensions(const base::ListValue& args);
+   void HandleInstallExtension(const base::ListValue& args);
++  // Hydrogen: the AI assistants page and the Hydrogen settings of the setup.
++  void HandleGetAiServices(const base::ListValue& args);
++  void HandleOpenAiLogin(const base::ListValue& args);
++  void HandleSetDefaultAi(const base::ListValue& args);
++  void HandleGetHydrogenPrefs(const base::ListValue& args);
++  void HandleSetHydrogenPref(const base::ListValue& args);
+ #if BUILDFLAG(IS_MAC)
+   void HandleOpenFilesAndFoldersSettings(const base::ListValue& args);
+ #endif
+--- /dev/null
++++ b/components/helium_onboarding/src/icons/tabler/IconSparkles.svelte
+@@ -0,0 +1 @@
++<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 18a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm0 -12a2 2 0 0 1 2 2a2 2 0 0 1 2 -2a2 2 0 0 1 -2 -2a2 2 0 0 1 -2 2zm-7 12a6 6 0 0 1 6 -6a6 6 0 0 1 -6 -6a6 6 0 0 1 -6 6a6 6 0 0 1 6 6z"/></svg>
+--- /dev/null
++++ b/components/helium_onboarding/src/lib/browser/ai.ts
+@@ -0,0 +1,38 @@
++// Hydrogen: the AI assistants and the Hydrogen settings of the setup.
++import * as cr from "../cr";
++
++export type AiService = {
++    keyword: string,
++    name: string,
++    isDefault: boolean,
++    // Missing where the browser can't tell.
++    signedIn?: boolean,
++};
++
++// The assistant's logo, shipped in chrome://resources. ChatGPT and Grok have
++// only a black-and-white one.
++export const aiLogoIsMono = (keyword: string, mono: boolean) =>
++    mono || keyword === "chatgpt" || keyword === "grok";
++
++export const aiLogoUrl = (keyword: string, mono: boolean) =>
++    (import.meta.env.DEV ? "/hydrogen-ai/" : "chrome://resources/images/hydrogen/ai/")
++    + (aiLogoIsMono(keyword, mono) ? `${keyword}_mono` : keyword) + ".svg";
++
++export const getAiServices = () =>
++    cr.sendWithPromise<AiService[]>("getAiServices");
++
++// Opens the assistant's sign-in page in a pop-up, which closes once the
++// browser sees the user signed in.
++export const openAiLogin = (keyword: string) =>
++    chrome.send("openAiLogin", [keyword]);
++
++export const setDefaultAi = (keyword: string) =>
++    chrome.send("setDefaultAi", [keyword]);
++
++export type HydrogenPrefs = Record<string, boolean | number>;
++
++export const getHydrogenPrefs = () =>
++    cr.sendWithPromise<HydrogenPrefs>("getHydrogenPrefs");
++
++export const setHydrogenPref = (name: string, value: boolean | number) =>
++    chrome.send("setHydrogenPref", [name, value]);
+--- a/components/helium_onboarding/src/lib/browser/index.ts
++++ b/components/helium_onboarding/src/lib/browser/index.ts
+@@ -6,6 +6,7 @@ export * from "./importer";
+ export * from "./extensions";
+ export * from "./is-default";
+ export * from "./search-engines";
++export * from "./ai";
+ 
+ export { setup } from "./setup";
+ 
+--- a/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
++++ b/chrome/browser/ui/browser_web_contents_delegate/browser_web_contents_delegate.cc
+@@ -956,7 +956,9 @@ bool BrowserWebContentsDelegate::ShouldF
+          url.host() == chrome::kChromeUINewTabHost) ||
+         (virtual_url.SchemeIs(content::kChromeUIScheme) &&
+          virtual_url.host() == chrome::kChromeUINewTabHost)) {
+-      return true;
++      // Hydrogen: the page gives the typing to the command bar instead,
++      // except in incognito, whose page has no bar.
++      return browser_->GetProfile()->IsOffTheRecord();
+     }
+ 
+     if (url.spec() == chrome::kChromeUISplitViewNewTabPageURL) {
+--- a/components/helium_onboarding/src/lib/chrome-send-polyfill.ts
++++ b/components/helium_onboarding/src/lib/chrome-send-polyfill.ts
+@@ -63,6 +63,25 @@ const searchEngines: SearchEnginesInfo =
+ 
+ let currentDefault = 0;
+ 
++const hydrogenAi: { keyword: string, name: string, isDefault: boolean, signedIn?: boolean }[] = [
++    { keyword: 'claude', name: 'Claude', isDefault: true, signedIn: true },
++    { keyword: 'chatgpt', name: 'ChatGPT', isDefault: false, signedIn: false },
++    { keyword: 'copilot', name: 'Copilot', isDefault: false },
++    { keyword: 'gemini', name: 'Gemini', isDefault: false, signedIn: true },
++    { keyword: 'perplexity', name: 'Perplexity', isDefault: false, signedIn: false },
++    { keyword: 'grok', name: 'Grok', isDefault: false, signedIn: false },
++    { keyword: 'mistral', name: 'Le Chat', isDefault: false },
++    { keyword: 'deepseek', name: 'DeepSeek', isDefault: false },
++];
++
++const hydrogenPrefs: Record<string, boolean | number> = {
++    'hydrogen.tabs.auto_group': true,
++    'hydrogen.tabs.auto_close_hours': 24,
++    'hydrogen.theme.tint_amount': 40,
++    'hydrogen.ai.auto_send': true,
++    'hydrogen.home.logos_mono': false,
++};
++
+ const actualDefaults: [string, number, string, boolean, boolean][] = [
+     ["DuckDuckGo", 6, "duckduckgo.com", true, true],
+     ["Kagi", 7, "kagi.com", false, true],
+@@ -283,6 +302,18 @@ const _send_polyfill = (msg: string, par
+ 
+             cr.webUIResponse(params![0], !err, err || null);
+         }, Math.random() * 1500);
++    // Hydrogen: assistants and settings, for previews outside the browser.
++    } else if (msg === 'getAiServices') {
++        cr.webUIResponse(params![0], true, structuredClone(hydrogenAi));
++    } else if (msg === 'setDefaultAi') {
++        hydrogenAi.forEach(s => s.isDefault = s.keyword === params![0]);
++    } else if (msg === 'openAiLogin') {
++        const service = hydrogenAi.find(s => s.keyword === params![0]);
++        if (service && service.signedIn !== undefined) service.signedIn = true;
++    } else if (msg === 'getHydrogenPrefs') {
++        cr.webUIResponse(params![0], true, structuredClone(hydrogenPrefs));
++    } else if (msg === 'setHydrogenPref') {
++        hydrogenPrefs[params![0]] = params![1];
+     } else if (params?.[0]) {
+         cr.webUIResponse(params[0], false, 'unknown method');
+         alert('unknown method: ' + params[0]);
+--- a/ui/webui/resources/images/BUILD.gn
++++ b/ui/webui/resources/images/BUILD.gn
+@@ -10,6 +10,21 @@ generate_grd("build_grdp") {
+   out_grd = "$target_gen_dir/resources.grdp"
+   input_files_base_dir = rebase_path(".", "//")
+   input_files = [
++    # Hydrogen: assistant logos (hydrogen/ai/README.md).
++    "hydrogen/ai/chatgpt_mono.svg",
++    "hydrogen/ai/claude.svg",
++    "hydrogen/ai/claude_mono.svg",
++    "hydrogen/ai/copilot.svg",
++    "hydrogen/ai/copilot_mono.svg",
++    "hydrogen/ai/deepseek.svg",
++    "hydrogen/ai/deepseek_mono.svg",
++    "hydrogen/ai/gemini.svg",
++    "hydrogen/ai/gemini_mono.svg",
++    "hydrogen/ai/grok_mono.svg",
++    "hydrogen/ai/mistral.svg",
++    "hydrogen/ai/mistral_mono.svg",
++    "hydrogen/ai/perplexity.svg",
++    "hydrogen/ai/perplexity_mono.svg",
+     "add.svg",
+     "add_old.svg",
+     "apps_home_empty_238x170.svg",
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/README.md
+@@ -0,0 +1,8 @@
++Assistant logos for Hydrogen's setup pages and New Tab page, served at
++`chrome://resources/images/hydrogen/ai/`.
++
++From LobeHub Icons, `@lobehub/icons-static-svg` 1.73.0 (MIT licence,
++Copyright (c) 2023 LobeHub): `<keyword>.svg` is the `-color` version,
++`<keyword>_mono.svg` the plain one (`chatgpt_mono.svg` is `openai.svg`).
++ChatGPT and Grok have no colour version. The marks are trademarks of their
++owners and are used to name their services.
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/chatgpt_mono.svg
+@@ -0,0 +1 @@
++<svg fill="currentColor" fill-rule="evenodd" height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>OpenAI</title><path d="M21.55 10.004a5.416 5.416 0 00-.478-4.501c-1.217-2.09-3.662-3.166-6.05-2.66A5.59 5.59 0 0010.831 1C8.39.995 6.224 2.546 5.473 4.838A5.553 5.553 0 001.76 7.496a5.487 5.487 0 00.691 6.5 5.416 5.416 0 00.477 4.502c1.217 2.09 3.662 3.165 6.05 2.66A5.586 5.586 0 0013.168 23c2.443.006 4.61-1.546 5.361-3.84a5.553 5.553 0 003.715-2.66 5.488 5.488 0 00-.693-6.497v.001zm-8.381 11.558a4.199 4.199 0 01-2.675-.954c.034-.018.093-.05.132-.074l4.44-2.53a.71.71 0 00.364-.623v-6.176l1.877 1.069c.02.01.033.029.036.05v5.115c-.003 2.274-1.87 4.118-4.174 4.123zM4.192 17.78a4.059 4.059 0 01-.498-2.763c.032.02.09.055.131.078l4.44 2.53c.225.13.504.13.73 0l5.42-3.088v2.138a.068.068 0 01-.027.057L9.9 19.288c-1.999 1.136-4.552.46-5.707-1.51h-.001zM3.023 8.216A4.15 4.15 0 015.198 6.41l-.002.151v5.06a.711.711 0 00.364.624l5.42 3.087-1.876 1.07a.067.067 0 01-.063.005l-4.489-2.559c-1.995-1.14-2.679-3.658-1.53-5.63h.001zm15.417 3.54l-5.42-3.088L14.896 7.6a.067.067 0 01.063-.006l4.489 2.557c1.998 1.14 2.683 3.662 1.529 5.633a4.163 4.163 0 01-2.174 1.807V12.38a.71.71 0 00-.363-.623zm1.867-2.773a6.04 6.04 0 00-.132-.078l-4.44-2.53a.731.731 0 00-.729 0l-5.42 3.088V7.325a.068.068 0 01.027-.057L14.1 4.713c2-1.137 4.555-.46 5.707 1.513.487.833.664 1.809.499 2.757h.001zm-11.741 3.81l-1.877-1.068a.065.065 0 01-.036-.051V6.559c.001-2.277 1.873-4.122 4.181-4.12.976 0 1.92.338 2.671.954-.034.018-.092.05-.131.073l-4.44 2.53a.71.71 0 00-.365.623l-.003 6.173v.002zm1.02-2.168L12 9.25l2.414 1.375v2.75L12 14.75l-2.415-1.375v-2.75z"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/claude.svg
+@@ -0,0 +1 @@
++<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Claude</title><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z" fill="#D97757" fill-rule="nonzero"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/claude_mono.svg
+@@ -0,0 +1 @@
++<svg fill="currentColor" fill-rule="evenodd" height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Claude</title><path d="M4.709 15.955l4.72-2.647.08-.23-.08-.128H9.2l-.79-.048-2.698-.073-2.339-.097-2.266-.122-.571-.121L0 11.784l.055-.352.48-.321.686.06 1.52.103 2.278.158 1.652.097 2.449.255h.389l.055-.157-.134-.098-.103-.097-2.358-1.596-2.552-1.688-1.336-.972-.724-.491-.364-.462-.158-1.008.656-.722.881.06.225.061.893.686 1.908 1.476 2.491 1.833.365.304.145-.103.019-.073-.164-.274-1.355-2.446-1.446-2.49-.644-1.032-.17-.619a2.97 2.97 0 01-.104-.729L6.283.134 6.696 0l.996.134.42.364.62 1.414 1.002 2.229 1.555 3.03.456.898.243.832.091.255h.158V9.01l.128-1.706.237-2.095.23-2.695.08-.76.376-.91.747-.492.584.28.48.685-.067.444-.286 1.851-.559 2.903-.364 1.942h.212l.243-.242.985-1.306 1.652-2.064.73-.82.85-.904.547-.431h1.033l.76 1.129-.34 1.166-1.064 1.347-.881 1.142-1.264 1.7-.79 1.36.073.11.188-.02 2.856-.606 1.543-.28 1.841-.315.833.388.091.395-.328.807-1.969.486-2.309.462-3.439.813-.042.03.049.061 1.549.146.662.036h1.622l3.02.225.79.522.474.638-.079.485-1.215.62-1.64-.389-3.829-.91-1.312-.329h-.182v.11l1.093 1.068 2.006 1.81 2.509 2.33.127.578-.322.455-.34-.049-2.205-1.657-.851-.747-1.926-1.62h-.128v.17l.444.649 2.345 3.521.122 1.08-.17.353-.608.213-.668-.122-1.374-1.925-1.415-2.167-1.143-1.943-.14.08-.674 7.254-.316.37-.729.28-.607-.461-.322-.747.322-1.476.389-1.924.315-1.53.286-1.9.17-.632-.012-.042-.14.018-1.434 1.967-2.18 2.945-1.726 1.845-.414.164-.717-.37.067-.662.401-.589 2.388-3.036 1.44-1.882.93-1.086-.006-.158h-.055L4.132 18.56l-1.13.146-.487-.456.061-.746.231-.243 1.908-1.312-.006.006z"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/copilot.svg
+@@ -0,0 +1 @@
++<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Copilot</title><path d="M17.533 1.829A2.528 2.528 0 0015.11 0h-.737a2.531 2.531 0 00-2.484 2.087l-1.263 6.937.314-1.08a2.528 2.528 0 012.424-1.833h4.284l1.797.706 1.731-.706h-.505a2.528 2.528 0 01-2.423-1.829l-.715-2.453z" fill="url(#lobe-icons-copilot-fill-0)" transform="translate(0 1)"></path><path d="M6.726 20.16A2.528 2.528 0 009.152 22h1.566c1.37 0 2.49-1.1 2.525-2.48l.17-6.69-.357 1.228a2.528 2.528 0 01-2.423 1.83h-4.32l-1.54-.842-1.667.843h.497c1.124 0 2.113.75 2.426 1.84l.697 2.432z" fill="url(#lobe-icons-copilot-fill-1)" transform="translate(0 1)"></path><path d="M15 0H6.252c-2.5 0-4 3.331-5 6.662-1.184 3.947-2.734 9.225 1.75 9.225H6.78c1.13 0 2.12-.753 2.43-1.847.657-2.317 1.809-6.359 2.713-9.436.46-1.563.842-2.906 1.43-3.742A1.97 1.97 0 0115 0" fill="url(#lobe-icons-copilot-fill-2)" transform="translate(0 1)"></path><path d="M15 0H6.252c-2.5 0-4 3.331-5 6.662-1.184 3.947-2.734 9.225 1.75 9.225H6.78c1.13 0 2.12-.753 2.43-1.847.657-2.317 1.809-6.359 2.713-9.436.46-1.563.842-2.906 1.43-3.742A1.97 1.97 0 0115 0" fill="url(#lobe-icons-copilot-fill-3)" transform="translate(0 1)"></path><path d="M9 22h8.749c2.5 0 4-3.332 5-6.663 1.184-3.948 2.734-9.227-1.75-9.227H17.22c-1.129 0-2.12.754-2.43 1.848a1149.2 1149.2 0 01-2.713 9.437c-.46 1.564-.842 2.907-1.43 3.743A1.97 1.97 0 019 22" fill="url(#lobe-icons-copilot-fill-4)" transform="translate(0 1)"></path><path d="M9 22h8.749c2.5 0 4-3.332 5-6.663 1.184-3.948 2.734-9.227-1.75-9.227H17.22c-1.129 0-2.12.754-2.43 1.848a1149.2 1149.2 0 01-2.713 9.437c-.46 1.564-.842 2.907-1.43 3.743A1.97 1.97 0 019 22" fill="url(#lobe-icons-copilot-fill-5)" transform="translate(0 1)"></path><defs><radialGradient cx="85.44%" cy="100.653%" fx="85.44%" fy="100.653%" gradientTransform="scale(-.8553 -1) rotate(50.927 2.041 -1.946)" id="lobe-icons-copilot-fill-0" r="105.116%"><stop offset="9.6%" stop-color="#00AEFF"></stop><stop offset="77.3%" stop-color="#2253CE"></stop><stop offset="100%" stop-color="#0736C4"></stop></radialGradient><radialGradient cx="18.143%" cy="32.928%" fx="18.143%" fy="32.928%" gradientTransform="scale(.8897 1) rotate(52.069 .193 .352)" id="lobe-icons-copilot-fill-1" r="95.612%"><stop offset="0%" stop-color="#FFB657"></stop><stop offset="63.4%" stop-color="#FF5F3D"></stop><stop offset="92.3%" stop-color="#C02B3C"></stop></radialGradient><radialGradient cx="82.987%" cy="-9.792%" fx="82.987%" fy="-9.792%" gradientTransform="scale(-1 -.9441) rotate(-70.872 .142 1.17)" id="lobe-icons-copilot-fill-4" r="140.622%"><stop offset="6.6%" stop-color="#8C48FF"></stop><stop offset="50%" stop-color="#F2598A"></stop><stop offset="89.6%" stop-color="#FFB152"></stop></radialGradient><linearGradient id="lobe-icons-copilot-fill-2" x1="39.465%" x2="46.884%" y1="12.117%" y2="103.774%"><stop offset="15.6%" stop-color="#0D91E1"></stop><stop offset="48.7%" stop-color="#52B471"></stop><stop offset="65.2%" stop-color="#98BD42"></stop><stop offset="93.7%" stop-color="#FFC800"></stop></linearGradient><linearGradient id="lobe-icons-copilot-fill-3" x1="45.949%" x2="50%" y1="0%" y2="100%"><stop offset="0%" stop-color="#3DCBFF"></stop><stop offset="24.7%" stop-color="#0588F7" stop-opacity="0"></stop></linearGradient><linearGradient id="lobe-icons-copilot-fill-5" x1="83.507%" x2="83.453%" y1="-6.106%" y2="21.131%"><stop offset="5.8%" stop-color="#F8ADFA"></stop><stop offset="70.8%" stop-color="#A86EDD" stop-opacity="0"></stop></linearGradient></defs></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/copilot_mono.svg
+@@ -0,0 +1 @@
++<svg fill="currentColor" fill-rule="evenodd" height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Copilot</title><path d="M9 23l.073-.001a2.53 2.53 0 01-2.347-1.838l-.697-2.433a2.529 2.529 0 00-2.426-1.839h-.497l-.104-.002c-4.485 0-2.935-5.278-1.75-9.225l.162-.525C2.412 3.99 3.883 1 6.25 1h8.86c1.12 0 2.106.745 2.422 1.829l.715 2.453a2.53 2.53 0 002.247 1.823l.147.005.534.001c3.557.115 3.088 3.745 2.156 7.206l-.113.413c-.154.548-.315 1.089-.47 1.607l-.163.525C21.588 20.01 20.116 23 17.75 23h-8.75zm8.22-15.89l-3.856.001a2.526 2.526 0 00-2.35 1.615L9.21 15.04a2.529 2.529 0 01-2.43 1.847l3.853.002c1.056 0 1.992-.661 2.361-1.644l1.796-6.287a2.529 2.529 0 012.43-1.848z"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/deepseek.svg
+@@ -0,0 +1 @@
++<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>DeepSeek</title><path d="M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z" fill="#4D6BFE"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/deepseek_mono.svg
+@@ -0,0 +1 @@
++<svg fill="currentColor" fill-rule="evenodd" height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>DeepSeek</title><path d="M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 01-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 00-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 01-.465.137 9.597 9.597 0 00-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 001.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 011.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 01.415-.287.302.302 0 01.2.288.306.306 0 01-.31.307.303.303 0 01-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 01-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 01.016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 01-.254-.078c-.11-.054-.2-.19-.114-.358.028-.054.16-.186.192-.21.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.391.451.462.576.685.914.176.265.336.537.445.848.067.195-.019.354-.25.452z"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/gemini.svg
+@@ -0,0 +1 @@
++<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Gemini</title><path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z" fill="#3186FF"></path><path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z" fill="url(#lobe-icons-gemini-fill-0)"></path><path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z" fill="url(#lobe-icons-gemini-fill-1)"></path><path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z" fill="url(#lobe-icons-gemini-fill-2)"></path><defs><linearGradient gradientUnits="userSpaceOnUse" id="lobe-icons-gemini-fill-0" x1="7" x2="11" y1="15.5" y2="12"><stop stop-color="#08B962"></stop><stop offset="1" stop-color="#08B962" stop-opacity="0"></stop></linearGradient><linearGradient gradientUnits="userSpaceOnUse" id="lobe-icons-gemini-fill-1" x1="8" x2="11.5" y1="5.5" y2="11"><stop stop-color="#F94543"></stop><stop offset="1" stop-color="#F94543" stop-opacity="0"></stop></linearGradient><linearGradient gradientUnits="userSpaceOnUse" id="lobe-icons-gemini-fill-2" x1="3.5" x2="17.5" y1="13.5" y2="12"><stop stop-color="#FABC12"></stop><stop offset=".46" stop-color="#FABC12" stop-opacity="0"></stop></linearGradient></defs></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/gemini_mono.svg
+@@ -0,0 +1 @@
++<svg fill="currentColor" fill-rule="evenodd" height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Gemini</title><path d="M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/grok_mono.svg
+@@ -0,0 +1 @@
++<svg fill="currentColor" fill-rule="evenodd" height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Grok</title><path d="M9.27 15.29l7.978-5.897c.391-.29.95-.177 1.137.272.98 2.369.542 5.215-1.41 7.169-1.951 1.954-4.667 2.382-7.149 1.406l-2.711 1.257c3.889 2.661 8.611 2.003 11.562-.953 2.341-2.344 3.066-5.539 2.388-8.42l.006.007c-.983-4.232.242-5.924 2.75-9.383.06-.082.12-.164.179-.248l-3.301 3.305v-.01L9.267 15.292M7.623 16.723c-2.792-2.67-2.31-6.801.071-9.184 1.761-1.763 4.647-2.483 7.166-1.425l2.705-1.25a7.808 7.808 0 00-1.829-1A8.975 8.975 0 005.984 5.83c-2.533 2.536-3.33 6.436-1.962 9.764 1.022 2.487-.653 4.246-2.34 6.022-.599.63-1.199 1.259-1.682 1.925l7.62-6.815"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/mistral.svg
+@@ -0,0 +1 @@
++<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Mistral</title><path d="M3.428 3.4h3.429v3.428H3.428V3.4zm13.714 0h3.43v3.428h-3.43V3.4z" fill="gold"></path><path d="M3.428 6.828h6.857v3.429H3.429V6.828zm10.286 0h6.857v3.429h-6.857V6.828z" fill="#FFAF00"></path><path d="M3.428 10.258h17.144v3.428H3.428v-3.428z" fill="#FF8205"></path><path d="M3.428 13.686h3.429v3.428H3.428v-3.428zm6.858 0h3.429v3.428h-3.429v-3.428zm6.856 0h3.43v3.428h-3.43v-3.428z" fill="#FA500F"></path><path d="M0 17.114h10.286v3.429H0v-3.429zm13.714 0H24v3.429H13.714v-3.429z" fill="#E10500"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/mistral_mono.svg
+@@ -0,0 +1 @@
++<svg fill="currentColor" fill-rule="evenodd" height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Mistral</title><path clip-rule="evenodd" d="M3.428 3.4h3.429v3.428h3.429v3.429h-.002 3.431V6.828h3.427V3.4h3.43v13.714H24v3.429H13.714v-3.428h-3.428v-3.429h-3.43v3.428h3.43v3.429H0v-3.429h3.428V3.4zm10.286 13.715h3.428v-3.429h-3.427v3.429z"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/perplexity.svg
+@@ -0,0 +1 @@
++<svg height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Perplexity</title><path d="M19.785 0v7.272H22.5V17.62h-2.935V24l-7.037-6.194v6.145h-1.091v-6.152L4.392 24v-6.465H1.5V7.188h2.884V0l7.053 6.494V.19h1.09v6.49L19.786 0zm-7.257 9.044v7.319l5.946 5.234V14.44l-5.946-5.397zm-1.099-.08l-5.946 5.398v7.235l5.946-5.234V8.965zm8.136 7.58h1.844V8.349H13.46l6.105 5.54v2.655zm-8.982-8.28H2.59v8.195h1.8v-2.576l6.192-5.62zM5.475 2.476v4.71h5.115l-5.115-4.71zm13.219 0l-5.115 4.71h5.115v-4.71z" fill="#22B8CD" fill-rule="nonzero"></path></svg>
+\ No newline at end of file
+--- /dev/null
++++ b/ui/webui/resources/images/hydrogen/ai/perplexity_mono.svg
+@@ -0,0 +1 @@
++<svg fill="currentColor" fill-rule="evenodd" height="1em" style="flex:none;line-height:1" viewBox="0 0 24 24" width="1em" xmlns="http://www.w3.org/2000/svg"><title>Perplexity</title><path d="M19.785 0v7.272H22.5V17.62h-2.935V24l-7.037-6.194v6.145h-1.091v-6.152L4.392 24v-6.465H1.5V7.188h2.884V0l7.053 6.494V.19h1.09v6.49L19.786 0zm-7.257 9.044v7.319l5.946 5.234V14.44l-5.946-5.397zm-1.099-.08l-5.946 5.398v7.235l5.946-5.234V8.965zm8.136 7.58h1.844V8.349H13.46l6.105 5.54v2.655zm-8.982-8.28H2.59v8.195h1.8v-2.576l6.192-5.62zM5.475 2.476v4.71h5.115l-5.115-4.71zm13.219 0l-5.115 4.71h5.115v-4.71z"></path></svg>
+\ No newline at end of file

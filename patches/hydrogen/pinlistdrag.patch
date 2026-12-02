@@ -1,0 +1,202 @@
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.cc
+@@ -617,6 +617,10 @@
+   };
+ }
+ 
++bool DraggedTabsContainer::IsFullWidthRow(const views::View& view) const {
++  return false;
++}
++
+ bool DraggedTabsContainer::IsHorizontalDragSupported() const {
+   return drag_axes_ != DragAxes::kVerticalOnly;
+ }
+@@ -757,7 +761,8 @@
+     // If horizontal dragging is supported, then only look for the row that the
+     // drag falls on. Once the row is found, delegate to
+     // `GetTargetForTabDragInRow` to find the exact node within the row.
+-    if (IsHorizontalDragSupported()) {
++    if (IsHorizontalDragSupported() &&
++        !IsFullWidthRow(*child_layout.child_view)) {
+       if (IsVerticalDragSupported() &&
+           dragged_tab_bounds.y() > child_layout.bounds.CenterPoint().y()) {
+         continue;
+--- a/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
++++ b/chrome/browser/ui/views/tabs/common/dragged_tabs_container.h
+@@ -143,6 +143,10 @@
+   virtual const TabCollectionNode* GetCollectionNodeFromView(
+       const views::View& view) const = 0;
+ 
++  // Hydrogen: whether `view` takes the whole width, so that where a drag is
++  // against it only depends on how far down it is.
++  virtual bool IsFullWidthRow(const views::View& view) const;
++
+   // Handles a dragged tab that is parented within this target.
+   // `point_in_container` is a point relative to this target's view.
+   void HandleTabDragInContainer(const gfx::Rect& dragged_tab_bounds,
+--- a/chrome/browser/ui/views/tabs/common/helium_pinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/helium_pinned_tab_container_view_vertical_layout.cc
+@@ -6,6 +6,7 @@
+ 
+ #include <algorithm>
+ #include <optional>
++#include <vector>
+ 
+ #include "base/numerics/safe_conversions.h"
+ #include "chrome/browser/ui/layout_constants.h"
+@@ -13,7 +14,6 @@
+ #include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
+ #include "chrome/browser/ui/views/tabs/common/split_tab_view.h"
+ #include "chrome/browser/ui/views/tabs/common/tab_collection_node.h"
+-#include "chrome/browser/ui/views/tabs/common/tab_view.h"
+ #include "ui/gfx/geometry/insets.h"
+ #include "ui/gfx/geometry/rect.h"
+ #include "ui/gfx/geometry/size.h"
+@@ -73,11 +73,14 @@
+     return layouts;
+   }
+ 
++  const auto collapse_state =
++      PinnedTabContainerView().GetTabStripCollapseState();
++
+   // Pins share a uniform slot width, and pinned splits take two slots. Pins of
+   // the list (Hydrogen) have a row to themselves, which takes no slot.
+-  const auto is_row = [](const views::View* child) {
+-    const TabView* const tab = views::AsViewClass<TabView>(child);
+-    return tab && tab->IsListPin();
++  // Collapsed, every pin has a row of one slot anyway.
++  const auto is_row = [this](const views::View* child) {
++    return PinnedTabContainerView().IsFullWidthRow(*child);
+   };
+   const auto get_slots = [&is_row](const views::View* child) {
+     return is_row(child)                             ? 0
+@@ -92,8 +95,6 @@
+   total_slots = std::max(total_slots, 1);
+ 
+   // Pins are wider while uncollapsed, so that fewer of them share a row.
+-  const auto collapse_state =
+-      PinnedTabContainerView().GetTabStripCollapseState();
+   const int slot_width =
+       collapse_state == tabs::VerticalTabStripCollapseState::kCollapsed
+           ? GetLayoutConstant(LayoutConstant::kVerticalTabMinWidth)
+@@ -157,7 +158,12 @@
+   // The gap between the tiles and the list.
+   constexpr int kListGap = 6;
+   bool in_list = false;
+-  for (auto* child : children) {
++  // Hydrogen: the tiles come first. Only a drag leaves a pin on the wrong side
++  // of that line for a while, and its gap then shows where it will end up.
++  std::vector<views::View*> ordered(children.begin(), children.end());
++  std::ranges::stable_partition(
++      ordered, [&is_row](const views::View* child) { return !is_row(child); });
++  for (views::View* child : ordered) {
+     const int slots = get_slots(child);
+ 
+     auto drag_data =
+@@ -168,26 +174,28 @@
+       continue;
+     }
+ 
+-    // The list follows the tiles, as wide as the container. Collapsed, every
+-    // pin has a row anyway.
+-    if (is_row(child) &&
+-        collapse_state != tabs::VerticalTabStripCollapseState::kCollapsed) {
++    // The list follows the tiles, as wide as the container.
++    if (is_row(child)) {
+       const int list_width = row_width.value_or(
+           std::max(total_width - insets.left(), slot_width));
+-      gfx::Rect row(insets.left(), 0, list_width,
++      const int slot_y =
++          total_height ? total_height + (in_list
++                                             ? PinnedTabContainerView::kTabPadding
++                                             : kListGap)
++                       : insets.top();
++      gfx::Rect row(insets.left(), slot_y, list_width,
+                     child->GetPreferredSize(views::SizeBounds(list_width, {}))
+                         .height());
+-      row.set_y(drag_data ? drag_data->offset.y()
+-                : total_height
+-                    ? total_height + (in_list
+-                                          ? PinnedTabContainerView::kTabPadding
+-                                          : kListGap)
+-                    : insets.top());
++      // A dragged row keeps its slot, or the container would shrink away from
++      // under the pointer.
+       if (!drag_data || !drag_data->should_float) {
+         total_width = std::max(total_width, row.right());
+         total_height = std::max(total_height, row.bottom());
+         in_list = true;
+       }
++      if (drag_data) {
++        row.set_origin(gfx::PointAtOffsetFromOrigin(drag_data->offset));
++      }
+       layouts.child_layouts.emplace_back(child, true, row);
+       continue;
+     }
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
+@@ -346,5 +346,12 @@
+   return nullptr;
+ }
+ 
++bool PinnedTabContainerView::IsFullWidthRow(const views::View& view) const {
++  const TabView* const tab = views::AsViewClass<TabView>(&view);
++  return tab && tab->IsListPin() &&
++         GetTabStripCollapseState() !=
++             tabs::VerticalTabStripCollapseState::kCollapsed;
++}
++
+ BEGIN_METADATA(PinnedTabContainerView)
+ END_METADATA
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
+@@ -71,6 +71,8 @@
+   const TabCollectionNode* GetCollectionNodeFromView(
+       const views::View& view) const override;
+   gfx::Rect GetDraggingViewsClampingBounds() const override;
++  // Hydrogen: the rows of the pinned list, below the tiles.
++  bool IsFullWidthRow(const views::View& view) const override;
+ 
+   // While in horizontal orientation, the x-coordinate of the single row is
+   // used to determine the drop index.
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -882,9 +882,11 @@
+   // Hydrogen: the badge of a pinned tile, over its icon: what the site set,
+   // or else the unread count from its title.
+   std::optional<std::u16string> badge;
++  // Collapsed, a row of the pinned list is only its icon, like a tile.
++  const bool row = IsListPin() && !collapsed_;
+   if (pinned_) {
+     // A row of the pinned list shows its title, with any count in it.
+-    badge = tab_data_.site_badge || IsListPin()
++    badge = tab_data_.site_badge || row
+                 ? tab_data_.site_badge
+                 : hydrogen::TitleBadge(tab_data_.title);
+   }
+@@ -901,11 +903,10 @@
+   fill.setColor(SkColorSetRGB(0xB4, 0x3D, 0x66));
+   // A badge without a count is a dot.
+   // On a tile it's in the corner; on a row at the end, before the button.
+-  const int end =
+-      width() - (IsListPin() && return_button_->GetVisible() ? 32 : 2);
++  const int end = width() - (row && return_button_->GetVisible() ? 32 : 2);
+   if (badge->empty()) {
+     constexpr int kDot = 8;
+-    const int y = IsListPin() ? (height() - kDot) / 2 : 4;
++    const int y = row ? (height() - kDot) / 2 : 4;
+     canvas->DrawRoundRect(gfx::Rect(end - kDot - 4, y, kDot, kDot), kDot / 2,
+                           fill);
+     return;
+@@ -915,9 +916,8 @@
+   constexpr int kHeight = 14;
+   const int badge_width =
+       std::max(kHeight, gfx::GetStringWidth(*badge, font) + 8);
+-  const gfx::Rect pill(end - badge_width,
+-                       IsListPin() ? (height() - kHeight) / 2 : 2, badge_width,
+-                       kHeight);
++  const gfx::Rect pill(end - badge_width, row ? (height() - kHeight) / 2 : 2,
++                       badge_width, kHeight);
+   canvas->DrawRoundRect(pill, kHeight / 2, fill);
+   canvas->DrawStringRectWithFlags(*badge, font, SK_ColorWHITE, pill,
+                                   gfx::Canvas::TEXT_ALIGN_CENTER);

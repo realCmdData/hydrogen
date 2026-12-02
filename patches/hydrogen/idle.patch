@@ -1,0 +1,16 @@
+--- a/chrome/common/profiler/thread_profiler_platform_configuration.cc
++++ b/chrome/common/profiler/thread_profiler_platform_configuration.cc
+@@ -132,9 +132,11 @@ bool DefaultPlatformConfiguration::IsEna
+ 
+ bool DefaultPlatformConfiguration::IsSupportedForChannel(
+     std::optional<version_info::Channel> release_channel) const {
+-  // The profiler is always supported for local builds and the CQ.
++  // Hydrogen: every build that isn't Google Chrome counts as a local build here,
++  // which sampled the stacks of the browser, GPU and network processes ten times
++  // a second, for metrics that are never uploaded. Off.
+   if (!release_channel) {
+-    return true;
++    return false;
+   }
+ 
+ #if BUILDFLAG(IS_CHROMEOS)

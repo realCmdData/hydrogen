@@ -20,6 +20,10 @@ from .toolchain import run_build_process
 # if it is invoked again to build their dependents (the mini installer).
 RELEASE_TARGETS = ('chrome', 'chromedriver', 'setup', 'mini_installer')
 
+# Public half of Hydrogen's update key. The private half signs releases
+# (scripts/appcast.mjs) and is kept outside the repository.
+HYDROGEN_ED_KEY = 'oi1yEMePMjAbVyCUuTjrqcZGaZhDVvUSg1xLNeLNwqE='
+
 
 def args(arm, dev):
     """Return the contents of args.gn for this build."""
@@ -30,7 +34,9 @@ def args(arm, dev):
     if arm:
         windows_flags = windows_flags.replace('x64', 'arm64')
     if dev:
-        windows_flags += '\nchrome_pgo_phase=0\n'
+        # Precompiled headers fail with this clang ("missing 'export module'
+        # declaration"). Official builds turn them off too.
+        windows_flags += '\nchrome_pgo_phase=0\nenable_precompiled_headers=false\n'
 
     if remoteexec.enabled():
         windows_flags += 'use_remoteexec = true\n'
@@ -45,11 +51,12 @@ def args(arm, dev):
     else:
         gn_flags += 'is_official_build=true\n'
 
-    winsparkle_ed_key = os.environ.get('WINSPARKLE_ED_KEY', '')
+    winsparkle_ed_key = os.environ.get('WINSPARKLE_ED_KEY', HYDROGEN_ED_KEY)
     authenticode_org = os.environ.get('WINSPARKLE_AUTHENTICODE_ORG', '')
-    if winsparkle_ed_key and authenticode_org:
+    if winsparkle_ed_key:
         gn_flags += 'enable_winsparkle=true\n'
         gn_flags += f'winsparkle_ed_key="{winsparkle_ed_key}"\n'
+        # Without it, unsigned installers are accepted on the EdDSA signature alone.
         gn_flags += f'winsparkle_authenticode_org="{authenticode_org}"\n'
 
     return gn_flags

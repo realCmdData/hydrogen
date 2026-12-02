@@ -1,0 +1,2333 @@
+--- /dev/null
++++ b/chrome/browser/hydrogen/ai_keywords.cc
+@@ -0,0 +1,88 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/ai_keywords.h"
++
++#include <memory>
++#include <vector>
++
++#include "base/callback_list.h"
++#include "base/functional/bind.h"
++#include "base/memory/weak_ptr.h"
++#include "base/no_destructor.h"
++#include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/search_engines/template_url_service_factory.h"
++#include "components/prefs/pref_service.h"
++#include "components/search_engines/template_url.h"
++#include "components/search_engines/template_url_data.h"
++#include "components/search_engines/template_url_service.h"
++
++namespace hydrogen {
++
++namespace {
++
++struct Assistant {
++  const char16_t* name;
++  const char16_t* keyword;
++  const char* url;
++};
++
++// Each takes the prompt as a URL parameter and uses the normal web login.
++constexpr Assistant kAssistants[] = {
++    {u"Claude", u"claude", "https://claude.ai/new?q={searchTerms}"},
++    {u"ChatGPT", u"chatgpt", "https://chatgpt.com/?q={searchTerms}"},
++    {u"Copilot", u"copilot",
++     "https://copilot.microsoft.com/?q={searchTerms}"},
++};
++
++void Add(base::WeakPtr<Profile> profile) {
++  if (!profile || profile->GetPrefs()->GetBoolean(kAiKeywordsAddedPref)) {
++    return;
++  }
++  TemplateURLService* const service =
++      TemplateURLServiceFactory::GetForProfile(profile.get());
++  if (!service || !service->loaded()) {
++    return;
++  }
++  for (const Assistant& assistant : kAssistants) {
++    // An existing engine with the keyword stays as it is.
++    if (service->GetTemplateURLForKeyword(assistant.keyword)) {
++      continue;
++    }
++    TemplateURLData data;
++    data.SetShortName(assistant.name);
++    data.SetKeyword(assistant.keyword);
++    data.SetURL(assistant.url);
++    data.safe_for_autoreplace = false;
++    data.is_active = TemplateURLData::ActiveStatus::kTrue;
++    service->Add(std::make_unique<TemplateURL>(data));
++  }
++  profile->GetPrefs()->SetBoolean(kAiKeywordsAddedPref, true);
++}
++
++}  // namespace
++
++void EnsureAiKeywords(Profile& profile) {
++  if (profile.GetPrefs()->GetBoolean(kAiKeywordsAddedPref)) {
++    return;
++  }
++  TemplateURLService* const service =
++      TemplateURLServiceFactory::GetForProfile(&profile);
++  if (!service) {
++    return;
++  }
++  if (service->loaded()) {
++    Add(profile.GetWeakPtr());
++    return;
++  }
++  // Held for the life of the process; Add() copes with the profile being gone.
++  static base::NoDestructor<std::vector<base::CallbackListSubscription>>
++      waiting;
++  waiting->push_back(service->RegisterOnLoadedCallback(
++      base::BindOnce(&Add, profile.GetWeakPtr())));
++  service->Load();
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/ai_keywords.h
+@@ -0,0 +1,18 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_AI_KEYWORDS_H_
++#define CHROME_BROWSER_HYDROGEN_AI_KEYWORDS_H_
++
++class Profile;
++
++namespace hydrogen {
++
++// Adds the AI assistants as site searches ("claude, question") to a profile
++// once. They are edited and removed in the search engine settings.
++void EnsureAiKeywords(Profile& profile);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_AI_KEYWORDS_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -0,0 +1,134 @@
++# Copyright 2026 The Hydrogen Authors
++# You can use, redistribute, and/or modify this source code under
++# the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++assert(!is_android)
++
++source_set("color_math") {
++  sources = [
++    "color_math.cc",
++    "color_math.h",
++  ]
++}
++
++source_set("prefs") {
++  sources = [
++    "prefs.cc",
++    "prefs.h",
++  ]
++  deps = [
++    "//base",
++    "//components/pref_registry",
++  ]
++}
++
++source_set("site") {
++  sources = [
++    "site.cc",
++    "site.h",
++  ]
++  deps = [
++    "//net",
++    "//url",
++  ]
++}
++
++source_set("surface") {
++  sources = [
++    "frame_surface.cc",
++    "frame_surface.h",
++  ]
++  public_deps = [ "//skia" ]
++  deps = [
++    ":color_math",
++    ":prefs",
++    "//base",
++    "//build:buildflag_header_h",
++    "//cc/paint",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/themes",
++    "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/views/frame:browser_view_header",
++    "//chrome/common:constants",
++    "//components/prefs",
++    "//ui/base",
++    "//ui/color",
++    "//ui/gfx",
++    "//ui/native_theme",
++    "//ui/views",
++  ]
++  if (is_win) {
++    deps += [ "//components/viz/common" ]
++  }
++}
++
++source_set("sidebar_header") {
++  sources = [
++    "sidebar_header.cc",
++    "sidebar_header.h",
++  ]
++  public_deps = [
++    "//chrome/browser/ui/tabs:tab_strip",
++    "//content/public/browser",
++    "//ui/views",
++  ]
++  deps = [
++    "//base",
++    "//chrome/app:command_ids",
++    "//chrome/browser/ssl",
++    "//chrome/browser/ui:browser_commands",
++    "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/views/frame:browser_view_header",
++    "//components/security_state/core",
++    "//components/strings",
++    "//components/url_formatter",
++    "//components/vector_icons",
++    "//ui/base",
++    "//ui/color",
++    "//ui/gfx",
++    "//ui/strings",
++    "//url",
++  ]
++}
++
++source_set("window_features") {
++  sources = [
++    "ai_keywords.cc",
++    "ai_keywords.h",
++    "separate_login.cc",
++    "separate_login.h",
++    "tab_housekeeper.cc",
++    "tab_housekeeper.h",
++    "tint_controller.cc",
++    "tint_controller.h",
++    "window_features.cc",
++    "window_features.h",
++  ]
++  deps = [
++    ":color_math",
++    ":prefs",
++    ":site",
++    ":surface",
++    "//base",
++    "//chrome/browser/performance_manager",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/resource_coordinator:mojo_bindings",
++    "//chrome/browser/search_engines",
++    "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/tabs:tab_strip",
++    "//chrome/browser/ui/views/frame:browser_view_header",
++    "//components/download/public/common:public",
++    "//components/favicon/content",
++    "//components/performance_manager",
++    "//components/prefs",
++    "//components/search_engines",
++    "//components/tab_groups",
++    "//components/tabs:public",
++    "//content/public/browser",
++    "//skia",
++    "//ui/aura",
++    "//ui/base",
++    "//ui/gfx",
++    "//url",
++  ]
++}
+--- /dev/null
++++ b/chrome/browser/hydrogen/color_math.cc
+@@ -0,0 +1,202 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/color_math.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstddef>
++
++namespace hydrogen {
++
++namespace {
++
++// Chroma below this reads as grey.
++constexpr float kMinChroma = 0.03f;
++constexpr float kMaxTintChroma = 0.12f;
++constexpr float kMinReadableContrast = 4.5f;
++constexpr size_t kClusters = 4;
++constexpr int kIterations = 10;
++
++float ToLinear(float channel) {
++  return channel <= 0.04045f ? channel / 12.92f
++                             : std::pow((channel + 0.055f) / 1.055f, 2.4f);
++}
++
++Argb ToSrgbByte(float linear) {
++  const float clipped = std::clamp(linear, 0.0f, 1.0f);
++  const float encoded = clipped <= 0.0031308f
++                            ? clipped * 12.92f
++                            : 1.055f * std::pow(clipped, 1 / 2.4f) - 0.055f;
++  return static_cast<Argb>(std::lround(encoded * 255.0f));
++}
++
++float Channel(Argb color, int shift) {
++  return static_cast<float>((color >> shift) & 0xFF) / 255.0f;
++}
++
++float Chroma(const Oklab& lab) {
++  return std::hypot(lab.a, lab.b);
++}
++
++float DistanceSquared(const Oklab& x, const Oklab& y) {
++  const float dl = x.L - y.L;
++  const float da = x.a - y.a;
++  const float db = x.b - y.b;
++  return dl * dl + da * da + db * db;
++}
++
++float Luminance(Argb color) {
++  return 0.2126f * ToLinear(Channel(color, 16)) +
++         0.7152f * ToLinear(Channel(color, 8)) +
++         0.0722f * ToLinear(Channel(color, 0));
++}
++
++}  // namespace
++
++Oklab ToOklab(Argb color) {
++  const float r = ToLinear(Channel(color, 16));
++  const float g = ToLinear(Channel(color, 8));
++  const float b = ToLinear(Channel(color, 0));
++
++  const float l =
++      std::cbrt(0.4122214708f * r + 0.5363325363f * g + 0.0514459929f * b);
++  const float m =
++      std::cbrt(0.2119034982f * r + 0.6806995451f * g + 0.1073969566f * b);
++  const float s =
++      std::cbrt(0.0883024619f * r + 0.2817188376f * g + 0.6299787005f * b);
++
++  return {0.2104542553f * l + 0.7936177850f * m - 0.0040720468f * s,
++          1.9779984951f * l - 2.4285922050f * m + 0.4505937099f * s,
++          0.0259040371f * l + 0.7827717662f * m - 0.8086757660f * s};
++}
++
++Argb FromOklab(const Oklab& lab) {
++  const float l_ = lab.L + 0.3963377774f * lab.a + 0.2158037573f * lab.b;
++  const float m_ = lab.L - 0.1055613458f * lab.a - 0.0638541728f * lab.b;
++  const float s_ = lab.L - 0.0894841775f * lab.a - 1.2914855480f * lab.b;
++  const float l = l_ * l_ * l_;
++  const float m = m_ * m_ * m_;
++  const float s = s_ * s_ * s_;
++
++  const Argb r = ToSrgbByte(4.0767416621f * l - 3.3077115913f * m +
++                            0.2309699292f * s);
++  const Argb g = ToSrgbByte(-1.2684380046f * l + 2.6097574011f * m -
++                            0.3413193965f * s);
++  const Argb b = ToSrgbByte(-0.0041960863f * l - 0.7034186147f * m +
++                            1.7076147010f * s);
++  return 0xFF000000u | (r << 16) | (g << 8) | b;
++}
++
++std::optional<Argb> DominantColor(const std::vector<Argb>& pixels) {
++  std::vector<Oklab> samples;
++  samples.reserve(pixels.size());
++  for (const Argb pixel : pixels) {
++    if ((pixel >> 24) >= 0x80) {
++      samples.push_back(ToOklab(pixel));
++    }
++  }
++  if (samples.empty()) {
++    return std::nullopt;
++  }
++
++  // Deterministic start: each next centre is the sample farthest from the
++  // ones chosen so far.
++  std::array<Oklab, kClusters> centers;
++  centers[0] = samples[0];
++  for (size_t k = 1; k < kClusters; ++k) {
++    float farthest = -1;
++    for (const Oklab& sample : samples) {
++      float nearest = DistanceSquared(sample, centers[0]);
++      for (size_t j = 1; j < k; ++j) {
++        nearest = std::min(nearest, DistanceSquared(sample, centers[j]));
++      }
++      if (nearest > farthest) {
++        farthest = nearest;
++        centers[k] = sample;
++      }
++    }
++  }
++
++  std::array<size_t, kClusters> counts{};
++  for (int iteration = 0; iteration < kIterations; ++iteration) {
++    std::array<Oklab, kClusters> sums{};
++    counts = {};
++    for (const Oklab& sample : samples) {
++      size_t best = 0;
++      for (size_t k = 1; k < kClusters; ++k) {
++        if (DistanceSquared(sample, centers[k]) <
++            DistanceSquared(sample, centers[best])) {
++          best = k;
++        }
++      }
++      sums[best].L += sample.L;
++      sums[best].a += sample.a;
++      sums[best].b += sample.b;
++      ++counts[best];
++    }
++    for (size_t k = 0; k < kClusters; ++k) {
++      if (counts[k] > 0) {
++        const float n = static_cast<float>(counts[k]);
++        centers[k] = {sums[k].L / n, sums[k].a / n, sums[k].b / n};
++      }
++    }
++  }
++
++  // The largest colourful cluster wins, weighted towards the more saturated.
++  std::optional<size_t> best;
++  float best_score = 0;
++  for (size_t k = 0; k < kClusters; ++k) {
++    const float chroma = Chroma(centers[k]);
++    const float score = static_cast<float>(counts[k]) * chroma;
++    // Specks of colour, under 5% of the image, don't set the tint.
++    if (chroma >= kMinChroma && counts[k] * 20 >= samples.size() &&
++        score > best_score) {
++      best = k;
++      best_score = score;
++    }
++  }
++  if (!best) {
++    return std::nullopt;
++  }
++  return FromOklab(centers[*best]);
++}
++
++Argb SoftenForTint(Argb color) {
++  Oklab lab = ToOklab(color);
++  const float chroma = Chroma(lab);
++  if (chroma > kMaxTintChroma) {
++    const float scale = kMaxTintChroma / chroma;
++    lab.a *= scale;
++    lab.b *= scale;
++  }
++  lab.L = std::clamp(lab.L, 0.45f, 0.75f);
++  return FromOklab(lab);
++}
++
++Argb MixOklab(Argb base, Argb tint, float amount) {
++  const float t = std::clamp(amount, 0.0f, 1.0f);
++  const Oklab from = ToOklab(base);
++  const Oklab to = ToOklab(tint);
++  return FromOklab({std::lerp(from.L, to.L, t), std::lerp(from.a, to.a, t),
++                    std::lerp(from.b, to.b, t)});
++}
++
++float ContrastRatio(Argb a, Argb b) {
++  const float x = Luminance(a);
++  const float y = Luminance(b);
++  return (std::max(x, y) + 0.05f) / (std::min(x, y) + 0.05f);
++}
++
++float ReadableTintAmount(Argb base, Argb tint, Argb text, float wanted) {
++  float amount = std::clamp(wanted, 0.0f, 1.0f);
++  while (amount > 0 && ContrastRatio(MixOklab(base, tint, amount), text) <
++                           kMinReadableContrast) {
++    amount -= 0.02f;
++  }
++  return std::max(amount, 0.0f);
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/color_math.h
+@@ -0,0 +1,50 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// Colour maths for page tinting. Standard library only, so that
++// color_math_test.cc builds and runs on its own.
++
++#ifndef CHROME_BROWSER_HYDROGEN_COLOR_MATH_H_
++#define CHROME_BROWSER_HYDROGEN_COLOR_MATH_H_
++
++#include <cstdint>
++#include <optional>
++#include <vector>
++
++namespace hydrogen {
++
++// Colours are 0xAARRGGBB, the layout of SkColor.
++using Argb = uint32_t;
++
++struct Oklab {
++  float L = 0;
++  float a = 0;
++  float b = 0;
++};
++
++Oklab ToOklab(Argb color);
++// Returns an opaque colour, clipped to sRGB.
++Argb FromOklab(const Oklab& lab);
++
++// The dominant colourful colour of unpremultiplied pixels, found by k-means in
++// Oklab. Transparent pixels are ignored. Returns nullopt for images without any
++// colourful area, such as a black or white logo.
++std::optional<Argb> DominantColor(const std::vector<Argb>& pixels);
++
++// Limits saturation and lightness, so that a tint stays soft.
++Argb SoftenForTint(Argb color);
++
++// Mixes `amount` (0 to 1) of `tint` into the opaque `base`, in Oklab.
++Argb MixOklab(Argb base, Argb tint, float amount);
++
++// WCAG contrast ratio of two opaque colours, from 1 to 21.
++float ContrastRatio(Argb a, Argb b);
++
++// The largest amount up to `wanted` that keeps `text` readable (4.5:1) on
++// MixOklab(base, tint, amount).
++float ReadableTintAmount(Argb base, Argb tint, Argb text, float wanted);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_COLOR_MATH_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/color_math_test.cc
+@@ -0,0 +1,97 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// Standalone check, run by scripts/test_color_math.py:
++//   clang-cl /std:c++20 /EHsc /I<src> color_math.cc color_math_test.cc
++
++#include <cmath>
++#include <cstdio>
++#include <vector>
++
++#include "chrome/browser/hydrogen/color_math.h"
++
++namespace {
++
++int failures = 0;
++
++#define CHECK_TRUE(condition)                                       \
++  do {                                                              \
++    if (!(condition)) {                                             \
++      std::printf("line %d failed: %s\n", __LINE__, #condition);    \
++      ++failures;                                                   \
++    }                                                               \
++  } while (false)
++
++bool Near(hydrogen::Argb a, hydrogen::Argb b, int tolerance) {
++  for (int shift = 0; shift <= 16; shift += 8) {
++    const int x = static_cast<int>((a >> shift) & 0xFF);
++    const int y = static_cast<int>((b >> shift) & 0xFF);
++    if (std::abs(x - y) > tolerance) {
++      return false;
++    }
++  }
++  return true;
++}
++
++}  // namespace
++
++int main() {
++  using namespace hydrogen;
++
++  for (Argb color : {0xFF000000u, 0xFFFFFFFFu, 0xFF3554E6u, 0xFFD95F86u,
++                     0xFFFF8E3Cu, 0xFF131822u}) {
++    CHECK_TRUE(Near(FromOklab(ToOklab(color)), color, 1));
++  }
++
++  CHECK_TRUE(std::fabs(ContrastRatio(0xFF000000u, 0xFFFFFFFFu) - 21) < 0.01f);
++  CHECK_TRUE(std::fabs(ContrastRatio(0xFF777777u, 0xFF777777u) - 1) < 0.01f);
++
++  // Empty, transparent and grey images give no colour.
++  CHECK_TRUE(!DominantColor({}));
++  CHECK_TRUE(!DominantColor(std::vector<Argb>(64, 0x003554E6u)));
++  std::vector<Argb> grey(64, 0xFFFFFFFFu);
++  grey.resize(128, 0xFF202020u);
++  CHECK_TRUE(!DominantColor(grey));
++
++  // A coloured glyph on a larger white field wins over the white.
++  std::vector<Argb> logo(200, 0xFFFFFFFFu);
++  logo.resize(256, 0xFF3554E6u);
++  const auto dominant = DominantColor(logo);
++  CHECK_TRUE(dominant && Near(*dominant, 0xFF3554E6u, 3));
++
++  // The larger of two colours wins.
++  std::vector<Argb> two(180, 0xFFE02020u);
++  two.resize(256, 0xFF20A040u);
++  const auto larger = DominantColor(two);
++  CHECK_TRUE(larger && Near(*larger, 0xFFE02020u, 3));
++
++  // A speck of colour is ignored.
++  std::vector<Argb> speck(250, 0xFFFFFFFFu);
++  speck.resize(256, 0xFFE02020u);
++  CHECK_TRUE(!DominantColor(speck));
++
++  const Oklab soft = ToOklab(SoftenForTint(0xFFFF0000u));
++  CHECK_TRUE(std::hypot(soft.a, soft.b) < 0.125f);
++  CHECK_TRUE(soft.L >= 0.44f && soft.L <= 0.76f);
++
++  CHECK_TRUE(Near(MixOklab(0xFF131822u, 0xFFD95F86u, 0), 0xFF131822u, 1));
++  CHECK_TRUE(Near(MixOklab(0xFF131822u, 0xFFD95F86u, 1), 0xFFD95F86u, 1));
++
++  // Readable mixes pass through; unreadable ones are reduced until they pass.
++  for (Argb tint : {0xFFFFFFFFu, 0xFFB0B000u, 0xFF000000u, 0xFF3554E6u}) {
++    for (const auto& [base, text] :
++         {std::pair<Argb, Argb>{0xFF131822u, 0xFF94A3B8u},
++          std::pair<Argb, Argb>{0xFFF1F5F9u, 0xFF475569u}}) {
++      const float amount = ReadableTintAmount(base, tint, text, 0.4f);
++      CHECK_TRUE(amount >= 0 && amount <= 0.4f);
++      CHECK_TRUE(ContrastRatio(MixOklab(base, tint, amount), text) >= 4.5f);
++    }
++  }
++  CHECK_TRUE(ReadableTintAmount(0xFF131822u, 0xFF131822u, 0xFFFFFFFFu,
++                                0.3f) > 0.29f);
++
++  std::printf(failures ? "%d checks failed\n" : "color_math: all checks pass\n",
++              failures);
++  return failures ? 1 : 0;
++}
+--- /dev/null
++++ b/chrome/browser/hydrogen/frame_surface.cc
+@@ -0,0 +1,204 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/frame_surface.h"
++
++#include <algorithm>
++#include <optional>
++
++#include "base/numerics/safe_conversions.h"
++#include "build/build_config.h"
++#include "cc/paint/paint_flags.h"
++#include "cc/paint/paint_shader.h"
++#include "chrome/browser/hydrogen/color_math.h"
++#include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/themes/theme_service.h"
++#include "chrome/browser/themes/theme_service_factory.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "third_party/skia/include/core/SkTileMode.h"
++#include "ui/base/class_property.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/color/color_provider_key.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/native_theme/native_theme.h"
++#include "ui/views/widget/widget.h"
++
++#if BUILDFLAG(IS_WIN)
++#include "base/win/registry.h"
++#include "components/viz/common/features.h"
++#endif
++
++// An SkColor, held as the int that class properties support.
++DEFINE_UI_CLASS_PROPERTY_KEY(int, kHydrogenFrameTintKey, 0)
++
++namespace hydrogen {
++
++namespace {
++
++// Brand neutrals from the design guide.
++constexpr SkColor kDarkSurface = SkColorSetRGB(0x13, 0x18, 0x22);
++constexpr SkColor kLightSurface = SkColorSetRGB(0xF1, 0xF5, 0xF9);
++// The faintest text drawn on the surface, which the tint keeps readable.
++constexpr SkColor kDarkSecondaryText = SkColorSetRGB(0x94, 0xA3, 0xB8);
++constexpr SkColor kLightSecondaryText = SkColorSetRGB(0x47, 0x55, 0x69);
++// Brand gradient stops: cobalt, nebula pink, solar orange.
++constexpr SkColor kCobalt = SkColorSetRGB(0x35, 0x54, 0xE6);
++constexpr SkColor kPink = SkColorSetRGB(0xD9, 0x5F, 0x86);
++constexpr SkColor kOrange = SkColorSetRGB(0xFF, 0x8E, 0x3C);
++
++// How opaque the surface is over glass. Dark text on a light surface needs more
++// of it to stay readable over a busy desktop.
++constexpr SkAlpha kDarkGlassAlpha = 0xB8;
++constexpr SkAlpha kLightGlassAlpha = 0xD0;
++// The washes are laid out across the width of the sidebar.
++constexpr float kWashWidth = 280;
++
++std::optional<SkColor> WindowsAccentColor() {
++#if BUILDFLAG(IS_WIN)
++  DWORD abgr = 0;
++  base::win::RegKey key(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM",
++                        KEY_QUERY_VALUE);
++  if (key.ReadValueDW(L"AccentColor", &abgr) == ERROR_SUCCESS) {
++    return SkColorSetRGB(abgr & 0xFF, (abgr >> 8) & 0xFF, (abgr >> 16) & 0xFF);
++  }
++#endif
++  return std::nullopt;
++}
++
++void PaintWash(gfx::Canvas* canvas,
++               const gfx::Rect& bounds,
++               const gfx::PointF& center,
++               float radius,
++               SkColor color,
++               float alpha) {
++  const SkColor4f colors[] = {
++      SkColor4f::FromColor(
++          SkColorSetA(color, base::ClampRound<SkAlpha>(alpha * 0xFF))),
++      SkColor4f::FromColor(SkColorSetA(color, 0))};
++  cc::PaintFlags flags;
++  flags.setShader(cc::PaintShader::MakeRadialGradient(
++      SkPoint::Make(center.x(), center.y()), radius, colors, nullptr, 2,
++      SkTileMode::kClamp));
++  canvas->DrawRect(bounds, flags);
++}
++
++}  // namespace
++
++bool SurfacesEnabled(const BrowserView& browser_view) {
++  if (!browser_view.browser() || !browser_view.GetIsNormalType()) {
++    return false;
++  }
++  if (ui::NativeTheme::GetInstanceForNativeUi()->forced_colors() !=
++      ui::ColorProviderKey::ForcedColors::kNone) {
++    return false;
++  }
++  ThemeService* const theme_service =
++      ThemeServiceFactory::GetForProfile(browser_view.GetProfile());
++  return !theme_service || !theme_service->UsingExtensionTheme();
++}
++
++bool GlassAllowed() {
++#if BUILDFLAG(IS_WIN)
++  if (!features::ShouldRemoveRedirectionBitmap()) {
++    return false;
++  }
++  DWORD transparency = 1;
++  base::win::RegKey key(
++      HKEY_CURRENT_USER,
++      L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
++      KEY_QUERY_VALUE);
++  // A missing value means the default, which is on.
++  if (key.ReadValueDW(L"EnableTransparency", &transparency) != ERROR_SUCCESS) {
++    return true;
++  }
++  return transparency != 0;
++#else
++  return false;
++#endif
++}
++
++void SetFrameTint(BrowserView& browser_view, SkColor tint) {
++  if (GetFrameTint(browser_view) == tint) {
++    return;
++  }
++  browser_view.SetProperty(kHydrogenFrameTintKey, static_cast<int>(tint));
++  browser_view.SchedulePaint();
++}
++
++SkColor GetFrameTint(const BrowserView& browser_view) {
++  return static_cast<SkColor>(
++      browser_view.GetProperty(kHydrogenFrameTintKey));
++}
++
++void PaintFrameSurface(gfx::Canvas* canvas, const BrowserView& browser_view) {
++  const ui::ColorProvider* const colors = browser_view.GetColorProvider();
++  Profile* const profile = browser_view.GetProfile();
++  const views::Widget* const widget = browser_view.GetWidget();
++  if (!colors || !profile || !widget) {
++    return;
++  }
++
++  const SkColor frame = colors->GetColor(ui::kColorFrameActive);
++  const bool dark = color_utils::IsDark(frame);
++  ThemeService* const theme_service =
++      ThemeServiceFactory::GetForProfile(profile);
++  // Incognito windows and colours the user picked keep their own frame colour.
++  const bool own_color =
++      profile->IsOffTheRecord() ||
++      (theme_service && theme_service->GetUserColor().has_value());
++
++  SkColor surface = own_color      ? SkColorSetA(frame, SK_AlphaOPAQUE)
++                    : dark         ? kDarkSurface
++                                   : kLightSurface;
++  const SkColor tint = GetFrameTint(browser_view);
++  const bool tinted = !own_color && SkColorGetA(tint) > 0;
++  if (tinted) {
++    const SkColor opaque = SkColorSetA(tint, SK_AlphaOPAQUE);
++    const float amount = ReadableTintAmount(
++        surface, opaque, dark ? kDarkSecondaryText : kLightSecondaryText,
++        SkColorGetA(tint) / 255.0f);
++    surface = MixOklab(surface, opaque, amount);
++  }
++
++  const bool glass = GlassAllowed() && !widget->IsFullscreen();
++  const gfx::Rect bounds = browser_view.GetLocalBounds();
++  const SkAlpha alpha = !glass ? SK_AlphaOPAQUE
++                        : dark ? kDarkGlassAlpha
++                               : kLightGlassAlpha;
++  canvas->FillRect(bounds, SkColorSetA(surface, alpha));
++  if (own_color) {
++    return;
++  }
++
++  const PrefService* const prefs = profile->GetPrefs();
++  std::optional<SkColor> accent;
++  if (prefs->GetInteger(kPalettePref) ==
++      std::to_underlying(Palette::kWindowsAccent)) {
++    accent = WindowsAccentColor();
++  }
++
++  // The page's colour leads when there is one.
++  const float strength = (dark ? 1.0f : 0.65f) * (tinted ? 0.45f : 1.0f);
++  const float height = bounds.height();
++  const float radius = std::clamp(height * 0.45f, 220.0f, 520.0f);
++  const bool right = prefs->GetBoolean(prefs::kHeliumVerticalRightAligned);
++  auto x = [&](float fraction) {
++    const float from_edge = fraction * kWashWidth;
++    return right ? bounds.width() - from_edge : from_edge;
++  };
++  PaintWash(canvas, bounds, {x(0.18f), height * 0.12f}, radius,
++            accent.value_or(kCobalt), 0.20f * strength);
++  PaintWash(canvas, bounds, {x(0.84f), height * 0.50f}, radius * 0.85f,
++            accent.value_or(kPink), (accent ? 0.08f : 0.13f) * strength);
++  PaintWash(canvas, bounds, {x(0.50f), height * 0.94f}, radius * 0.9f,
++            accent.value_or(kOrange), (accent ? 0.10f : 0.14f) * strength);
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/frame_surface.h
+@@ -0,0 +1,39 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// The surface behind the browser chrome: the brand colours, a soft wash, the
++// tint taken from the page and, where Windows allows it, glass.
++
++#ifndef CHROME_BROWSER_HYDROGEN_FRAME_SURFACE_H_
++#define CHROME_BROWSER_HYDROGEN_FRAME_SURFACE_H_
++
++#include "third_party/skia/include/core/SkColor.h"
++
++class BrowserView;
++
++namespace gfx {
++class Canvas;
++}
++
++namespace hydrogen {
++
++// Whether this window draws the Hydrogen surface. Pop-ups, web apps, high
++// contrast mode and extension themes keep their own colours.
++bool SurfacesEnabled(const BrowserView& browser_view);
++
++// Whether the desktop may show through the surface: Windows 11 22H2 or later
++// with "Transparency effects" on. In battery saver, DWM itself replaces the
++// backdrop with a solid colour.
++bool GlassAllowed();
++
++// The tint mixed into the surface. Its alpha channel holds the amount.
++void SetFrameTint(BrowserView& browser_view, SkColor tint);
++SkColor GetFrameTint(const BrowserView& browser_view);
++
++// Paints the surface over the whole of `browser_view`.
++void PaintFrameSurface(gfx::Canvas* canvas, const BrowserView& browser_view);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_FRAME_SURFACE_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/prefs.h"
++
++#include <utility>
++
++#include "components/pref_registry/pref_registry_syncable.h"
++
++namespace hydrogen {
++
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
++  registry->RegisterIntegerPref(kTintStrengthPref,
++                                std::to_underlying(TintStrength::kMedium));
++  registry->RegisterIntegerPref(kPalettePref,
++                                std::to_underlying(Palette::kHydrogen));
++  registry->RegisterIntegerPref(kAutoCloseHoursPref, 0);
++  registry->RegisterBooleanPref(kAutoGroupPref, true);
++  registry->RegisterBooleanPref(kAiKeywordsAddedPref, false);
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -0,0 +1,35 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_PREFS_H_
++#define CHROME_BROWSER_HYDROGEN_PREFS_H_
++
++namespace user_prefs {
++class PrefRegistrySyncable;
++}
++
++namespace hydrogen {
++
++// How strongly the page's colour tints the browser frame: a TintStrength.
++inline constexpr char kTintStrengthPref[] = "hydrogen.theme.tint_strength";
++enum class TintStrength { kOff = 0, kSubtle = 1, kMedium = 2, kStrong = 3 };
++
++// The colours washed over the frame: a Palette.
++inline constexpr char kPalettePref[] = "hydrogen.theme.palette";
++enum class Palette { kHydrogen = 0, kWindowsAccent = 1 };
++
++// Hours after which an unused tab is closed. 0 means never.
++inline constexpr char kAutoCloseHoursPref[] = "hydrogen.tabs.auto_close_hours";
++
++// Whether tabs are grouped by site once there are several of one.
++inline constexpr char kAutoGroupPref[] = "hydrogen.tabs.auto_group";
++
++// Set once the AI search keywords were added, so that removing them sticks.
++inline constexpr char kAiKeywordsAddedPref[] = "hydrogen.ai.keywords_added";
++
++void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_PREFS_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/separate_login.cc
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/separate_login.h"
++
++#include "chrome/browser/profiles/profile.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/site_instance.h"
++#include "content/public/browser/storage_partition_config.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/page_transition_types.h"
++#include "url/gurl.h"
++
++namespace hydrogen {
++
++std::unique_ptr<content::WebContents> CreateSeparateLoginContents(
++    Profile& profile,
++    const GURL& url,
++    const std::string& name) {
++  const auto partition = content::StoragePartitionConfig::Create(
++      &profile, kSeparateLoginDomain, name, /*in_memory=*/false);
++  content::WebContents::CreateParams params(
++      &profile, content::SiteInstance::CreateForFixedStoragePartition(
++                    &profile, url, partition));
++  std::unique_ptr<content::WebContents> contents =
++      content::WebContents::Create(params);
++  contents->GetController().LoadURL(url, content::Referrer(),
++                                    ui::PAGE_TRANSITION_AUTO_TOPLEVEL,
++                                    std::string());
++  return contents;
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/separate_login.h
+@@ -0,0 +1,36 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_SEPARATE_LOGIN_H_
++#define CHROME_BROWSER_HYDROGEN_SEPARATE_LOGIN_H_
++
++#include <memory>
++#include <string>
++
++class GURL;
++class Profile;
++
++namespace content {
++class WebContents;
++}
++
++namespace hydrogen {
++
++// The storage partition domain of separate logins. Their data lives in
++// <profile>/Storage/ext/<domain>, which web app garbage collection must keep.
++inline constexpr char kSeparateLoginDomain[] = "hydrogenlogin";
++
++// A tab loading `url` whose cookies and storage are kept apart from the rest of
++// the profile, under `name`, across all of its navigations. Extensions apply to
++// it as they do to other tabs.
++// shortcut: session restore doesn't bring the partition back yet; the
++// per-Essential toggle needs to save the name with the tab.
++std::unique_ptr<content::WebContents> CreateSeparateLoginContents(
++    Profile& profile,
++    const GURL& url,
++    const std::string& name);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_SEPARATE_LOGIN_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/sidebar_header.cc
+@@ -0,0 +1,437 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/sidebar_header.h"
++
++#include <memory>
++#include <string>
++#include <utility>
++
++#include "base/callback_list.h"
++#include "base/functional/bind.h"
++#include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/ssl/chrome_security_state_util.h"
++#include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/security_state/core/security_state.h"
++#include "components/strings/grit/components_strings.h"
++#include "components/url_formatter/elide_url.h"
++#include "components/vector_icons/vector_icons.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/base/l10n/l10n_util.h"
++#include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
++#include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
++#include "ui/strings/grit/ui_strings.h"
++#include "ui/views/background.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/button/image_button.h"
++#include "ui/views/controls/button/image_button_factory.h"
++#include "ui/views/controls/button/label_button.h"
++#include "ui/views/controls/highlight_path_generator.h"
++#include "ui/views/widget/widget.h"
++#include "url/gurl.h"
++
++namespace hydrogen {
++
++namespace {
++
++constexpr int kSidePadding = 6;
++constexpr int kRowHeight = 28;
++constexpr int kRowGap = 6;
++constexpr int kPillHeight = 34;
++constexpr int kBottomGap = 8;
++constexpr gfx::Size kWindowButtonSize(30, kRowHeight);
++constexpr int kNavButtonWidth = 28;
++constexpr int kNavIconSize = 16;
++constexpr int kCornerRadius = 8;
++// The radius of the address field in the design guide.
++constexpr int kPillRadius = 11;
++// Narrower than this, navigation moves below the window buttons.
++constexpr int kOneRowWidth = 180;
++// Narrower than this (the collapsed strip), everything stacks in one column.
++constexpr int kColumnWidth = 96;
++
++// A translucent wash over the frame surface, light on dark and dark on light.
++SkColor Overlay(const views::View& view, SkAlpha alpha) {
++  const SkColor text =
++      view.GetColorProvider()->GetColor(ui::kColorLabelForeground);
++  return SkColorSetA(text, alpha);
++}
++
++}  // namespace
++
++// A minimize, maximize or close button drawn like the Windows one.
++// shortcut: no Windows 11 snap flyout on hover (Win+Z still opens it); report
++// HTMAXBUTTON from the frame's hit test if that is missed.
++class SidebarHeader::WindowButton : public views::Button {
++  METADATA_HEADER(WindowButton, views::Button)
++
++ public:
++  enum class Kind { kMinimize, kMaximize, kClose };
++
++  WindowButton(Kind kind, PressedCallback callback)
++      : views::Button(std::move(callback)), kind_(kind) {
++    SetPreferredSize(kWindowButtonSize);
++    views::InstallRoundRectHighlightPathGenerator(this, gfx::Insets(),
++                                                  kCornerRadius);
++    UpdateName();
++  }
++
++  void AddedToWidget() override {
++    views::Button::AddedToWidget();
++    active_changed_ =
++        GetWidget()->RegisterPaintAsActiveChangedCallback(base::BindRepeating(
++            &WindowButton::SchedulePaint, base::Unretained(this)));
++  }
++
++  void RemovedFromWidget() override {
++    active_changed_ = {};
++    views::Button::RemovedFromWidget();
++  }
++
++  void UpdateName() {
++    const bool maximized = GetWidget() && GetWidget()->IsMaximized();
++    const int id = kind_ == Kind::kMinimize ? IDS_APP_ACCNAME_MINIMIZE
++                   : kind_ == Kind::kClose  ? IDS_APP_ACCNAME_CLOSE
++                   : maximized              ? IDS_APP_ACCNAME_RESTORE
++                                            : IDS_APP_ACCNAME_MAXIMIZE;
++    const std::u16string name = l10n_util::GetStringUTF16(id);
++    SetAccessibleName(name);
++    SetTooltipText(name);
++    SchedulePaint();
++  }
++
++  // views::Button:
++  void StateChanged(ButtonState old_state) override { SchedulePaint(); }
++
++  void PaintButtonContents(gfx::Canvas* canvas) override {
++    const bool hovered = GetState() == STATE_HOVERED;
++    const bool pressed = GetState() == STATE_PRESSED;
++    SkColor glyph = GetColorProvider()->GetColor(ui::kColorLabelForeground);
++    // As in Windows title bars, the glyphs dim while the window is inactive.
++    if (GetWidget() && !GetWidget()->ShouldPaintAsActive() && !hovered) {
++      glyph = SkColorSetA(glyph, 0x80);
++    }
++    if (hovered || pressed) {
++      cc::PaintFlags fill;
++      fill.setAntiAlias(true);
++      if (kind_ == Kind::kClose) {
++        // The Windows close button red.
++        fill.setColor(pressed ? SkColorSetRGB(0xB2, 0x27, 0x1A)
++                              : SkColorSetRGB(0xC4, 0x2B, 0x1C));
++        glyph = SK_ColorWHITE;
++      } else {
++        fill.setColor(Overlay(*this, pressed ? 0x30 : 0x1C));
++      }
++      canvas->DrawRoundRect(GetLocalBounds(), kCornerRadius, fill);
++    }
++
++    cc::PaintFlags stroke;
++    stroke.setAntiAlias(true);
++    stroke.setColor(glyph);
++    stroke.setStyle(cc::PaintFlags::kStroke_Style);
++    stroke.setStrokeWidth(1);
++    const float left = (width() - 10) / 2.0f + 0.5f;
++    const float top = (height() - 10) / 2.0f + 0.5f;
++    switch (kind_) {
++      case Kind::kMinimize:
++        canvas->DrawLine(gfx::PointF(left, top + 5),
++                         gfx::PointF(left + 9, top + 5), stroke);
++        break;
++      case Kind::kMaximize:
++        if (GetWidget() && GetWidget()->IsMaximized()) {
++          canvas->DrawRoundRect(gfx::RectF(left, top + 2, 7, 7), 1.5f, stroke);
++          canvas->DrawLine(gfx::PointF(left + 2, top),
++                           gfx::PointF(left + 9, top), stroke);
++          canvas->DrawLine(gfx::PointF(left + 9, top),
++                           gfx::PointF(left + 9, top + 7), stroke);
++        } else {
++          canvas->DrawRoundRect(gfx::RectF(left, top, 9, 9), 1.5f, stroke);
++        }
++        break;
++      case Kind::kClose:
++        canvas->DrawLine(gfx::PointF(left, top),
++                         gfx::PointF(left + 9, top + 9), stroke);
++        canvas->DrawLine(gfx::PointF(left + 9, top),
++                         gfx::PointF(left, top + 9), stroke);
++        break;
++    }
++  }
++
++ private:
++  const Kind kind_;
++  base::CallbackListSubscription active_changed_;
++};
++
++BEGIN_METADATA(SidebarHeader, WindowButton)
++END_METADATA
++
++// The address of the page, shortened to its host.
++class SidebarHeader::UrlPill : public views::LabelButton {
++  METADATA_HEADER(UrlPill, views::LabelButton)
++
++ public:
++  explicit UrlPill(PressedCallback callback)
++      : views::LabelButton(std::move(callback)) {
++    SetImageLabelSpacing(8);
++    SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(0, 12)));
++    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++    views::InstallRoundRectHighlightPathGenerator(this, gfx::Insets(),
++                                                  kPillRadius);
++  }
++
++  void SetIcon(const gfx::VectorIcon& icon, ui::ColorId color) {
++    SetImageModel(STATE_NORMAL,
++                  ui::ImageModel::FromVectorIcon(icon, color, 14));
++  }
++
++  // Without room for text, only the icon shows.
++  void SetAddress(const std::u16string& address) {
++    address_ = address;
++    UpdateText();
++  }
++  void SetCompact(bool compact) {
++    if (compact_ != compact) {
++      compact_ = compact;
++      SetBorder(views::CreateEmptyBorder(
++          gfx::Insets::VH(0, compact ? 8 : 12)));
++      UpdateText();
++    }
++  }
++
++  // views::LabelButton:
++  void StateChanged(ButtonState old_state) override {
++    views::LabelButton::StateChanged(old_state);
++    UpdateBackground();
++  }
++  void OnThemeChanged() override {
++    views::LabelButton::OnThemeChanged();
++    UpdateBackground();
++  }
++
++ private:
++  void UpdateText() {
++    SetText(compact_ ? std::u16string() : address_);
++    SetAccessibleName(address_);
++  }
++
++  void UpdateBackground() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const SkAlpha alpha = GetState() == STATE_PRESSED   ? 0x26
++                          : GetState() == STATE_HOVERED ? 0x1C
++                                                        : 0x10;
++    SetBackground(views::CreateRoundedRectBackground(Overlay(*this, alpha),
++                                                     kPillRadius));
++  }
++
++  std::u16string address_;
++  bool compact_ = false;
++};
++
++BEGIN_METADATA(SidebarHeader, UrlPill)
++END_METADATA
++
++SidebarHeader::SidebarHeader(BrowserView& browser_view)
++    : browser_view_(browser_view) {
++  auto widget_action = [this](void (*action)(views::Widget*)) {
++    return base::BindRepeating(
++        [](SidebarHeader* header, void (*run)(views::Widget*)) {
++          if (views::Widget* widget = header->GetWidget()) {
++            run(widget);
++          }
++        },
++        base::Unretained(this), action);
++  };
++  minimize_ = AddChildView(std::make_unique<WindowButton>(
++      WindowButton::Kind::kMinimize,
++      widget_action([](views::Widget* widget) { widget->Minimize(); })));
++  maximize_ = AddChildView(std::make_unique<WindowButton>(
++      WindowButton::Kind::kMaximize, widget_action([](views::Widget* widget) {
++        widget->IsMaximized() ? widget->Restore() : widget->Maximize();
++      })));
++  close_ = AddChildView(std::make_unique<WindowButton>(
++      WindowButton::Kind::kClose, widget_action([](views::Widget* widget) {
++        widget->CloseWithReason(
++            views::Widget::ClosedReason::kCloseButtonClicked);
++      })));
++
++  auto command = [this](int id) {
++    return base::BindRepeating(
++        [](SidebarHeader* header, int run) {
++          chrome::ExecuteCommand(header->browser_view_->browser(), run);
++        },
++        base::Unretained(this), id);
++  };
++  auto nav_button = [this, &command](int id, const gfx::VectorIcon& icon,
++                                     const std::u16string& name) {
++    auto button = views::CreateVectorImageButtonWithNativeTheme(
++        command(id), icon, kNavIconSize);
++    button->SetAccessibleName(name);
++    button->SetTooltipText(name);
++    button->SetPreferredSize(gfx::Size(kNavButtonWidth, kRowHeight));
++    views::InstallRoundRectHighlightPathGenerator(button.get(), gfx::Insets(),
++                                                  kCornerRadius);
++    return AddChildView(std::move(button));
++  };
++  // shortcut: English only; move to string resources if Hydrogen is
++  // translated.
++  back_ = nav_button(IDC_BACK, vector_icons::kArrowBackIcon, u"Back");
++  forward_ =
++      nav_button(IDC_FORWARD, vector_icons::kArrowForwardIcon, u"Forward");
++  reload_ = nav_button(IDC_RELOAD, vector_icons::kRefreshIcon, u"Reload");
++  pill_ = AddChildView(std::make_unique<UrlPill>(command(IDC_FOCUS_LOCATION)));
++
++  TabStripModel* const model = browser_view.browser()->GetTabStripModel();
++  model->AddObserver(this);
++  Observe(model->GetActiveWebContents());
++  Update();
++}
++
++SidebarHeader::~SidebarHeader() = default;
++
++bool SidebarHeader::IsPositionInWindowCaption(const gfx::Point& point) const {
++  for (const views::View* child : children()) {
++    if (child->GetVisible() && child->bounds().Contains(point)) {
++      return false;
++    }
++  }
++  return true;
++}
++
++gfx::Size SidebarHeader::CalculatePreferredSize(
++    const views::SizeBounds& available_size) const {
++  const int width = available_size.width().value_or(kOneRowWidth);
++  int height = kRowHeight;
++  if (width < kColumnWidth) {
++    height = 3 * kRowHeight;
++  } else if (width < kOneRowWidth) {
++    height = 2 * kRowHeight + kRowGap;
++  }
++  return gfx::Size(width, height + kRowGap + kPillHeight + kBottomGap);
++}
++
++void SidebarHeader::Layout(PassKey) {
++  const bool column = width() < kColumnWidth;
++  const bool one_row = width() >= kOneRowWidth;
++  views::View* const window_buttons[] = {minimize_.get(), maximize_.get(),
++                                         close_.get()};
++  views::View* const nav_buttons[] = {back_.get(), forward_.get(),
++                                      reload_.get()};
++
++  int x = kSidePadding;
++  int y = 0;
++  for (views::View* button : window_buttons) {
++    if (column) {
++      button->SetBounds((width() - kWindowButtonSize.width()) / 2, y,
++                        kWindowButtonSize.width(), kRowHeight);
++      y += kRowHeight;
++    } else {
++      button->SetBounds(x, 0, kWindowButtonSize.width(), kRowHeight);
++      x += kWindowButtonSize.width();
++    }
++  }
++  if (!column) {
++    y = kRowHeight;
++    int nav_x = width() - kSidePadding - 3 * kNavButtonWidth;
++    int nav_y = 0;
++    if (!one_row) {
++      nav_x = kSidePadding;
++      nav_y = y + kRowGap;
++      y = nav_y + kRowHeight;
++    }
++    for (views::View* button : nav_buttons) {
++      button->SetBounds(nav_x, nav_y, kNavButtonWidth, kRowHeight);
++      nav_x += kNavButtonWidth;
++    }
++  }
++  for (views::View* button : nav_buttons) {
++    button->SetVisible(!column);
++  }
++  pill_->SetCompact(column);
++  pill_->SetBounds(kSidePadding, y + kRowGap,
++                   std::max(0, width() - 2 * kSidePadding), kPillHeight);
++  maximize_->UpdateName();
++}
++
++void SidebarHeader::AddedToWidget() {
++  Update();
++}
++
++void SidebarHeader::OnTabStripModelChanged(
++    TabStripModel* tab_strip_model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  if (web_contents() != tab_strip_model->GetActiveWebContents()) {
++    Observe(tab_strip_model->GetActiveWebContents());
++    Update();
++  }
++}
++
++void SidebarHeader::DidStartNavigation(content::NavigationHandle* handle) {
++  if (handle->IsInPrimaryMainFrame()) {
++    Update();
++  }
++}
++
++void SidebarHeader::DidFinishNavigation(content::NavigationHandle* handle) {
++  if (handle->IsInPrimaryMainFrame()) {
++    Update();
++  }
++}
++
++void SidebarHeader::DidChangeVisibleSecurityState() {
++  Update();
++}
++
++void SidebarHeader::Update() {
++  content::WebContents* const contents = web_contents();
++  back_->SetEnabled(contents && chrome::CanGoBack(contents));
++  forward_->SetEnabled(contents && chrome::CanGoForward(contents));
++
++  // The committed URL, so that the pill never names a site other than the one
++  // on screen.
++  const GURL url = contents ? contents->GetLastCommittedURL() : GURL();
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    pill_->SetIcon(vector_icons::kSearchIcon, ui::kColorIcon);
++    const bool blank = !url.is_valid() || url.SchemeIs("chrome") ||
++                       url.IsAboutBlank();
++    pill_->SetAddress(
++        blank ? u"Search or enter address"
++              : url_formatter::FormatUrlForDisplayOmitSchemePathAndTrivialSubdomains(
++                    url));
++    pill_->SetTooltipText(std::u16string());
++    return;
++  }
++
++  const security_state::SecurityLevel level =
++      chrome_security_state::GetSecurityLevel(contents);
++  if (level == security_state::SECURE) {
++    pill_->SetIcon(vector_icons::kLockIcon, ui::kColorIcon);
++  } else if (level == security_state::DANGEROUS) {
++    pill_->SetIcon(vector_icons::kWarningIcon, ui::kColorAlertHighSeverity);
++  } else if (level == security_state::WARNING) {
++    pill_->SetIcon(vector_icons::kWarningIcon, ui::kColorIcon);
++  } else {
++    pill_->SetIcon(vector_icons::kInfoIcon, ui::kColorIcon);
++  }
++  const std::u16string host =
++      url_formatter::FormatUrlForDisplayOmitSchemePathAndTrivialSubdomains(url);
++  pill_->SetAddress(host);
++  pill_->SetTooltipText(host);
++}
++
++BEGIN_METADATA(SidebarHeader)
++END_METADATA
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/sidebar_header.h
+@@ -0,0 +1,74 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_SIDEBAR_HEADER_H_
++#define CHROME_BROWSER_HYDROGEN_SIDEBAR_HEADER_H_
++
++#include "base/memory/raw_ptr.h"
++#include "base/memory/raw_ref.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "ui/base/metadata/metadata_header_macros.h"
++#include "ui/views/view.h"
++
++class BrowserView;
++
++namespace views {
++class ImageButton;
++}
++
++namespace hydrogen {
++
++// The top of the sidebar while the toolbar is hidden: window controls,
++// navigation buttons and the address of the page, in a pill that opens the
++// address bar.
++class SidebarHeader : public views::View,
++                      public TabStripModelObserver,
++                      public content::WebContentsObserver {
++  METADATA_HEADER(SidebarHeader, views::View)
++
++ public:
++  explicit SidebarHeader(BrowserView& browser_view);
++  SidebarHeader(const SidebarHeader&) = delete;
++  SidebarHeader& operator=(const SidebarHeader&) = delete;
++  ~SidebarHeader() override;
++
++  // Whether `point`, in this view, may drag the window.
++  bool IsPositionInWindowCaption(const gfx::Point& point) const;
++
++  // views::View:
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override;
++  void Layout(PassKey) override;
++  void AddedToWidget() override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(TabStripModel* tab_strip_model,
++                              const TabStripModelChange& change,
++                              const TabStripSelectionChange& selection) override;
++
++  // content::WebContentsObserver:
++  void DidStartNavigation(content::NavigationHandle* handle) override;
++  void DidFinishNavigation(content::NavigationHandle* handle) override;
++  void DidChangeVisibleSecurityState() override;
++
++ private:
++  class UrlPill;
++  class WindowButton;
++
++  void Update();
++
++  const raw_ref<BrowserView> browser_view_;
++  raw_ptr<WindowButton> minimize_ = nullptr;
++  raw_ptr<WindowButton> maximize_ = nullptr;
++  raw_ptr<WindowButton> close_ = nullptr;
++  raw_ptr<views::ImageButton> back_ = nullptr;
++  raw_ptr<views::ImageButton> forward_ = nullptr;
++  raw_ptr<views::ImageButton> reload_ = nullptr;
++  raw_ptr<UrlPill> pill_ = nullptr;
++};
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_SIDEBAR_HEADER_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/site.cc
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/site.h"
++
++#include "net/base/registry_controlled_domains/registry_controlled_domain.h"
++#include "url/gurl.h"
++
++namespace hydrogen {
++
++std::string SiteOf(const GURL& url) {
++  std::string domain = net::registry_controlled_domains::GetDomainAndRegistry(
++      url, net::registry_controlled_domains::INCLUDE_PRIVATE_REGISTRIES);
++  return domain.empty() ? std::string(url.host()) : domain;
++}
++
++bool IsSameSite(const GURL& a, const GURL& b) {
++  return a.SchemeIsHTTPOrHTTPS() && b.SchemeIsHTTPOrHTTPS() &&
++         SiteOf(a) == SiteOf(b);
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/site.h
+@@ -0,0 +1,23 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_SITE_H_
++#define CHROME_BROWSER_HYDROGEN_SITE_H_
++
++#include <string>
++
++class GURL;
++
++namespace hydrogen {
++
++// The registrable domain of `url` (smile.amazon.com gives amazon.com), or its
++// host where there is none, as for IP addresses and localhost.
++std::string SiteOf(const GURL& url);
++
++// Whether both are web pages of one site, over either scheme.
++bool IsSameSite(const GURL& a, const GURL& b);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_SITE_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/tab_housekeeper.cc
+@@ -0,0 +1,308 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/tab_housekeeper.h"
++
++#include <algorithm>
++#include <vector>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/hash/hash.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
++#include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/hydrogen/site.h"
++#include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
++#include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom-shared.h"
++#include "chrome/browser/ui/tabs/tab_enums.h"
++#include "chrome/browser/ui/tabs/tab_group_model.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "components/download/public/common/download_item.h"
++#include "components/performance_manager/public/performance_manager.h"
++#include "components/prefs/pref_service.h"
++#include "components/tab_groups/tab_group_color.h"
++#include "components/tab_groups/tab_group_visual_data.h"
++#include "components/tabs/public/tab_group.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/browser_context.h"
++#include "content/public/browser/devtools_agent_host.h"
++#include "content/public/browser/download_item_utils.h"
++#include "content/public/browser/download_manager.h"
++#include "content/public/browser/navigation_controller.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "ui/aura/env.h"
++#include "url/gurl.h"
++
++namespace hydrogen {
++
++namespace {
++
++constexpr size_t kTabsPerGroup = 3;
++constexpr base::TimeDelta kCloseCheckInterval = base::Minutes(1);
++// Lets a burst of tab changes settle first.
++constexpr base::TimeDelta kGroupingDelay = base::Milliseconds(500);
++// For testing auto-close: replaces the hours in the preferences by seconds.
++constexpr char kAutoCloseSecondsSwitch[] = "hydrogen-auto-close-seconds";
++
++bool HasRunningDownload(content::WebContents* contents) {
++  content::DownloadManager::DownloadVector downloads;
++  contents->GetBrowserContext()->GetDownloadManager()->GetAllDownloads(
++      &downloads);
++  return std::ranges::any_of(downloads, [contents](const auto& item) {
++    return item->GetState() == download::DownloadItem::IN_PROGRESS &&
++           content::DownloadItemUtils::GetWebContents(item) == contents;
++  });
++}
++
++std::u16string GroupName(const std::string& site) {
++  std::string name = site.substr(0, site.find('.'));
++  if (!name.empty()) {
++    name[0] = base::ToUpperASCII(name[0]);
++  }
++  return base::UTF8ToUTF16(name);
++}
++
++// Marks tabs that the user grouped, ungrouped or moved. Grouping leaves them.
++class PlacedByHand : public content::WebContentsUserData<PlacedByHand> {
++ public:
++  ~PlacedByHand() override = default;
++
++ private:
++  explicit PlacedByHand(content::WebContents* contents)
++      : content::WebContentsUserData<PlacedByHand>(*contents) {}
++
++  friend content::WebContentsUserData<PlacedByHand>;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(PlacedByHand);
++
++base::TimeDelta TestInterval() {
++  int seconds = 0;
++  const base::CommandLine& command_line =
++      *base::CommandLine::ForCurrentProcess();
++  if (base::StringToInt(
++          command_line.GetSwitchValueASCII(kAutoCloseSecondsSwitch),
++          &seconds) &&
++      seconds > 0) {
++    return base::Seconds(seconds);
++  }
++  return base::TimeDelta();
++}
++
++}  // namespace
++
++TabHousekeeper::TabHousekeeper(TabStripModel* model, PrefService* prefs)
++    : model_(model), prefs_(prefs) {
++  model_->AddObserver(this);
++  const base::TimeDelta test = TestInterval();
++  close_timer_.Start(
++      FROM_HERE, test.is_positive() ? test : kCloseCheckInterval,
++      base::BindRepeating(&TabHousekeeper::CloseUnusedTabs,
++                          base::Unretained(this)));
++  ScheduleGrouping();
++}
++
++TabHousekeeper::~TabHousekeeper() = default;
++
++void TabHousekeeper::OnTabStripModelChanged(
++    TabStripModel* tab_strip_model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  if (change.type() == TabStripModelChange::kMoved && !grouping_) {
++    if (content::WebContents* contents = change.GetMove()->contents) {
++      PlacedByHand::CreateForWebContents(contents);
++    }
++  }
++  if (change.type() == TabStripModelChange::kInserted) {
++    ScheduleGrouping();
++  }
++}
++
++void TabHousekeeper::OnTabChangedAt(tabs::TabInterface* tab,
++                                    TabChangeType change_type) {
++  ScheduleGrouping();
++}
++
++void TabHousekeeper::TabGroupedStateChanged(
++    TabStripModel* tab_strip_model,
++    std::optional<tab_groups::TabGroupId> old_group,
++    std::optional<tab_groups::TabGroupId> new_group,
++    tabs::TabInterface* tab,
++    int index) {
++  if (!grouping_ && tab && tab->GetContents()) {
++    PlacedByHand::CreateForWebContents(tab->GetContents());
++  }
++}
++
++void TabHousekeeper::OnTabStripModelDestroyed(TabStripModel* tab_strip_model) {
++  close_timer_.Stop();
++  group_timer_.Stop();
++  model_ = nullptr;
++}
++
++std::optional<base::TimeDelta> TabHousekeeper::CloseAfter() const {
++  const base::TimeDelta test = TestInterval();
++  if (test.is_positive()) {
++    return test;
++  }
++  const int hours = prefs_->GetInteger(kAutoCloseHoursPref);
++  if (hours <= 0) {
++    return std::nullopt;
++  }
++  return base::Hours(hours);
++}
++
++// Whether closing the tab at `index` loses nothing that reopening it (or the
++// history) wouldn't bring back.
++bool TabHousekeeper::MayClose(int index, base::TimeDelta unused_for) const {
++  if (model_->IsTabInForeground(index) || model_->IsTabPinned(index) ||
++      model_->GetSplitForTab(index)) {
++    return false;
++  }
++  content::WebContents* const contents = model_->GetWebContentsAt(index);
++  const base::Time last_active = contents->GetLastActiveTime();
++  if (last_active.is_null() ||
++      base::Time::Now() - last_active < unused_for) {
++    return false;
++  }
++  // shortcut: uploads a script makes in a loaded page aren't seen; protect
++  // them if sites that upload in background tabs lose work.
++  if (content::DevToolsAgentHost::IsDebuggerAttached(contents) ||
++      contents->IsLoading() || HasRunningDownload(contents)) {
++    return false;
++  }
++  // Unloaded tabs have no page state left to lose.
++  if (contents->WasDiscarded() || contents->GetController().NeedsReload()) {
++    return true;
++  }
++  if (contents->NeedToFireBeforeUnloadOrUnloadEvents()) {
++    return false;
++  }
++  // Memory Saver's rules: audio, picture-in-picture, edited forms, camera,
++  // microphone and screen sharing, among others, protect a tab.
++  if (!performance_manager::PerformanceManager::IsAvailable()) {
++    return false;
++  }
++  auto* const policy =
++      performance_manager::policies::DiscardEligibilityPolicy::GetFromGraph(
++          performance_manager::PerformanceManager::GetGraph());
++  const base::WeakPtr<performance_manager::PageNode> page =
++      performance_manager::PerformanceManager::GetPrimaryPageNodeForWebContents(
++          contents);
++  return policy && page &&
++         policy->CanDiscard(page.get(),
++                            ::mojom::LifecycleUnitDiscardReason::PROACTIVE,
++                            /*ignore_recent_visibility=*/true) ==
++             performance_manager::policies::CanDiscardResult::kEligible;
++}
++
++void TabHousekeeper::CloseUnusedTabs() {
++  const std::optional<base::TimeDelta> unused_for = CloseAfter();
++  if (!model_ || !unused_for) {
++    return;
++  }
++  // From the end, so that earlier indices stay valid. The last tab stays, as
++  // closing it would close the window.
++  for (int i = model_->count() - 1; i >= 0 && model_->count() > 1; --i) {
++    if (i < model_->count() && MayClose(i, *unused_for)) {
++      model_->CloseWebContentsAt(i,
++                                 TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
++    }
++  }
++}
++
++void TabHousekeeper::ScheduleGrouping() {
++  if (!group_timer_.IsRunning()) {
++    group_timer_.Start(FROM_HERE, kGroupingDelay,
++                       base::BindOnce(&TabHousekeeper::GroupTabs,
++                                      base::Unretained(this)));
++  }
++}
++
++// A group of this site from before, such as one restored with the session.
++std::optional<tab_groups::TabGroupId> TabHousekeeper::FindGroup(
++    const std::string& site) const {
++  std::map<tab_groups::TabGroupId, bool> only_site;
++  for (int i = 0; i < model_->count(); ++i) {
++    if (const auto group = model_->GetTabGroupForTab(i)) {
++      const bool matches =
++          SiteOf(model_->GetWebContentsAt(i)->GetLastCommittedURL()) == site;
++      auto [it, added] = only_site.emplace(*group, matches);
++      it->second = it->second && matches;
++    }
++  }
++  const auto made = groups_.find(site);
++  if (made != groups_.end() && only_site.contains(made->second)) {
++    return made->second;
++  }
++  for (const auto& [group, matches] : only_site) {
++    const TabGroup* const data = model_->group_model()->GetTabGroup(group);
++    if (matches && data->visual_data()->title() == GroupName(site)) {
++      return group;
++    }
++  }
++  return std::nullopt;
++}
++
++bool TabHousekeeper::GroupOnce() {
++  std::map<std::string, std::vector<int>> loose;
++  for (int i = 0; i < model_->count(); ++i) {
++    content::WebContents* const contents = model_->GetWebContentsAt(i);
++    const GURL& url = contents->GetLastCommittedURL();
++    if (url.SchemeIsHTTPOrHTTPS() && !model_->IsTabPinned(i) &&
++        !model_->GetTabGroupForTab(i) && !model_->GetSplitForTab(i) &&
++        !PlacedByHand::FromWebContents(contents)) {
++      loose[SiteOf(url)].push_back(i);
++    }
++  }
++
++  for (const auto& [site, indices] : loose) {
++    if (const auto existing = FindGroup(site)) {
++      model_->AddToExistingGroup(indices, *existing);
++      return true;
++    }
++    if (indices.size() < kTabsPerGroup) {
++      continue;
++    }
++
++    const tab_groups::TabGroupId group = model_->AddToNewGroup(indices);
++    groups_.insert_or_assign(site, group);
++    // One of the colours after grey, the same each time for a site.
++    const auto color = static_cast<tab_groups::TabGroupColorId>(
++        1 + base::PersistentHash(site) %
++                (static_cast<int>(
++                     tab_groups::TabGroupColorId::kNumEntries) -
++                 1));
++    model_->ChangeTabGroupVisuals(
++        group,
++        tab_groups::TabGroupVisualData(GroupName(site), color),
++        /*is_customized=*/true);
++    return true;
++  }
++  return false;
++}
++
++void TabHousekeeper::GroupTabs() {
++  if (!model_ || !model_->SupportsTabGroups() ||
++      !prefs_->GetBoolean(kAutoGroupPref) || model_->closing_all()) {
++    return;
++  }
++  // Tabs don't move while the mouse may be dragging one.
++  if (aura::Env::GetInstance()->IsMouseButtonDown()) {
++    ScheduleGrouping();
++    return;
++  }
++  // Grouping moves tabs, so each change starts from fresh indices. The bound
++  // only guards against a change that fails to take.
++  grouping_ = true;
++  for (int i = 0; i < 100 && GroupOnce(); ++i) {
++  }
++  grouping_ = false;
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/tab_housekeeper.h
+@@ -0,0 +1,73 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_TAB_HOUSEKEEPER_H_
++#define CHROME_BROWSER_HYDROGEN_TAB_HOUSEKEEPER_H_
++
++#include <map>
++#include <optional>
++#include <string>
++
++#include "base/memory/raw_ptr.h"
++#include "base/time/time.h"
++#include "base/timer/timer.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "components/tab_groups/tab_group_id.h"
++
++class PrefService;
++class TabStripModel;
++
++namespace content {
++class WebContents;
++}
++
++namespace hydrogen {
++
++// Keeps one window's tab list tidy: closes tabs unused for the time set in the
++// preferences, and groups tabs of a site once there are three.
++class TabHousekeeper : public TabStripModelObserver {
++ public:
++  TabHousekeeper(TabStripModel* model, PrefService* prefs);
++  TabHousekeeper(const TabHousekeeper&) = delete;
++  TabHousekeeper& operator=(const TabHousekeeper&) = delete;
++  ~TabHousekeeper() override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(TabStripModel* tab_strip_model,
++                              const TabStripModelChange& change,
++                              const TabStripSelectionChange& selection) override;
++  void OnTabChangedAt(tabs::TabInterface* tab,
++                      TabChangeType change_type) override;
++  void TabGroupedStateChanged(
++      TabStripModel* tab_strip_model,
++      std::optional<tab_groups::TabGroupId> old_group,
++      std::optional<tab_groups::TabGroupId> new_group,
++      tabs::TabInterface* tab,
++      int index) override;
++  void OnTabStripModelDestroyed(TabStripModel* tab_strip_model) override;
++
++ private:
++  std::optional<base::TimeDelta> CloseAfter() const;
++  bool MayClose(int index, base::TimeDelta unused_for) const;
++  void CloseUnusedTabs();
++
++  void ScheduleGrouping();
++  std::optional<tab_groups::TabGroupId> FindGroup(
++      const std::string& site) const;
++  // Makes at most one change, and returns whether it made one.
++  bool GroupOnce();
++  void GroupTabs();
++
++  raw_ptr<TabStripModel> model_;
++  const raw_ptr<PrefService> prefs_;
++  base::RepeatingTimer close_timer_;
++  base::OneShotTimer group_timer_;
++  // The groups made here, by the site they hold.
++  std::map<std::string, tab_groups::TabGroupId> groups_;
++  bool grouping_ = false;
++};
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_TAB_HOUSEKEEPER_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/tint_controller.cc
+@@ -0,0 +1,189 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/tint_controller.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <vector>
++
++#include "base/functional/bind.h"
++#include "base/numerics/safe_conversions.h"
++#include "base/time/time.h"
++#include "chrome/browser/hydrogen/color_math.h"
++#include "chrome/browser/hydrogen/frame_surface.h"
++#include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "components/favicon/content/content_favicon_driver.h"
++#include "components/prefs/pref_service.h"
++#include "components/tabs/public/tab_interface.h"
++#include "content/public/browser/web_contents.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/image/image.h"
++#include "url/gurl.h"
++
++namespace hydrogen {
++
++namespace {
++
++constexpr base::TimeDelta kCrossFade = base::Milliseconds(300);
++// How much of the page's colour each TintStrength mixes in.
++constexpr std::array<float, 4> kAmounts = {0.0f, 0.14f, 0.24f, 0.36f};
++// Colours with less chroma than this don't tint.
++constexpr float kMinTintChroma = 0.02f;
++
++std::optional<SkColor> Colorful(std::optional<SkColor> color) {
++  if (!color || SkColorGetA(*color) < 0x80) {
++    return std::nullopt;
++  }
++  const Oklab lab = ToOklab(*color);
++  if (std::hypot(lab.a, lab.b) < kMinTintChroma) {
++    return std::nullopt;
++  }
++  return color;
++}
++
++std::optional<SkColor> FaviconColor(content::WebContents* contents) {
++  auto* const driver =
++      favicon::ContentFaviconDriver::FromWebContents(contents);
++  if (!driver || !driver->FaviconIsValid()) {
++    return std::nullopt;
++  }
++  const SkBitmap bitmap = driver->GetFavicon().AsBitmap();
++  if (bitmap.drawsNothing()) {
++    return std::nullopt;
++  }
++  // Large icons are sampled on a grid of at most 48 by 48.
++  const int step = std::max(1, std::max(bitmap.width(), bitmap.height()) / 48);
++  std::vector<Argb> pixels;
++  for (int y = 0; y < bitmap.height(); y += step) {
++    for (int x = 0; x < bitmap.width(); x += step) {
++      pixels.push_back(bitmap.getColor(x, y));
++    }
++  }
++  return DominantColor(pixels);
++}
++
++}  // namespace
++
++TintController::TintController(BrowserView& browser_view)
++    : browser_view_(browser_view),
++      animation_(kCrossFade, gfx::LinearAnimation::kDefaultFrameRate, this) {
++  prefs_.Init(browser_view.GetProfile()->GetPrefs());
++  prefs_.Add(kTintStrengthPref, base::BindRepeating(&TintController::Update,
++                                                    base::Unretained(this)));
++  prefs_.Add(kPalettePref,
++             base::BindRepeating(
++                 [](BrowserView* view) { view->SchedulePaint(); },
++                 base::Unretained(&browser_view)));
++  TabStripModel* const model = browser_view.browser()->GetTabStripModel();
++  model->AddObserver(this);
++  Observe(model->GetActiveWebContents());
++  Update();
++}
++
++TintController::~TintController() = default;
++
++void TintController::OnTabStripModelChanged(
++    TabStripModel* tab_strip_model,
++    const TabStripModelChange& change,
++    const TabStripSelectionChange& selection) {
++  if (web_contents() != tab_strip_model->GetActiveWebContents()) {
++    Observe(tab_strip_model->GetActiveWebContents());
++    Update();
++  }
++}
++
++void TintController::OnTabChangedAt(tabs::TabInterface* tab,
++                                    TabChangeType change_type) {
++  // Among other things, the favicon may have arrived.
++  if (tab->GetContents() == web_contents()) {
++    Update();
++  }
++}
++
++void TintController::PrimaryPageChanged(content::Page& page) {
++  Update();
++}
++
++void TintController::DidChangeThemeColor() {
++  Update();
++}
++
++void TintController::OnBackgroundColorChanged() {
++  Update();
++}
++
++std::optional<SkColor> TintController::PageColor() {
++  content::WebContents* const contents = web_contents();
++  if (!contents || browser_view_->GetProfile()->IsOffTheRecord()) {
++    return std::nullopt;
++  }
++  const GURL& url = contents->GetLastCommittedURL();
++  if (!url.SchemeIsHTTPOrHTTPS() && !url.SchemeIsFile() &&
++      !url.SchemeIs("data")) {
++    return std::nullopt;
++  }
++  if (auto color = Colorful(contents->GetThemeColor())) {
++    return color;
++  }
++  if (auto color = FaviconColor(contents)) {
++    return color;
++  }
++  return Colorful(contents->GetBackgroundColor());
++}
++
++void TintController::Update() {
++  const int strength = std::clamp(
++      browser_view_->GetProfile()->GetPrefs()->GetInteger(kTintStrengthPref), 0,
++      static_cast<int>(kAmounts.size()) - 1);
++  const std::optional<SkColor> page = PageColor();
++
++  SkColor target = SkColorSetA(target_, 0);
++  if (page && strength > 0) {
++    target = SkColorSetA(
++        SoftenForTint(*page),
++        base::ClampRound<SkAlpha>(kAmounts[strength] * 0xFF));
++  }
++  if (target == target_) {
++    return;
++  }
++  // Start from what is on screen, so that quick tab switches don't jump.
++  start_ = GetFrameTint(*browser_view_);
++  // Fading in from no tint keeps the hue fixed and raises only the amount.
++  if (SkColorGetA(start_) == 0) {
++    start_ = SkColorSetA(target, 0);
++  }
++  target_ = target;
++  animation_.Stop();
++  animation_.Start();
++}
++
++void TintController::Apply(double progress) {
++  const float t = static_cast<float>(
++      gfx::Tween::CalculateValue(gfx::Tween::EASE_IN_OUT, progress));
++  // A fade out keeps the hue it started with.
++  const SkColor end_hue = SkColorGetA(target_) ? target_ : start_;
++  const SkColor mixed =
++      MixOklab(SkColorSetA(start_, 0xFF), SkColorSetA(end_hue, 0xFF), t);
++  const SkAlpha alpha = base::ClampRound<SkAlpha>(
++      std::lerp(static_cast<float>(SkColorGetA(start_)),
++                static_cast<float>(SkColorGetA(target_)), t));
++  SetFrameTint(*browser_view_, SkColorSetA(mixed, alpha));
++}
++
++void TintController::AnimationProgressed(const gfx::Animation* animation) {
++  Apply(animation->GetCurrentValue());
++}
++
++void TintController::AnimationEnded(const gfx::Animation* animation) {
++  Apply(1.0);
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/tint_controller.h
+@@ -0,0 +1,64 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_TINT_CONTROLLER_H_
++#define CHROME_BROWSER_HYDROGEN_TINT_CONTROLLER_H_
++
++#include <optional>
++
++#include "base/memory/raw_ref.h"
++#include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "components/prefs/pref_change_registrar.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/animation/animation_delegate.h"
++#include "ui/gfx/animation/linear_animation.h"
++
++class BrowserView;
++
++namespace hydrogen {
++
++// Tints a window's frame surface after the page in its active tab, taken from
++// the page's theme colour, else its favicon, else its background, and
++// cross-fades between them.
++class TintController : public TabStripModelObserver,
++                       public content::WebContentsObserver,
++                       public gfx::AnimationDelegate {
++ public:
++  explicit TintController(BrowserView& browser_view);
++  TintController(const TintController&) = delete;
++  TintController& operator=(const TintController&) = delete;
++  ~TintController() override;
++
++  // TabStripModelObserver:
++  void OnTabStripModelChanged(TabStripModel* tab_strip_model,
++                              const TabStripModelChange& change,
++                              const TabStripSelectionChange& selection) override;
++  void OnTabChangedAt(tabs::TabInterface* tab,
++                      TabChangeType change_type) override;
++
++  // content::WebContentsObserver:
++  void PrimaryPageChanged(content::Page& page) override;
++  void DidChangeThemeColor() override;
++  void OnBackgroundColorChanged() override;
++
++  // gfx::AnimationDelegate:
++  void AnimationProgressed(const gfx::Animation* animation) override;
++  void AnimationEnded(const gfx::Animation* animation) override;
++
++ private:
++  std::optional<SkColor> PageColor();
++  void Update();
++  void Apply(double progress);
++
++  const raw_ref<BrowserView> browser_view_;
++  PrefChangeRegistrar prefs_;
++  gfx::LinearAnimation animation_;
++  SkColor start_ = SK_ColorTRANSPARENT;
++  SkColor target_ = SK_ColorTRANSPARENT;
++};
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_TINT_CONTROLLER_H_
+--- /dev/null
++++ b/chrome/browser/hydrogen/window_features.cc
+@@ -0,0 +1,96 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/window_features.h"
++
++#include <memory>
++#include <utility>
++
++#include "base/command_line.h"
++#include "base/functional/bind.h"
++#include "base/location.h"
++#include "base/memory/weak_ptr.h"
++#include "base/task/sequenced_task_runner.h"
++#include "chrome/browser/hydrogen/separate_login.h"
++#include "chrome/browser/hydrogen/tab_housekeeper.h"
++#include "chrome/browser/hydrogen/tint_controller.h"
++#include "chrome/browser/hydrogen/ai_keywords.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/tabs/tab_strip_model.h"
++#include "chrome/browser/ui/views/frame/browser_view.h"
++#include "ui/base/class_property.h"
++#include "url/gurl.h"
++
++namespace hydrogen {
++
++namespace {
++
++// For testing separate logins until Essentials can ask for one: opens the URL
++// in a tab with its own cookies and storage.
++constexpr char kSeparateLoginSwitch[] = "hydrogen-separate-login";
++
++struct WindowFeatures {
++  explicit WindowFeatures(BrowserView& browser_view)
++      : tint(browser_view),
++        housekeeper(browser_view.browser()->GetTabStripModel(),
++                    browser_view.GetProfile()->GetPrefs()) {}
++
++  TintController tint;
++  TabHousekeeper housekeeper;
++};
++
++}  // namespace
++
++}  // namespace hydrogen
++
++DEFINE_UI_CLASS_PROPERTY_TYPE(hydrogen::WindowFeatures*)
++
++namespace hydrogen {
++
++namespace {
++
++DEFINE_OWNED_UI_CLASS_PROPERTY_KEY(WindowFeatures, kWindowFeaturesKey)
++
++void OpenSeparateLoginFromCommandLine(base::WeakPtr<BrowserWindowInterface>
++                                          browser) {
++  static bool opened = false;
++  const base::CommandLine& command_line =
++      *base::CommandLine::ForCurrentProcess();
++  const GURL url(command_line.GetSwitchValueASCII(kSeparateLoginSwitch));
++  if (opened || !browser || !url.SchemeIsHTTPOrHTTPS()) {
++    return;
++  }
++  opened = true;
++  browser->GetTabStripModel()->AppendWebContents(
++      CreateSeparateLoginContents(*browser->GetProfile(), url, "test"),
++      /*foreground=*/true);
++}
++
++}  // namespace
++
++void AttachWindowFeatures(BrowserView& browser_view) {
++  if (!browser_view.GetIsNormalType()) {
++    return;
++  }
++  browser_view.SetProperty(kWindowFeaturesKey,
++                           std::make_unique<WindowFeatures>(browser_view));
++  Profile* const profile = browser_view.GetProfile();
++  if (!profile->IsOffTheRecord()) {
++    EnsureAiKeywords(*profile);
++  }
++  if (base::CommandLine::ForCurrentProcess()->HasSwitch(
++          kSeparateLoginSwitch)) {
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE,
++        base::BindOnce(&OpenSeparateLoginFromCommandLine,
++                       browser_view.browser()->GetWeakPtr()));
++  }
++}
++
++void DetachWindowFeatures(BrowserView& browser_view) {
++  browser_view.ClearProperty(kWindowFeaturesKey);
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/window_features.h
+@@ -0,0 +1,20 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_WINDOW_FEATURES_H_
++#define CHROME_BROWSER_HYDROGEN_WINDOW_FEATURES_H_
++
++class BrowserView;
++
++namespace hydrogen {
++
++// Starts Hydrogen's per-window behaviour on a normal browser window: the page
++// tint, auto-close and auto-grouping.
++void AttachWindowFeatures(BrowserView& browser_view);
++// Ends it. Must run while the window's tab strip still exists.
++void DetachWindowFeatures(BrowserView& browser_view);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_WINDOW_FEATURES_H_
