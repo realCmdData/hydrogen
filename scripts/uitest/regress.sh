@@ -6,13 +6,13 @@
 cd "$(dirname "$0")" || exit 1
 EXT="$(cygpath -w "$PWD/ext")"
 # The assistants must not resolve, so that no test question leaves the machine.
-R="--host-resolver-rules=MAP *.test 127.0.0.1,MAP pagead2.googlesyndication.com 127.0.0.1,MAP claude.ai ~NOTFOUND,MAP chatgpt.com ~NOTFOUND"
+R="--host-resolver-rules=MAP *.test 127.0.0.1,MAP pagead2.googlesyndication.com 127.0.0.1,MAP claude.ai ~NOTFOUND,MAP chatgpt.com ~NOTFOUND,MAP gemini.google.com ~NOTFOUND,MAP copilot.microsoft.com ~NOTFOUND,MAP www.perplexity.ai ~NOTFOUND,MAP grok.com ~NOTFOUND,MAP chat.mistral.ai ~NOTFOUND,MAP chat.deepseek.com ~NOTFOUND"
 port() { python -c "print(9300 + sum(map(ord,'$1')) % 500)"; }
 start() { name=$1; prefs=$2; shift 2; out=$(python win.py start "$name" "$prefs" "$R" "--load-extension=$EXT" "$@") || exit 1; PID=$(echo "$out" | sed 's/pid=\([0-9]*\).*/\1/'); }
 stop() { python win.py stop "$PID" >/dev/null; sleep 1; }
 rm -rf "$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uitest"
 status=0
-python testsite.py 8765 >/dev/null 2>&1 &
+python testsite.py 8765 8766 >/dev/null 2>&1 &
 SITE=$!
 trap 'kill $SITE 2>/dev/null' EXIT
 sleep 1
@@ -64,6 +64,8 @@ start r22 '{"hydrogen":{"commandbar":{"ctrl_t_ntp":true}}}' "http://shop.test:87
 start r23 '{}' "http://shop.test:8765/links.html"; timeout 90 node tiles.mjs "$(port r23)" "$PID" || status=1; stop
 echo "== home screen and assistants"
 start r20 '{"hydrogen":{"home":{"summaries":"00:00 claude, daily news"}}}' "--hydrogen-assistant-url=http://claude.test:8765/assistant?q={searchTerms}"; timeout 150 node home.mjs "$(port r20)" "$PID" || status=1; stop
+echo "== assistants beside Essentials of the same domain, cards per assistant, picture-in-picture in Essentials"
+start r24 '{"hydrogen":{"home":{"summaries":"23:59 claude+gemini, daily news"}}}' --ignore-certificate-errors --autoplay-policy=no-user-gesture-required "--hydrogen-assistant-url=http://ai.shop.test:8765/assistant?q={searchTerms}" "http://mail.shop.test:8765/inbox"; timeout 150 node lumen.mjs "$(port r24)" "$PID" || status=1; stop
 echo "== command bar motion"
 for m in moves fades reopen; do
   M=--ui-slow-animations; [ $m = fades ] && M="$M --force-prefers-reduced-motion"

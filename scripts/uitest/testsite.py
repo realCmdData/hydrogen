@@ -2,13 +2,33 @@
 import html
 import http.server
 import io
+import shutil
+import ssl
+import subprocess
 import sys
+import tempfile
+import threading
 import time
 import urllib.parse
 
 from PIL import Image
 
 PAGE = '<!doctype html><meta charset=utf-8><title>{title}</title>{head}<body style="font:18px system-ui;background:{bg};padding:24px">{body}'
+
+
+# A five-second clip with a tone, made once with ffmpeg, for picture-in-picture.
+CLIP = tempfile.gettempdir() + '/hydrogen-uitest-clip.webm'
+
+
+def clip():
+    try:
+        return open(CLIP, 'rb').read()
+    except OSError:
+        subprocess.run([shutil.which('ffmpeg'), '-y', '-loglevel', 'error',
+                        '-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=25:duration=5',
+                        '-f', 'lavfi', '-i', 'sine=frequency=440:duration=5',
+                        '-c:v', 'libvpx', '-b:v', '300k', '-c:a', 'libopus', CLIP], check=True)
+        return open(CLIP, 'rb').read()
 
 
 def png(rgb):
@@ -98,6 +118,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.send_header('Cache-Control', 'max-age=3600')
             self.end_headers()
             return self.wfile.write(str(time.time_ns()).encode())
+        if path == '/clip.webm':
+            return self.send(clip(), 'video/webm')
+        if path == '/video.html':
+            return self.page('Video', '<video id=v src=/clip.webm autoplay loop width=640 height=360></video>',
+                             '<link rel=icon href=/red.png>')
         if path == '/form.html':
             return self.page('Unsaved', '<textarea id=t></textarea>')
         if path == '/heavy':
@@ -116,4 +141,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 port = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+if len(sys.argv) > 2:
+    # The same site over https on a second port, with a throwaway certificate
+    # (start the browser with --ignore-certificate-errors): automatic
+    # picture-in-picture only works on https:// and file://.
+    folder = tempfile.mkdtemp()
+    subprocess.run([shutil.which('openssl'), 'req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+                    '-subj', '/CN=test', '-keyout', folder + '/key.pem', '-out', folder + '/cert.pem'],
+                   check=True, capture_output=True)
+    tls = http.server.ThreadingHTTPServer(('127.0.0.1', int(sys.argv[2])), Handler)
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(folder + '/cert.pem', folder + '/key.pem')
+    tls.socket = context.wrap_socket(tls.socket, server_side=True)
+    threading.Thread(target=tls.serve_forever, daemon=True).start()
 http.server.ThreadingHTTPServer(('127.0.0.1', port), Handler).serve_forever()

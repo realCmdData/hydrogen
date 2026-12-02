@@ -1,0 +1,988 @@
+--- a/chrome/browser/hydrogen/ai_prompt.h
++++ b/chrome/browser/hydrogen/ai_prompt.h
+@@ -6,7 +6,9 @@
+ #define CHROME_BROWSER_HYDROGEN_AI_PROMPT_H_
+ 
+ #include <optional>
++#include <string>
+ #include <string_view>
++#include <vector>
+ 
+ namespace hydrogen {
+ 
+@@ -78,6 +80,35 @@ constexpr std::optional<SummaryLine> Par
+   return SummaryLine{hour, minute, question};
+ }
+ 
++// "08:00 claude+gemini, the news" asks each assistant named, joined by "+".
++// Gives one line per assistant, as if each had been written on its own, so a
++// line with one assistant comes back unchanged.
++inline std::vector<std::u16string> SplitSummaryLine(std::u16string_view line) {
++  const std::optional<SummaryLine> summary = ParseSummaryLine(line);
++  const std::u16string_view keywords =
++      summary ? summary->question.keyword : std::u16string_view();
++  if (keywords.find(u'+') == std::u16string_view::npos) {
++    return {std::u16string(line)};
++  }
++  const size_t start = keywords.data() - line.data();
++  const std::u16string_view before = line.substr(0, start);
++  const std::u16string_view after = line.substr(start + keywords.size());
++  std::vector<std::u16string> lines;
++  for (size_t from = 0; from <= keywords.size();) {
++    size_t to = keywords.find(u'+', from);
++    if (to == std::u16string_view::npos) {
++      to = keywords.size();
++    }
++    if (to > from) {
++      lines.push_back(std::u16string(before) +
++                      std::u16string(keywords.substr(from, to - from)) +
++                      std::u16string(after));
++    }
++    from = to + 1;
++  }
++  return lines;
++}
++
+ }  // namespace hydrogen
+ 
+ #endif  // CHROME_BROWSER_HYDROGEN_AI_PROMPT_H_
+--- a/chrome/browser/hydrogen/ai_services.cc
++++ b/chrome/browser/hydrogen/ai_services.cc
+@@ -9,6 +9,7 @@
+ #include <memory>
+ #include <optional>
+ #include <utility>
++#include <vector>
+ 
+ #include "base/barrier_closure.h"
+ #include "base/functional/bind.h"
+@@ -397,10 +398,16 @@ class SummarySchedule : public base::Sup
+     PrefService* const prefs = profile_->GetPrefs();
+     const base::Time now = base::Time::Now();
+     const base::Time midnight = now.LocalMidnight();
+-    for (const std::string& line :
++    std::vector<std::u16string> lines;
++    for (const std::string& written :
+          base::SplitString(prefs->GetString(kHomeSummariesPref), "\n",
+                            base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+-      const std::u16string text = base::UTF8ToUTF16(line);
++      for (std::u16string& one : SplitSummaryLine(base::UTF8ToUTF16(written))) {
++        lines.push_back(std::move(one));
++      }
++    }
++    for (const std::u16string& text : lines) {
++      const std::string line = base::UTF16ToUTF8(text);
+       const std::optional<SummaryLine> summary = ParseSummaryLine(text);
+       if (!summary) {
+         continue;
+--- a/chrome/browser/hydrogen/color_math_test.cc
++++ b/chrome/browser/hydrogen/color_math_test.cc
+@@ -128,6 +128,16 @@ int main() {
+     CHECK_TRUE(!ParseSummaryLine(u"08:00 claude"));
+     CHECK_TRUE(!ParseSummaryLine(u"claude, hi"));
+     CHECK_TRUE(!ParseSummaryLine(u""));
++
++    using hydrogen::SplitSummaryLine;
++    const auto many = SplitSummaryLine(u"08:00 claude+gemini++grok, news?");
++    CHECK_TRUE(many.size() == 3 && many[0] == u"08:00 claude, news?" &&
++               many[1] == u"08:00 gemini, news?" &&
++               many[2] == u"08:00 grok, news?");
++    CHECK_TRUE(SplitSummaryLine(u"08:00 claude, hi") ==
++               std::vector<std::u16string>{u"08:00 claude, hi"});
++    CHECK_TRUE(SplitSummaryLine(u"not a line+") ==
++               std::vector<std::u16string>{u"not a line+"});
+   }
+   {
+     using hydrogen::ParsePalette;
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -22,7 +22,6 @@
+ #include "chrome/browser/hydrogen/ai_services.h"
+ #include "chrome/browser/hydrogen/frame_surface.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+-#include "chrome/browser/hydrogen/site.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -213,8 +212,14 @@ class BoxShadow : public views::View {
+     cc::PaintFlags flags;
+     flags.setAntiAlias(true);
+     flags.setColor(SK_ColorBLACK);
++    // A soft glow of the accent around the box, under the dark drop shadow,
++    // so that the bar stands out from the page.
++    const SkColor glow = IsDarkTheme(*this)
++                             ? SkColorSetA(kArcCyan, 0x70)
++                             : SkColorSetARGB(0x4D, 0x1E, 0x3A, 0x8A);
+     flags.setLooper(gfx::CreateShadowDrawLooper(
+-        {gfx::ShadowValue(gfx::Vector2d(0, 12), 40,
++        {gfx::ShadowValue(gfx::Vector2d(0, 0), 44, glow),
++         gfx::ShadowValue(gfx::Vector2d(0, 12), 40,
+                           SkColorSetA(SK_ColorBLACK, 0x66))}));
+     canvas->sk_canvas()->drawRRect(outline, flags);
+     canvas->Restore();
+@@ -988,9 +993,11 @@ void CommandBar::OpenUrl(const Item& ite
+     }
+   }
+   if (!beside && item.kind == Item::Kind::kAssistant) {
+-    // An assistant kept as an Essential opens in its tile.
++    // An assistant kept as an Essential opens in its tile. Matched by host,
++    // not site: gemini.google.com must not take over a tasks.google.com tile.
+     for (int i = 0; i < model->IndexOfFirstNonPinnedTab(); ++i) {
+-      if (IsSameSite(model->GetWebContentsAt(i)->GetVisibleURL(), item.url)) {
++      const GURL showing = model->GetWebContentsAt(i)->GetVisibleURL();
++      if (showing.SchemeIsHTTPOrHTTPS() && showing.host() == item.url.host()) {
+         load_in(model->GetTabAtIndex(i));
+         return;
+       }
+--- a/chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.cc
++++ b/chrome/browser/picture_in_picture/auto_picture_in_picture_tab_helper.cc
+@@ -830,6 +830,15 @@ bool AutoPictureInPictureTabHelper::Meet
+     return true;
+   }
+ 
++  // Hydrogen: an Essential or a pinned row loads its site once and stays
++  // open, so it never builds the visits that "high engagement" counts. The
++  // user chose to keep the site; that is engagement enough.
++  if (const tabs::TabInterface* const tab =
++          tabs::TabInterface::MaybeGetFromContents(web_contents());
++      tab && tab->IsPinned()) {
++    return true;
++  }
++
+   if (!media_engagement_service_) {
+     return false;
+   }
+--- a/chrome/browser/resources/new_tab_page/app.css
++++ b/chrome/browser/resources/new_tab_page/app.css
+@@ -726,50 +726,268 @@ ntp-lens-upload-dialog {
+ 
+ #hydrogenSummaries {
+   display: grid;
+-  gap: 12px;
+-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
++  gap: 14px;
++  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+   margin-bottom: 32px;
+-  width: clamp(280px, 100vw - 64px, 680px);
++  width: clamp(280px, 100vw - 64px, 960px);
++}
++
++/* Each assistant's own colour, from its brand. */
++.hydrogen-summary[data-assistant='claude'] {
++  --brand: #d97757;
++}
++
++.hydrogen-summary[data-assistant='chatgpt'] {
++  --brand: #10a37f;
++}
++
++.hydrogen-summary[data-assistant='copilot'] {
++  --brand: #2f7cf6;
++  --brand-wash: linear-gradient(120deg, #2f7cf6, #24c5a6 55%, #f5a524);
++}
++
++.hydrogen-summary[data-assistant='gemini'] {
++  --brand: #7c6fe0;
++  --brand-wash: linear-gradient(120deg, #4796e3, #9177c7 55%, #ca6673);
++}
++
++.hydrogen-summary[data-assistant='perplexity'] {
++  --brand: #20808d;
++}
++
++.hydrogen-summary[data-assistant='grok'] {
++  --brand: #6b7280;
++}
++
++.hydrogen-summary[data-assistant='mistral'] {
++  --brand: #fa520f;
++  --brand-wash: linear-gradient(120deg, #ffd800, #ff8205 50%, #e10500);
++}
++
++.hydrogen-summary[data-assistant='deepseek'] {
++  --brand: #4d6bfe;
+ }
+ 
+ .hydrogen-summary {
+-  background: var(--hydrogen-box);
+-  border: 1px solid var(--hydrogen-edge);
+-  border-radius: 16px;
++  --brand: var(--hydrogen-accent);
++  --brand-wash: var(--brand);
++  backdrop-filter: blur(20px) saturate(160%);
++  background:
++      radial-gradient(120% 90% at 0% 0%,
++          color-mix(in srgb, var(--brand) 16%, transparent), transparent 60%),
++      color-mix(in srgb, var(--hydrogen-box) 86%, transparent);
++  border: 1px solid color-mix(in srgb, var(--brand) 28%, var(--hydrogen-edge));
++  border-radius: 20px;
++  box-shadow: 0 1px 0 color-mix(in srgb, white 6%, transparent) inset,
++      0 10px 30px -12px color-mix(in srgb, var(--brand) 35%, transparent);
+   color: var(--hydrogen-text);
+-  padding: 14px 16px;
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  overflow: hidden;
++  padding: 16px 18px 14px;
++  position: relative;
++  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1),
++      box-shadow 180ms cubic-bezier(0.2, 0, 0, 1);
++}
++
++/* A thin line of the brand along the top. */
++.hydrogen-summary::before {
++  background: var(--brand-wash);
++  content: '';
++  height: 3px;
++  inset: 0 0 auto;
++  opacity: 0.85;
++  position: absolute;
++}
++
++.hydrogen-summary:hover {
++  box-shadow: 0 1px 0 color-mix(in srgb, white 6%, transparent) inset,
++      0 16px 40px -14px color-mix(in srgb, var(--brand) 55%, transparent);
++  transform: translateY(-2px);
+ }
+ 
+ .hydrogen-summary header {
+-  align-items: baseline;
++  align-items: center;
+   display: flex;
+-  gap: 8px;
+-  justify-content: space-between;
++  gap: 10px;
+ }
+ 
+-.hydrogen-summary h2 {
+-  font-size: 14px;
++.hydrogen-summary-badge {
++  align-items: center;
++  background: color-mix(in srgb, var(--brand) 16%, var(--hydrogen-box));
++  border: 1px solid color-mix(in srgb, var(--brand) 30%, transparent);
++  border-radius: 10px;
++  color: var(--hydrogen-text);
++  display: flex;
++  flex-shrink: 0;
++  height: 32px;
++  justify-content: center;
++  width: 32px;
++}
++
++.hydrogen-summary-badge .hydrogen-assistant-logo {
++  height: 18px;
++  width: 18px;
++}
++
++.hydrogen-summary-who {
++  display: flex;
++  flex: 1;
++  flex-direction: column;
++  min-width: 0;
++}
++
++.hydrogen-summary-name {
++  font-size: 13px;
+   font-weight: 600;
+-  margin: 0;
++  letter-spacing: -0.01em;
+ }
+ 
+-.hydrogen-summary header span,
+-.hydrogen-summary a {
++.hydrogen-summary-when {
+   color: var(--hydrogen-muted);
+-  font-size: 12px;
++  font-size: 11.5px;
++  font-variant-numeric: tabular-nums;
++  overflow: hidden;
++  text-overflow: ellipsis;
++  white-space: nowrap;
++}
++
++.hydrogen-summary[data-pending] .hydrogen-summary-when {
++  color: var(--brand);
++}
++
++/* When it is asked each day, as a chip. */
++.hydrogen-summary-at {
++  align-items: center;
++  background: color-mix(in srgb, var(--brand) 12%, transparent);
++  border-radius: 999px;
++  color: var(--hydrogen-text);
++  display: inline-flex;
++  flex-shrink: 0;
++  font-size: 11.5px;
++  font-variant-numeric: tabular-nums;
++  font-weight: 500;
++  gap: 5px;
++  padding: 4px 9px 4px 7px;
++}
++
++.hydrogen-summary-clock {
++  background: currentColor;
++  height: 12px;
++  mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>') center / contain no-repeat;
++  opacity: 0.75;
++  width: 12px;
++}
++
++.hydrogen-summary h2 {
++  font-size: 15px;
++  font-weight: 600;
++  letter-spacing: -0.01em;
++  line-height: 1.35;
++  margin: 2px 0 0;
+ }
+ 
+ .hydrogen-summary p {
+   -webkit-box-orient: vertical;
+   -webkit-line-clamp: 8;
++  color: color-mix(in srgb, var(--hydrogen-text) 82%, var(--hydrogen-muted));
+   display: -webkit-box;
+   font-size: 13px;
+-  line-height: 1.45;
+-  margin: 8px 0;
++  line-height: 1.5;
++  margin: 0;
+   overflow: hidden;
+   white-space: pre-line;
+ }
+ 
++.hydrogen-summary p.hydrogen-summary-none {
++  color: var(--hydrogen-muted);
++  font-style: italic;
++}
++
++/* While the assistant answers: three lines that shimmer. */
++.hydrogen-summary-wait {
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 4px 0 2px;
++}
++
++.hydrogen-summary-wait span {
++  animation: hydrogen-shimmer 1.6s ease-in-out infinite;
++  background: linear-gradient(90deg,
++      color-mix(in srgb, var(--brand) 10%, transparent) 0%,
++      color-mix(in srgb, var(--brand) 28%, transparent) 50%,
++      color-mix(in srgb, var(--brand) 10%, transparent) 100%) 0 0 / 200% 100%;
++  border-radius: 6px;
++  height: 10px;
++}
++
++.hydrogen-summary-wait span:nth-child(2) {
++  width: 88%;
++}
++
++.hydrogen-summary-wait span:nth-child(3) {
++  width: 62%;
++}
++
++@keyframes hydrogen-shimmer {
++  from {
++    background-position: 100% 0;
++  }
++
++  to {
++    background-position: -100% 0;
++  }
++}
++
++.hydrogen-summary-go {
++  align-items: center;
++  align-self: flex-start;
++  border-radius: 999px;
++  color: var(--brand);
++  display: inline-flex;
++  font-size: 12.5px;
++  font-weight: 600;
++  gap: 6px;
++  margin: 2px -10px 0;
++  padding: 6px 10px;
++  text-decoration: none;
++  transition: background-color 150ms ease-out;
++}
++
++.hydrogen-summary-go:hover {
++  background: color-mix(in srgb, var(--brand) 12%, transparent);
++}
++
++.hydrogen-summary-go span {
++  transition: transform 150ms ease-out;
++}
++
++.hydrogen-summary-go:hover span {
++  transform: translateX(3px);
++}
++
++.hydrogen-summary-go:focus-visible {
++  outline: 2px solid var(--brand);
++  outline-offset: 1px;
++}
++
++@media (prefers-reduced-motion: reduce) {
++  .hydrogen-summary,
++  .hydrogen-summary-go span {
++    transition: none;
++  }
++
++  .hydrogen-summary:hover {
++    transform: none;
++  }
++
++  .hydrogen-summary-wait span {
++    animation: none;
++  }
++}
++
+ /* The box's top and size match CommandBar::Position(). */
+ #hydrogenHome {
+   align-items: center;
+@@ -844,9 +1062,24 @@ ntp-lens-upload-dialog {
+     --hydrogen-muted: #94a3b8;
+     --hydrogen-accent: #06b6d4;
+   }
++
++  /* Grok's grey would vanish on the dark page. */
++  .hydrogen-summary[data-assistant='grok'] {
++    --brand: #c5cad3;
++  }
+ }
+ 
+ @media (forced-colors: active) {
++  .hydrogen-summary,
++  .hydrogen-summary[data-assistant] {
++    --brand: LinkText;
++    --brand-wash: LinkText;
++    backdrop-filter: none;
++    background: Canvas;
++    border-color: CanvasText;
++    box-shadow: none;
++  }
++  .hydrogen-summary-clock,
+   #hydrogenSearchIcon,
+   #hydrogenSettings span,
+   .hydrogen-assistant-logo[data-mono] {
+--- a/chrome/browser/resources/new_tab_page/app.html
++++ b/chrome/browser/resources/new_tab_page/app.html
+@@ -40,17 +40,49 @@
+         <section id="hydrogenSummaries" data-font="${this.hydrogenFont_}"
+             aria-label="Daily answers">
+           ${this.hydrogenSummaries_.map(summary => html`
+-            <article class="hydrogen-summary">
++            <article class="hydrogen-summary"
++                data-assistant="${summary.keyword.toLowerCase()}"
++                ?data-pending="${!!summary.pending}">
+               <header>
+-                <h2>${summary.question}</h2>
+-                <span>${this.hydrogenSummaryTime_(summary)}</span>
++                <span class="hydrogen-summary-badge" aria-hidden="true">
++                  <span class="hydrogen-assistant-logo"
++                      ?data-mono="${this.hydrogenLogoMono_(
++                          summary.keyword.toLowerCase())}"
++                      style="${this.hydrogenLogoStyle_(
++                          summary.keyword.toLowerCase())}"></span>
++                </span>
++                <span class="hydrogen-summary-who">
++                  <span class="hydrogen-summary-name">
++                    ${this.hydrogenAssistantName_(summary.keyword)}
++                  </span>
++                  <span class="hydrogen-summary-when">
++                    ${this.hydrogenSummaryStatus_(summary)}
++                  </span>
++                </span>
++                <span class="hydrogen-summary-at"
++                    title="Asked every day at ${this.hydrogenSummaryAt_(summary)}">
++                  <span class="hydrogen-summary-clock" aria-hidden="true"></span>
++                  ${this.hydrogenSummaryAt_(summary)}
++                </span>
+               </header>
+-              <p>${summary.text ||
+-                  (summary.pending ? 'Asking…' :
+-                   summary.time ? 'The answer could not be read here.' :
+-                                  'Not asked yet today.')}</p>
++              <h2>${summary.question}</h2>
++              ${summary.text ? html`<p>${summary.text}</p>` : ''}
++              ${!summary.text && summary.pending ? html`
++                <div class="hydrogen-summary-wait" role="status"
++                    aria-label="Waiting for the answer">
++                  <span></span><span></span><span></span>
++                </div>
++              ` : ''}
++              ${!summary.text && !summary.pending ? html`
++                <p class="hydrogen-summary-none">
++                  ${this.hydrogenSummaryMissing_(summary)}
++                </p>
++              ` : ''}
+               ${summary.url ? html`
+-                <a href="${summary.url}">Continue the conversation</a>
++                <a class="hydrogen-summary-go" href="${summary.url}">
++                  Continue in ${this.hydrogenAssistantName_(summary.keyword)}
++                  <span aria-hidden="true">→</span>
++                </a>
+               ` : ''}
+             </article>
+           `)}
+--- a/chrome/browser/resources/new_tab_page/app.ts
++++ b/chrome/browser/resources/new_tab_page/app.ts
+@@ -148,6 +148,8 @@ export interface AppElement {
+ interface HydrogenSummary {
+   question: string;
+   keyword: string;
++  hour: number;
++  minute: number;
+   time?: number;
+   text?: string;
+   url?: string;
+@@ -775,12 +777,41 @@ export class AppElement extends AppEleme
+         '';
+   }
+ 
+-  protected hydrogenSummaryTime_(summary: HydrogenSummary): string {
++  // The assistant's own name, as the search engine list has it.
++  protected hydrogenAssistantName_(keyword: string): string {
++    const found = this.hydrogenAssistants_.find(
++        assistant => assistant.keyword === keyword.toLowerCase());
++    return found ? found.name : keyword;
++  }
++
++  protected hydrogenSummaryMissing_(summary: HydrogenSummary): string {
++    return summary.time ? 'The answer could not be read here.' :
++                          'Not asked yet today.';
++  }
++
++  // When the question is asked each day, in the clock's format.
++  protected hydrogenSummaryAt_(summary: HydrogenSummary): string {
++    const at = new Date();
++    at.setHours(summary.hour, summary.minute, 0, 0);
++    return at.toLocaleTimeString([], this.hydrogenClockFormat_());
++  }
++
++  // "Today · 08:02", "Asking now…", or "Not asked yet".
++  protected hydrogenSummaryStatus_(summary: HydrogenSummary): string {
++    if (summary.pending) {
++      return 'Asking now…';
++    }
+     if (!summary.time) {
+-      return summary.keyword;
++      return 'Not asked yet';
+     }
+     const asked = new Date(summary.time * 1000);
+-    return `${summary.keyword}, ${
++    const days = Math.round(
++        (new Date().setHours(0, 0, 0, 0) -
++         new Date(asked).setHours(0, 0, 0, 0)) / 86400000);
++    const day = days === 0 ? 'Today' :
++        days === 1         ? 'Yesterday' :
++                             asked.toLocaleDateString([], {weekday: 'long'});
++    return `${day} · ${
+         asked.toLocaleTimeString([], this.hydrogenClockFormat_())}`;
+   }
+ 
+--- a/ui/webui/resources/cr_elements/icons.html.ts
++++ b/ui/webui/resources/cr_elements/icons.html.ts
+@@ -91,8 +91,10 @@ if (document.documentElement.hasAttribut
+       <g id="chevron-right">
+         <path d="m13.05 12-4.1-4.102a.87.87 0 0 1-.274-.636.87.87 0 0 1 .273-.637.879.879 0 0 1 1.277 0l4.75 4.75a.84.84 0 0 1 .188.29c.04.105.063.218.063.335 0 .117-.024.23-.063.336a.84.84 0 0 1-.187.289l-4.75 4.75a.822.822 0 0 1-.625.262.902.902 0 0 1-.625-.285.883.883 0 0 1-.278-.641.88.88 0 0 1 .278-.637Zm0 0"></path>
+       </g>
+-      <g id="chrome-product" viewBox="0 0 56 56">
+-        <path d="M33.3232 52.0297L28 56L22.6768 52.0297L25.0958 33.0855L10.0649 44.6731L4 42L4.74054 35.3577L22.1898 28L4.74054 20.6423L4 14L10.0649 11.3269L25.0958 22.9145L22.6768 3.97031L28 0L33.3232 3.97031L30.9042 22.9145L45.9351 11.3269L52 14L51.2595 20.6423L33.8102 28L51.2595 35.3577L52 42L45.9351 44.6731L30.9042 33.0855L33.3232 52.0297Z"/>
++      <g id="chrome-product" viewBox="0 0 80 80">
++        <path d="M76.53 31.57A37.5 37.5 0 1 1 48.43 3.47A4.5 4.5 0 0 1 46.41 12.23A28.5 28.5 0 1 0 67.77 33.59A4.5 4.5 0 0 1 76.53 31.57Z"/>
++        <circle cx="63.3" cy="16.7" r="8.8"/>
++        <circle cx="40" cy="40" r="12.5"/>
+       </g>
+       <g id="close">
+         <path d="m12 13.273-4.102 4.102a.816.816 0 0 1-.625.262.91.91 0 0 1-.625-.285.879.879 0 0 1 0-1.278L10.727 12 6.625 7.898a.83.83 0 0 1-.262-.636.914.914 0 0 1 .285-.637.879.879 0 0 1 1.278 0L12 10.727l4.102-4.102a.87.87 0 0 1 .636-.273.87.87 0 0 1 .637.273.87.87 0 0 1 .273.637.87.87 0 0 1-.273.636L13.273 12l4.102 4.102c.184.183.273.39.273.625 0 .23-.09.441-.273.625a.87.87 0 0 1-.637.273.87.87 0 0 1-.636-.273Zm0 0"></path>
+@@ -309,8 +311,10 @@ if (document.documentElement.hasAttribut
+       <g id="chevron-right">
+         <path d="M10 6L8.59 7.41 13.17 12l-4.58 4.59L10 18l6-6z"></path>
+       </g>
+-      <g id="chrome-product" viewBox="0 0 56 56">
+-        <path d="M33.3232 52.0297L28 56L22.6768 52.0297L25.0958 33.0855L10.0649 44.6731L4 42L4.74054 35.3577L22.1898 28L4.74054 20.6423L4 14L10.0649 11.3269L25.0958 22.9145L22.6768 3.97031L28 0L33.3232 3.97031L30.9042 22.9145L45.9351 11.3269L52 14L51.2595 20.6423L33.8102 28L51.2595 35.3577L52 42L45.9351 44.6731L30.9042 33.0855L33.3232 52.0297Z"/>
++      <g id="chrome-product" viewBox="0 0 80 80">
++        <path d="M76.53 31.57A37.5 37.5 0 1 1 48.43 3.47A4.5 4.5 0 0 1 46.41 12.23A28.5 28.5 0 1 0 67.77 33.59A4.5 4.5 0 0 1 76.53 31.57Z"/>
++        <circle cx="63.3" cy="16.7" r="8.8"/>
++        <circle cx="40" cy="40" r="12.5"/>
+       </g>
+       <g id="close">
+         <path
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -232,12 +232,13 @@ export function getHtml(this: SettingsAp
+     </div>
+     <div class="cr-row">
+       <div class="flex cr-padded-text">
+-        <label for="hydrogenSummaries">Daily answers from an assistant</label>
++        <label for="hydrogenSummaries">Daily answers from assistants</label>
+         <div class="secondary">
+           One per line: a time and a question, such as
+-          "08:00 claude, summarise today's tech news". At that time, or when
+-          Hydrogen next runs, it asks in a background tab and shows the answer
+-          on the home screen.
++          "08:00 claude, summarise today's tech news". Join assistants with +
++          to ask each of them: "08:00 claude+gemini+chatgpt, …". At that time,
++          or when Hydrogen next runs, it asks in background tabs and shows
++          each answer as a card on the home screen.
+         </div>
+       </div>
+     </div>
+--- a/chrome/browser/resources/settings/settings_menu/settings_menu.html
++++ b/chrome/browser/resources/settings/settings_menu/settings_menu.html
+@@ -106,6 +106,14 @@
+           <div class="cr-icon icon-external"></div>
+           <cr-ripple></cr-ripple>
+         </a>
++        <a role="menuitem" id="bugReportLink" class="cr-nav-menu-item"
++            href="${this.bugReportUrl_()}" target="_blank"
++            title="Report a bug on GitHub">
++          <cr-icon icon="settings:feedback"></cr-icon>
++          <span class="menu-label">Report a bug</span>
++          <div class="cr-icon icon-external"></div>
++          <cr-ripple></cr-ripple>
++        </a>
+         <a role="menuitem" id="about-menu" href="/help"
+             class="cr-nav-menu-item">
+           <cr-icon icon="cr:info"></cr-icon>
+--- a/chrome/browser/resources/settings/settings_menu/settings_menu.ts
++++ b/chrome/browser/resources/settings/settings_menu/settings_menu.ts
+@@ -91,6 +91,15 @@ export class SettingsMenuElement extends
+   protected accessor pageVisibility_: PageVisibility|undefined = pageVisibility;
+   private accessor showAiPage_: boolean = loadTimeData.getBoolean('showAiPage');
+ 
++  // Hydrogen: GitHub's bug form, with the version filled in.
++  protected bugReportUrl_(): string {
++    return 'https://github.com/realCmdData/hydrogen/issues/new?' +
++        new URLSearchParams({
++          template: 'bug-report.yml',
++          version: loadTimeData.getString('aboutBrowserVersion'),
++        }).toString();
++  }
++
+   private metricsBrowserProxy_: MetricsBrowserProxy =
+       MetricsBrowserProxyImpl.getInstance();
+ 
+@@ -132,7 +141,8 @@ export class SettingsMenuElement extends
+    * accessibility purposes, taps are handled separately.
+    */
+   protected onLinkClick_(event: Event) {
+-    if ((event.target as HTMLElement).matches('a:not(#extensionsLink)')) {
++    if ((event.target as HTMLElement)
++            .matches('a:not(#extensionsLink):not(#bugReportLink)')) {
+       event.preventDefault();
+     }
+   }
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -18,6 +18,9 @@
+ #include "base/metrics/field_trial_params.h"
+ #include "base/trace_event/trace_event.h"
+ #include "build/build_config.h"
++#include "cc/paint/paint_canvas.h"
++#include "cc/paint/paint_filter.h"
++#include "cc/paint/paint_flags.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/actor/ui/actor_ui_window_controller.h"
+ #include "chrome/browser/autocomplete/aim_eligibility_service_factory.h"
+@@ -126,6 +129,7 @@
+ #include "services/device/public/cpp/device_features.h"
+ #include "third_party/metrics_proto/omnibox_event.pb.h"
+ #include "third_party/skia/include/core/SkColor.h"
++#include "third_party/skia/include/core/SkRRect.h"
+ #include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/actions/actions.h"
+ #include "ui/base/dragdrop/drag_drop_types.h"
+@@ -140,9 +144,13 @@
+ #include "ui/color/color_provider.h"
+ #include "ui/compositor/layer.h"
+ #include "ui/compositor/paint_recorder.h"
++#include "ui/compositor/scoped_layer_animation_settings.h"
++#include "ui/compositor/layer_delegate.h"
+ #include "ui/events/event.h"
++#include "ui/gfx/animation/animation.h"
+ #include "ui/gfx/animation/slide_animation.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
+ #include "ui/gfx/geometry/skia_conversions.h"
+ #include "ui/gfx/image/image.h"
+ #include "ui/gfx/paint_vector_icon.h"
+@@ -226,6 +234,73 @@ using views::View;
+ 
+ // LocationBarView -----------------------------------------------------------
+ 
++// Hydrogen: the soft shadow and accent glow around the focused field. Its
++// layer sits below the field's, larger by the room the glow needs; a holder
++// layer carries it, as views place layers below a view at the view's origin.
++class LocationBarFocusGlow : public ui::LayerDelegate {
++ public:
++  static constexpr int kRoom = 28;
++
++  LocationBarFocusGlow() {
++    holder_->SetFillsBoundsOpaquely(false);
++    holder_->SetOpacity(0);
++    glow_->set_delegate(this);
++    glow_->SetFillsBoundsOpaquely(false);
++    holder_->Add(glow_.get());
++  }
++
++  ui::Layer* holder() { return holder_.get(); }
++
++  void Update(const gfx::Size& field, int radius, SkColor glow, SkColor shadow) {
++    radius_ = radius;
++    glow_color_ = glow;
++    shadow_color_ = shadow;
++    holder_->SetBounds(gfx::Rect(field) +
++                       holder_->bounds().OffsetFromOrigin());
++    gfx::Rect bounds(field);
++    bounds.Outset(kRoom);
++    glow_->SetBounds(bounds);
++    glow_->SchedulePaint(gfx::Rect(bounds.size()));
++  }
++
++  // ui::LayerDelegate:
++  void OnPaintLayer(const ui::PaintContext& context) override {
++    ui::PaintRecorder recorder(context, glow_->size());
++    gfx::Rect field(glow_->size());
++    field.Inset(kRoom);
++    const SkRRect outline =
++        SkRRect::MakeRectXY(gfx::RectToSkRect(field), radius_, radius_);
++    cc::PaintCanvas* const canvas = recorder.canvas()->sk_canvas();
++    canvas->clipRRect(outline, SkClipOp::kDifference, true);
++    // Blurred copies of the field, not a shadow looper: a looper draws
++    // nothing on a layer of its own here.
++    const auto blurred = [&](SkColor color, float sigma, float spread,
++                             int dy) {
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(color);
++      flags.setImageFilter(sk_make_sp<cc::BlurPaintFilter>(
++          sigma, sigma, SkTileMode::kDecal, nullptr));
++      SkRRect shape = outline;
++      shape.outset(spread, spread);
++      canvas->drawRRect(shape.makeOffset(0, dy), flags);
++    };
++    blurred(shadow_color_, 7, 0, 5);
++    blurred(glow_color_, 6, 3, 0);
++  }
++  void OnDeviceScaleFactorChanged(float old_scale, float new_scale) override {}
++
++ private:
++  const std::unique_ptr<ui::Layer> holder_ =
++      ui::Layer::Create(ui::LAYER_NOT_DRAWN);
++  // After its holder, so that it goes first.
++  const std::unique_ptr<ui::Layer> glow_ =
++      ui::Layer::Create(ui::LAYER_TEXTURED);
++  int radius_ = 0;
++  SkColor glow_color_ = SK_ColorTRANSPARENT;
++  SkColor shadow_color_ = SK_ColorTRANSPARENT;
++};
++
+ LocationBarView::LocationBarView(BrowserWindowInterface* browser,
+                                  Profile* profile,
+                                  CommandUpdater* command_updater,
+@@ -1023,6 +1098,8 @@ void LocationBarView::Layout(PassKey) {
+   leading_decorations.LayoutPass3(&location_bounds, &available_width);
+   trailing_decorations.LayoutPass3(&location_bounds, &available_width);
+ 
++  gfx::Rect rest_field;
++
+   // |omnibox_view_| has an opaque background, so ensure it doesn't paint atop
+   // the rounded ends.
+   location_bounds.Intersect(GetLocalBoundsWithoutEndcaps());
+@@ -1061,6 +1138,16 @@ void LocationBarView::Layout(PassKey) {
+                                       : -shift));
+       }
+       location_bounds.Inset(gfx::Insets::VH(0, shift));
++      rest_field = gfx::Rect(location_bounds.x(), 0, location_bounds.width(),
++                             height());
++      for (views::View* child : children()) {
++        if (child != omnibox_view_ && child->GetVisible() &&
++            !child->bounds().IsEmpty() && child->width() <= width() / 2) {
++          rest_field.Union(gfx::Rect(child->x(), 0, child->width(), height()));
++        }
++      }
++      rest_field.Outset(gfx::Outsets::VH(0, 6));
++      rest_field.Intersect(GetLocalBounds());
+     }
+     omnibox_view_->SetBoundsRect(location_bounds);
+ 
+@@ -1113,6 +1200,11 @@ void LocationBarView::Layout(PassKey) {
+ 
+   loading_progress_view_->SetBoundsRect(GetLocalBounds());
+ 
++  if (rest_field != rest_field_) {
++    rest_field_ = rest_field;
++    RefreshBackground();
++  }
++
+   LayoutSuperclass<View>(this);
+ }
+ 
+@@ -1124,6 +1216,7 @@ void LocationBarView::OnThemeChanged() {
+     return;
+   }
+ 
++  UpdateFocusGlow();
+   const SkColor icon_color =
+       GetColorProvider()->GetColor(kColorOmniboxActionIcon);
+   for (ContentSettingImageView* image_view : content_setting_views_) {
+@@ -1537,6 +1630,13 @@ void LocationBarView::RefreshBackground(
+ 
+   if (is_popup_mode_) {
+     SetBackground(views::CreateSolidBackground(background_color_));
++  } else if (!rest_field_.IsEmpty() && !is_caret_visible && !high_contrast &&
++             border_color == SK_ColorTRANSPARENT) {
++    SetBackground(views::CreateBackgroundFromPainter(
++        views::Painter::CreateSolidRoundRectPainter(
++            background_color_, ComputeBorderRadius(rest_field_.size()),
++            GetLocalBounds().InsetsFrom(rest_field_), SkBlendMode::kSrcOver,
++            /*antialias=*/true)));
+   } else {
+     SetBackground(CreateRoundRectBackground(
+         background_color_, border_color, size(),
+@@ -1551,9 +1651,40 @@ void LocationBarView::RefreshBackground(
+   // as the omnibox.
+   permission_dashboard_view_->SetDividerBackgroundColor(background_color_);
+ 
++  // Hydrogen: the focused field lifts off the toolbar, with a drop shadow and
++  // a soft glow of the brand's accent (cyan in dark, navy in light).
++  const bool lift = is_caret_visible && !is_popup_mode_ && !high_contrast;
++  if (lift != focus_lifted_) {
++    focus_lifted_ = lift;
++    if (!focus_glow_) {
++      focus_glow_ = std::make_unique<LocationBarFocusGlow>();
++      AddLayerToRegion(focus_glow_->holder(), views::LayerRegion::kBelow);
++    }
++    UpdateFocusGlow();
++    ui::Layer* const glow = focus_glow_->holder();
++    ui::ScopedLayerAnimationSettings fade(glow->GetAnimator());
++    fade.SetTransitionDuration(gfx::Animation::ShouldRenderRichAnimation()
++                                   ? base::Milliseconds(lift ? 180 : 120)
++                                   : base::TimeDelta());
++    fade.SetTweenType(gfx::Tween::EASE_OUT);
++    glow->SetOpacity(lift ? 1 : 0);
++  }
++
+   SchedulePaint();
+ }
+ 
++void LocationBarView::UpdateFocusGlow() {
++  if (!focus_glow_ || !GetColorProvider()) {
++    return;
++  }
++  const bool dark =
++      color_utils::IsDark(GetColorProvider()->GetColor(kColorToolbar));
++  focus_glow_->Update(size(), GetBorderRadius(),
++                      dark ? SkColorSetARGB(0xE6, 0x06, 0xB6, 0xD4)
++                           : SkColorSetARGB(0x99, 0x1E, 0x3A, 0x8A),
++                      SkColorSetA(SK_ColorBLACK, dark ? 0x80 : 0x40));
++}
++
+ bool LocationBarView::RefreshContentSettingViews() {
+   TRACE_EVENT("omnibox", "LocationBarView::RefreshContentSettingViews");
+   if (web_app::AppBrowserController::IsWebApp(browser_)) {
+@@ -1776,6 +1907,7 @@ bool LocationBarView::IsContentSettingIm
+ 
+ void LocationBarView::OnBoundsChanged(const gfx::Rect& previous_bounds) {
+   RefreshBackground();
++  UpdateFocusGlow();
+   NotifyBoundsChanged();
+ }
+ 
+@@ -1883,6 +2015,9 @@ void LocationBarView::OnPaintBorder(gfx:
+ }
+ 
+ bool LocationBarView::OnMousePressed(const ui::MouseEvent& event) {
++  if (!rest_field_.IsEmpty() && !rest_field_.Contains(event.location())) {
++    return false;
++  }
+   return omnibox_view_->OnMousePressed(
+       AdjustMouseEventLocationForOmniboxView(event));
+ }
+@@ -1897,7 +2032,8 @@ void LocationBarView::OnMouseReleased(co
+ }
+ 
+ void LocationBarView::OnMouseMoved(const ui::MouseEvent& event) {
+-  OnOmniboxHovered(true);
++  OnOmniboxHovered(rest_field_.IsEmpty() ||
++                   rest_field_.Contains(event.location()));
+ }
+ 
+ void LocationBarView::OnMouseExited(const ui::MouseEvent& event) {
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.h
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.h
+@@ -54,6 +54,7 @@
+ 
+ class BrowserWindowInterface;
+ class CommandUpdater;
++class LocationBarFocusGlow;
+ class ContentSettingBubbleModelDelegate;
+ class LocationBarProgressView;
+ class OmniboxController;
+@@ -359,6 +360,9 @@ class LocationBarView
+   // Updates the background on a theme change, or dropdown state change.
+   void RefreshBackground();
+ 
++  // Hydrogen: sizes and colours the focused field's glow.
++  void UpdateFocusGlow();
++
+   // Updates the visibility state of the content setting icons to reflect what
+   // is blocked or actively in use on the current page. Returns true if the
+   // visibility of at least one of the views in `content_setting_views_`
+@@ -624,6 +628,15 @@ class LocationBarView
+   // Animation to change whole location bar background color on hover.
+   gfx::SlideAnimation hover_animation_{this};
+ 
++  // Hydrogen: the shadow and accent glow of the focused field, made on first
++  // focus and faded in and out after that.
++  std::unique_ptr<LocationBarFocusGlow> focus_glow_;
++  bool focus_lifted_ = false;
++  // Hydrogen: while a short address sits centred at rest, the part of the bar
++  // it and its icons take; the field, hover and clicks keep to it. Empty
++  // otherwise.
++  gfx::Rect rest_field_;
++
+   // Whether we're in popup mode (i.e. location bar is situated within a popup
+   // window). This value also controls whether the location bar is read-only.
+   const bool is_popup_mode_;
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
+@@ -298,14 +298,23 @@ void AddHydrogenHomeData(Profile& profil
+       base::Value(hydrogen::AiServicesForNewTabPage(profile)), &json);
+   dict.Set("hydrogenAssistants", json);
+ 
+-  // [{question, keyword, time, text, url, pending}], in the order written.
++  // [{question, keyword, hour, minute, time, text, url, pending}], in the
++  // order written.
+   base::ListValue summaries;
+   const base::DictValue& results =
+       prefs->GetDict(hydrogen::kHomeSummaryResultsPref);
+-  for (const std::string& line :
++  std::vector<std::u16string> lines;
++  for (const std::string& written :
+        base::SplitString(prefs->GetString(hydrogen::kHomeSummariesPref), "\n",
+                          base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
+-    const std::u16string text = base::UTF8ToUTF16(line);
++    // "claude+gemini, ..." gives a card per assistant.
++    for (std::u16string& one :
++         hydrogen::SplitSummaryLine(base::UTF8ToUTF16(written))) {
++      lines.push_back(std::move(one));
++    }
++  }
++  for (const std::u16string& text : lines) {
++    const std::string line = base::UTF16ToUTF8(text);
+     const std::optional<hydrogen::SummaryLine> summary =
+         hydrogen::ParseSummaryLine(text);
+     if (!summary) {
+@@ -314,6 +323,8 @@ void AddHydrogenHomeData(Profile& profil
+     base::DictValue entry;
+     entry.Set("question", std::u16string(summary->question.prompt));
+     entry.Set("keyword", std::u16string(summary->question.keyword));
++    entry.Set("hour", summary->hour);
++    entry.Set("minute", summary->minute);
+     if (const base::DictValue* const result = results.FindDict(line)) {
+       entry.Merge(result->Clone());
+     }
