@@ -59,3 +59,4 @@ hydrogen/refine.patch
 hydrogen/cryo.patch
 hydrogen/sweep.patch
 hydrogen/craft.patch
+hydrogen/steady.patch

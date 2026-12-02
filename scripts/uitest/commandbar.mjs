@@ -38,6 +38,8 @@ const start = await tabs();
 check('the profile starts with the two tabs', start.length === 2 && start[0].url === IDLE && start[0].active, start);
 
 await key('ctrl+t');
+// The window's first bar is made on first use, which can take longer.
+await sleep(700);
 check('Ctrl+T opens the bar', barOpen(), null);
 check('without opening a tab', (await tabs()).length === 2, await tabs());
 shot('bar-empty');

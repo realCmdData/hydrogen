@@ -7,10 +7,12 @@
   python win.py move <pid> <x> <y>                   -> mouse move, window-relative
   python win.py click <pid> <x> <y> [left|middle] [ctrl]
   python win.py pclick <pid> <x> <y> [right]    -> posted click, works while locked
+  python win.py pmove <pid> <x> <y> [<x> <y>...] -> posted pointer moves (hover), 50 ms apart
   python win.py pdrag <pid> <x1> <y1> <x2> <y2> [shot.png] -> posted drag; the picture is taken
                                 before letting go. The real pointer must stay off the window.
   python win.py ptype <pid> <text>              -> posted characters, newline is Enter
   python win.py pkey <pid> <combo>              -> posted shortcut, e.g. ctrl+t, alt+enter
+  python win.py pkeytype <pid> <combo> <text>   -> a shortcut, then typing at once, 30 ms a key
   python win.py stop <pid>
   python win.py signins                       -> fails if a profile tried the Windows account
 """
@@ -206,6 +208,15 @@ def main():
         u.PostMessageW(hwnd, up, 0, lp)
         time.sleep(0.6)
         print('ok')
+    elif cmd == 'pmove':
+        # Several points are visited 50 ms apart.
+        for x, y in zip(sys.argv[3::2], sys.argv[4::2]):
+            pt = wintypes.POINT(rect[0] + int(x), rect[1] + int(y))
+            u.ScreenToClient(hwnd, ctypes.byref(pt))
+            u.PostMessageW(hwnd, 0x0200, 0, (pt.y << 16) | (pt.x & 0xFFFF))
+            time.sleep(0.05)
+        time.sleep(0.2)
+        print('ok')
     elif cmd == 'pdrag':
         x1, y1, x2, y2 = map(int, sys.argv[3:7])
 
@@ -234,7 +245,7 @@ def main():
         time.sleep(0.6)
         stack(hwnd, -2)
         print('ok')
-    elif cmd == 'pkey':
+    elif cmd in ('pkey', 'pkeytype'):
         names = sys.argv[3].split('+')
         codes = [VK.get(k, ord(k.upper()) if len(k) == 1 else None) for k in names]
         held, key = codes[:-1], codes[-1]
@@ -245,6 +256,19 @@ def main():
         u.PostMessageW(hwnd, 0x0104 if alt else 0x0100, key, lp)
         time.sleep(0.15)
         u.PostMessageW(hwnd, 0x0105 if alt else 0x0101, key, lp | 0xC0000000)
+        if cmd == 'pkeytype':
+            time.sleep(0.03)
+            release()
+            for ch in sys.argv[4]:
+                if ch == chr(10):
+                    u.PostMessageW(hwnd, 0x0100, 0x0D, 0x001C0001)
+                    u.PostMessageW(hwnd, 0x0101, 0x0D, 0xC01C0001)
+                else:
+                    u.PostMessageW(hwnd, 0x0102, ord(ch), 1)
+                time.sleep(0.03)
+            time.sleep(0.6)
+            print('ok')
+            return
         time.sleep(0.35)
         release()
         time.sleep(0.4)

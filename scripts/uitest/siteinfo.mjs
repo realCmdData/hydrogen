@@ -41,7 +41,7 @@ async function deleteFrom(id) {
   await kept(id);
   key('ctrl+l');
   await sleep(1000);
-  for (const name of ['Not secure', 'Cookies and site data', 'Manage on-device site data\n1 site allowed', 'Delete saved data for shop.test', 'Done']) {
+  for (const name of ['Not secure', 'Cookies and site data', 'Manage on-device site data*', 'Delete saved data for shop.test', 'Done']) {
     press(name);
     await sleep(1200);
   }
