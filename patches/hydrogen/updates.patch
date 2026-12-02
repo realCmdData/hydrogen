@@ -1,0 +1,28 @@
+--- a/components/helium_services/helium_services_helpers.cc
++++ b/components/helium_services/helium_services_helpers.cc
+@@ -100,8 +100,9 @@ bool ShouldFetchBangs(const PrefService&
+ }
+ 
+ bool ShouldAccessUpdateService(const PrefService& prefs) {
+-  return ShouldAccessServices(prefs) &&
+-         prefs.GetBoolean(prefs::kHeliumUpdateFetchingEnabled);
++  // Hydrogen: updates come from its GitHub releases, not imput's services, so
++  // they don't wait for those to be accepted.
++  return prefs.GetBoolean(prefs::kHeliumUpdateFetchingEnabled);
+ }
+ 
+ bool ShouldAccessComponentUpdateService(const PrefService& prefs) {
+--- a/chrome/installer/helium_update_helper/payload_verifier.cc
++++ b/chrome/installer/helium_update_helper/payload_verifier.cc
+@@ -105,6 +105,11 @@ bool VerifyPayload(HANDLE file,
+                    const base::FilePath& path,
+                    base::span<const uint8_t> bytes,
+                    const std::string& signature_b64) {
++  // Hydrogen: builds without a signing organization ship unsigned installers,
++  // which the EdDSA signature alone vouches for.
++  if (std::size(HELIUM_AUTHENTICODE_ORG) == 1) {
++    return VerifyEdDSA(bytes, signature_b64);
++  }
+   auto [trusted, org_matches] = VerifyAuthenticode(file, path.value());
+   if (!trusted) {
+     return false;

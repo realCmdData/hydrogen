@@ -100,6 +100,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return self.wfile.write(str(time.time_ns()).encode())
         if path == '/form.html':
             return self.page('Unsaved', '<textarea id=t></textarea>')
+        if path == '/heavy':
+            # For bench.mjs: a static page about the size of a web app's inbox view.
+            rows = ''.join(f'<tr><td><svg width=16 height=16><circle cx=8 cy=8 r={3 + i % 5} fill="hsl({i * 37 % 360} 60% 50%)"/></svg>'
+                           f'<td>Message {i}<td>Sender {i % 97}<td style="color:#666">Preview text for row {i}, with a few more words.'
+                           for i in range(2000))
+            return self.page('Heavy', f'<table style="border-collapse:collapse">{rows}</table>',
+                             f'<link rel=icon href=/red.png><style>td{{padding:4px 8px;border-bottom:1px solid #eee}}</style>')
         name = path.strip('/') or 'index'
         return self.page(name, f'<h1>{self.headers.get("Host")}{self.path}</h1>')
 

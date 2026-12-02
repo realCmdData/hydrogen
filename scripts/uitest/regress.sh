@@ -103,6 +103,8 @@ a11y contrast $BG --force-high-contrast; stop
 a11y rtl $BG --force-ui-direction=rtl; stop
 a11y names http://shop.test:8765/links.html; stop
 a11y toast http://shop.test:8765/links.html; stop
+echo "== start-up, memory, tab switch and idle CPU"
+timeout 400 node bench.mjs || status=1
 echo "== crash dumps"
 DUMPS=$(find "$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uitest" -name '*.dmp' 2>/dev/null)
 [ -n "$DUMPS" ] && { echo "$DUMPS"; status=1; }

@@ -60,3 +60,5 @@ hydrogen/cryo.patch
 hydrogen/sweep.patch
 hydrogen/craft.patch
 hydrogen/steady.patch
+hydrogen/idle.patch
+hydrogen/updates.patch

@@ -1,0 +1,10 @@
+{
+  "firstPaintMs": 497,
+  "firstContentMs": 557,
+  "newProfileFirstPaintMs": 748,
+  "processes": 18,
+  "memoryMB": 1120,
+  "idleCpuPct": 0.9,
+  "idleBrowserCpuPct": 0.2,
+  "tabSwitchMs": 15.3
+}
