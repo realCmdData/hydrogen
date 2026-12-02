@@ -2,7 +2,7 @@
 
 A personal, Windows-only Chromium browser: Helium's minimal look, an Arc/Dia-style vertical sidebar, liquid-glass theming.
 
-Status: phase 0 is done. Large parts of phases 1–4 work in the development build (158.0.8127.88) and pass the tests in `scripts/uitest`; section 4 lists what is left. All patches up to `craft.patch` are committed on branch `hydrogen-sidebar-pins` and pushed to `origin` (2026-12-01), and that development build's mini installer is on GitHub as the prerelease `hydrogen-0.22.5.1-4` (earlier: `-1` with `polish.patch`, `-2` with `cryo.patch`, `-3` with `sweep.patch`). Last updated 2026-12-02. `steady.patch` (2026-12-02) passed the full regression and is not committed yet; see its section. The last full regression ran with `steady.patch` (2026-12-02). Not yet installed on the PC: see "Installer, updates, crash reports".
+Status: phase 0 is done. Large parts of phases 1–4 work in the development build (158.0.8127.88) and pass the tests in `scripts/uitest`; section 4 lists what is left. All patches up to `steady.patch` are committed on branch `hydrogen-sidebar-pins` and pushed to `origin` (2026-12-02), and that development build's mini installer is on GitHub as the prerelease `hydrogen-0.22.5.1-5` (earlier: `-1` with `polish.patch`, `-2` with `cryo.patch`, `-3` with `sweep.patch`, `-4` with `craft.patch`). Last updated 2026-12-02. `steady.patch` (2026-12-02) passed the full regression; see its section. The last full regression ran with `steady.patch` (2026-12-02). Not yet installed on the PC: see "Installer, updates, crash reports".
 
 ## 1. Base
 
