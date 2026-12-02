@@ -1,0 +1,2755 @@
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -5,10 +5,13 @@
+ #include "chrome/browser/hydrogen/command_bar.h"
+ 
+ #include <algorithm>
++#include <cmath>
++#include <optional>
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
+ #include "base/i18n/case_conversion.h"
++#include "base/json/json_reader.h"
+ #include "base/no_destructor.h"
+ #include "base/strings/string_split.h"
+ #include "base/strings/string_util.h"
+@@ -92,6 +95,33 @@ namespace {
+ constexpr int kMinWidth = 280;
+ constexpr int kMaxWidth = 680;
+ constexpr int kSideGap = 32;
++
++// Where the user placed the New Tab page's search box (kHomeLayoutPref): the
++// middle of its top as fractions of the page, and its widest width.
++struct PlacedBox {
++  double x;
++  double y;
++  int width;
++};
++
++std::optional<PlacedBox> PlacedSearchBox(const PrefService& prefs) {
++  const std::optional<base::DictValue> layout = base::JSONReader::ReadDict(
++      prefs.GetString(kHomeLayoutPref), base::JSON_PARSE_RFC);
++  const base::DictValue* const search =
++      layout ? layout->FindDict("search") : nullptr;
++  if (!search || search->FindBool("hide").value_or(false)) {
++    return std::nullopt;
++  }
++  const std::optional<double> x = search->FindDouble("x");
++  const std::optional<double> y = search->FindDouble("y");
++  if (!x || !y) {
++    return std::nullopt;
++  }
++  return PlacedBox{
++      std::clamp(*x, 0.0, 1.0), std::clamp(*y, 0.0, 1.0),
++      std::clamp(static_cast<int>(search->FindDouble("w").value_or(kMaxWidth)),
++                 kMinWidth, 4 * kMaxWidth)};
++}
+ constexpr int kInputHeight = 52;
+ constexpr int kRowHeight = 40;
+ constexpr int kPadding = 8;
+@@ -635,18 +665,25 @@ void CommandBar::Position() {
+   views::View* const contents = Anchor();
+   const gfx::Rect area =
+       contents->ConvertRectToWidget(contents->GetLocalBounds());
+-  const int width =
+-      std::clamp(area.width() - 2 * kSideGap, kMinWidth, kMaxWidth);
++  // On the New Tab page it sits on the page's search box: keep in step with
++  // #hydrogenSearch in new_tab_page/app.css, and with the place the user gave
++  // it there (placeSearch_() in new_tab_page/app.ts).
++  const std::optional<PlacedBox> placed =
++      IsOnNewTabPage()
++          ? PlacedSearchBox(*browser_view_->GetProfile()->GetPrefs())
++          : std::nullopt;
++  const int width = std::clamp(area.width() - 2 * kSideGap, kMinWidth,
++                               placed ? placed->width : kMaxWidth);
+   const int height =
+       panel_->GetPreferredSize(views::SizeBounds(width, {})).height();
+-  // On the New Tab page it sits on the page's search box: keep in step with
+-  // #hydrogenSearch in new_tab_page/app.css.
+-  const int top = IsOnNewTabPage()
+-                      ? std::max(180, area.height() * 34 / 100)
+-                      : std::min(96, area.height() / 6);
++  const int top = placed           ? std::lround(placed->y * area.height())
++                  : IsOnNewTabPage() ? std::max(180, area.height() * 34 / 100)
++                                     : std::min(96, area.height() / 6);
+   // Rounded up, as the page rounds the middle of its box.
+-  gfx::Rect bounds(area.x() + (area.width() - width + 1) / 2, area.y() + top,
+-                   width, height);
++  const int left =
++      placed ? std::lround(placed->x * area.width() - width / 2.0)
++             : (area.width() - width + 1) / 2;
++  gfx::Rect bounds(area.x() + left, area.y() + top, width, height);
+   bounds.Inset(gfx::Insets::TLBR(-kShadowRoom.top(), -kShadowRoom.left(),
+                                  -kShadowRoom.bottom(), -kShadowRoom.right()));
+   widget_->SetBounds(bounds);
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -49,6 +49,13 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterBooleanPref(kHomeLogosMonoPref, false);
+   registry->RegisterIntegerPref(kHomeClockPref,
+                                 std::to_underlying(HomeClock::kAuto));
++  registry->RegisterBooleanPref(kHomeSuggestedShortcutsPref, false);
++  registry->RegisterStringPref(kHomeLayoutPref, std::string());
++  registry->RegisterIntegerPref(kHomeCardsPref,
++                                std::to_underlying(HomeCards::kStacked));
++  registry->RegisterStringPref(kHomeBackgroundUrlsPref, std::string());
++  registry->RegisterStringPref(kHomeBackgroundFolderPref, std::string());
++  registry->RegisterIntegerPref(kHomeBackgroundIntervalPref, 0);
+ }
+ 
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -89,11 +89,40 @@ inline constexpr char kHomeMessagePref[]
+ inline constexpr char kHomeShortcutsPref[] = "hydrogen.home.shortcuts";
+ inline constexpr char kHomeWeatherPref[] = "hydrogen.home.weather";
+ inline constexpr char kHomeWeatherPlacePref[] = "hydrogen.home.weather_place";
+-// Its background (a HomeBackground), and the picture as a data: URL.
++// Its background (a HomeBackground), and the pictures as data: URLs, one per
++// line (data: URLs have no line breaks).
+ inline constexpr char kHomeBackgroundPref[] = "hydrogen.home.background";
+-enum class HomeBackground { kWash = 0, kPlain = 1, kImage = 2 };
++enum class HomeBackground {
++  kWash = 0,
++  kPlain = 1,
++  kImage = 2,
++  kWeb = 3,
++  kFolder = 4
++};
+ inline constexpr char kHomeBackgroundImagePref[] =
+     "hydrogen.home.background_image";
++// Picture addresses (https), one per line, for HomeBackground::kWeb.
++inline constexpr char kHomeBackgroundUrlsPref[] =
++    "hydrogen.home.background_urls";
++// A folder of pictures (UTF-8 path), for HomeBackground::kFolder.
++inline constexpr char kHomeBackgroundFolderPref[] =
++    "hydrogen.home.background_folder";
++// Minutes between pictures when there are several; 0 changes it with each
++// new tab.
++inline constexpr char kHomeBackgroundIntervalPref[] =
++    "hydrogen.home.background_interval";
++// Shortcuts suggested from history, beside (or instead of) the user's own
++// (ntp.custom_links_visible).
++inline constexpr char kHomeSuggestedShortcutsPref[] =
++    "hydrogen.home.suggested_shortcuts";
++// Where the user placed each part of the New Tab page, as JSON:
++// {"search": {"x": .5, "y": .34, "w": 680}, "clock": {"x", "y", "s", "hide"}}
++// with x the middle and y the top, as fractions of the page. Empty: the
++// standard column.
++inline constexpr char kHomeLayoutPref[] = "hydrogen.home.layout";
++// How the daily answer cards are laid out.
++inline constexpr char kHomeCardsPref[] = "hydrogen.home.cards";
++enum class HomeCards { kStacked = 0, kSideBySide = 1 };
+ // Questions asked of an assistant every day, one per line as
+ // ParseSummaryLine() reads them, and the last answer to each, by line.
+ inline constexpr char kHomeSummariesPref[] = "hydrogen.home.summaries";
+--- a/chrome/browser/new_tab_page/new_tab_page_util.cc
++++ b/chrome/browser/new_tab_page/new_tab_page_util.cc
+@@ -13,6 +13,7 @@
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/new_tab_page/modules/modules_constants.h"
+ #include "chrome/browser/new_tab_page/modules/modules_switches.h"
++#include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/new_tab_page/prefs/ntp_pref_names.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/signin/identity_manager_factory.h"
+@@ -285,8 +286,11 @@ void LogModuleError(const base::Feature&
+       << feature.name << " error: " << error_message;
+ }
+ 
++// Hydrogen: suggested shortcuts are a setting of their own, so they can show
++// beside the user's own.
+ bool IsTopSitesEnabled(Profile* profile) {
+-  return !IsCustomLinksEnabled(profile);
++  return profile->GetPrefs()->GetBoolean(
++      hydrogen::kHomeSuggestedShortcutsPref);
+ }
+ 
+ bool IsCustomLinksEnabled(Profile* profile) {
+--- a/chrome/browser/resources/new_tab_page/app.css
++++ b/chrome/browser/resources/new_tab_page/app.css
+@@ -561,14 +561,21 @@ ntp-lens-upload-dialog {
+ 
+ /* Hydrogen: the home page. Brand neutrals under the ambient wash of the design
+  * guide, a clock, and the box that the command bar opens over. It starts at the
+- * top, so that the box is where the bar expects it. */
+-#rhsContent {
++ * top, so that the box is where the bar expects it. The wash and pictures sit
++ * on #rhsWrapper, so they stay put while the page scrolls. */
++#rhsWrapper[data-hydrogen-background] {
+   --hydrogen-canvas: #f8fafc;
+   --hydrogen-box: #fff;
+   --hydrogen-edge: rgba(0, 0, 0, 0.12);
++  --hydrogen-hairline: rgba(15, 23, 42, 0.08);
++  --hydrogen-card: rgba(255, 255, 255, 0.74);
+   --hydrogen-text: #0f172a;
+   --hydrogen-muted: #475569;
+   --hydrogen-accent: #1e3a8a;
++  position: relative;
++}
++
++#rhsContent {
+   /* safe: children wider than this column are start-aligned instead of
+    * centered, so they can't spill over #lhsWrapper. */
+   align-items: safe center;
+@@ -582,7 +589,7 @@ ntp-lens-upload-dialog {
+   z-index: 1;
+ }
+ 
+-:host(:not([show-background-image_])) #rhsContent {
++:host(:not([show-background-image_])) #rhsWrapper {
+   background:
+       radial-gradient(ellipse 60% 52% at 18% 18%, rgba(6, 182, 212, 0.22),
+           transparent 70%),
+@@ -593,19 +600,42 @@ ntp-lens-upload-dialog {
+       var(--hydrogen-canvas);
+ }
+ 
+-/* Hydrogen: a plain background, or the user's picture. :host outranks the
+- * wash above. */
+-:host #rhsContent[data-hydrogen-background='1'] {
++/* Hydrogen: a plain background. :host outranks the wash above. */
++:host #rhsWrapper[data-hydrogen-background='1'] {
+   background: var(--hydrogen-canvas);
+ }
+ 
+-:host #rhsContent[data-hydrogen-background='2'] {
+-  background: center / cover no-repeat var(--hydrogen-image),
+-      var(--hydrogen-canvas);
++/* The user's pictures, under the page. A new one fades in over the last,
++ * which then goes; the first of the user's own shows at once. */
++.hydrogen-backdrop {
++  background-position: center;
++  background-repeat: no-repeat;
++  background-size: cover;
++  inset: 0;
++  position: absolute;
++}
++
++/* A little shade at the top and bottom, for the clock and the shortcuts. */
++.hydrogen-backdrop::after {
++  background: linear-gradient(rgba(0, 0, 0, 0.22), transparent 38%,
++      transparent 70%, rgba(0, 0, 0, 0.2));
++  content: '';
++  inset: 0;
++  position: absolute;
++}
++
++.hydrogen-backdrop[data-enter] {
++  animation: hydrogen-fade-in 1.2s ease-out both;
++}
++
++@keyframes hydrogen-fade-in {
++  from {
++    opacity: 0;
++  }
+ }
+ 
+-#rhsContent[data-hydrogen-background='2'] :is(#hydrogenClock,
+-    #hydrogenGreeting, #hydrogenWeather) {
++#rhsContent[data-hydrogen-picture] :is(#hydrogenClock, #hydrogenGreeting,
++    #hydrogenWeather) {
+   color: #fff;
+   text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
+ }
+@@ -658,10 +688,15 @@ ntp-lens-upload-dialog {
+ 
+ /* Feedback on press, not on release. */
+ .hydrogen-assistant:active,
+-#hydrogenSettings:active {
++.hydrogen-corner-button:active {
+   transform: scale(0.96);
+ }
+ 
++.hydrogen-assistant:focus-visible {
++  outline: 2px solid var(--hydrogen-accent);
++  outline-offset: 2px;
++}
++
+ .hydrogen-assistant-logo {
+   background: var(--hydrogen-logo) center / contain no-repeat;
+   flex-shrink: 0;
+@@ -675,8 +710,17 @@ ntp-lens-upload-dialog {
+   mask: var(--hydrogen-logo) center / contain no-repeat;
+ }
+ 
+-/* Settings, in the top corner. */
+-#hydrogenSettings {
++/* Arrange and Settings, in the top corner. */
++#hydrogenCorner {
++  display: flex;
++  gap: 8px;
++  inset-inline-end: 16px;
++  position: absolute;
++  top: 16px;
++  z-index: 3;
++}
++
++.hydrogen-corner-button {
+   align-items: center;
+   backdrop-filter: blur(20px) saturate(180%);
+   background: color-mix(in srgb, var(--hydrogen-box) 60%, transparent);
+@@ -686,25 +730,22 @@ ntp-lens-upload-dialog {
+   cursor: pointer;
+   display: flex;
+   height: 36px;
+-  inset-inline-end: 16px;
+   justify-content: center;
+   padding: 0;
+-  position: absolute;
+-  top: 16px;
+   transition: color 150ms ease-out, transform 100ms ease-out;
+   width: 36px;
+ }
+ 
+-#hydrogenSettings:hover {
++.hydrogen-corner-button:hover {
+   color: var(--hydrogen-text);
+ }
+ 
+-#hydrogenSettings:focus-visible {
++.hydrogen-corner-button:focus-visible {
+   outline: 2px solid var(--hydrogen-accent);
+   outline-offset: 2px;
+ }
+ 
+-#hydrogenSettings span {
++.hydrogen-corner-button span {
+   background: currentColor;
+   height: 18px;
+   mask: url(chrome://resources/images/icon_settings.svg) center / contain
+@@ -712,24 +753,33 @@ ntp-lens-upload-dialog {
+   width: 18px;
+ }
+ 
+-@media (prefers-reduced-transparency: reduce) {
+-  #hydrogenSettings {
+-    backdrop-filter: none;
+-    background: var(--hydrogen-box);
+-  }
+-}
+-
+-.hydrogen-assistant:focus-visible {
+-  outline: 2px solid var(--hydrogen-accent);
+-  outline-offset: 2px;
++#hydrogenArrange span {
++  height: 17px;
++  mask-image: url(chrome://resources/images/icon_edit.svg);
++  width: 17px;
+ }
+ 
++/* The daily answers: stacked in a column, or side by side in rows that stay
++ * centred, however many there are. */
+ #hydrogenSummaries {
+-  display: grid;
+-  gap: 14px;
+-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
++  align-items: center;
++  display: flex;
++  flex-direction: column;
++  gap: 12px;
+   margin-bottom: 32px;
+-  width: clamp(280px, 100vw - 64px, 960px);
++  width: min(560px, 100vw - 64px);
++}
++
++#hydrogenSummaries[data-cards='1'] {
++  align-items: stretch;
++  flex-direction: row;
++  flex-wrap: wrap;
++  justify-content: center;
++  width: min(1040px, 100vw - 64px);
++}
++
++#hydrogenSummaries[data-cards='1'] .hydrogen-summary {
++  width: 320px;
+ }
+ 
+ /* Each assistant's own colour, from its brand. */
+@@ -743,12 +793,10 @@ ntp-lens-upload-dialog {
+ 
+ .hydrogen-summary[data-assistant='copilot'] {
+   --brand: #2f7cf6;
+-  --brand-wash: linear-gradient(120deg, #2f7cf6, #24c5a6 55%, #f5a524);
+ }
+ 
+ .hydrogen-summary[data-assistant='gemini'] {
+   --brand: #7c6fe0;
+-  --brand-wash: linear-gradient(120deg, #4796e3, #9177c7 55%, #ca6673);
+ }
+ 
+ .hydrogen-summary[data-assistant='perplexity'] {
+@@ -761,93 +809,70 @@ ntp-lens-upload-dialog {
+ 
+ .hydrogen-summary[data-assistant='mistral'] {
+   --brand: #fa520f;
+-  --brand-wash: linear-gradient(120deg, #ffd800, #ff8205 50%, #e10500);
+ }
+ 
+ .hydrogen-summary[data-assistant='deepseek'] {
+   --brand: #4d6bfe;
+ }
+ 
++/* A sheet of material: the answer is what reads first, the brand shows in
++ * the badge, a faint tint at the top and the link. */
+ .hydrogen-summary {
+   --brand: var(--hydrogen-accent);
+-  --brand-wash: var(--brand);
+-  backdrop-filter: blur(20px) saturate(160%);
++  backdrop-filter: blur(24px) saturate(180%);
+   background:
+-      radial-gradient(120% 90% at 0% 0%,
+-          color-mix(in srgb, var(--brand) 16%, transparent), transparent 60%),
+-      color-mix(in srgb, var(--hydrogen-box) 86%, transparent);
+-  border: 1px solid color-mix(in srgb, var(--brand) 28%, var(--hydrogen-edge));
+-  border-radius: 20px;
+-  box-shadow: 0 1px 0 color-mix(in srgb, white 6%, transparent) inset,
+-      0 10px 30px -12px color-mix(in srgb, var(--brand) 35%, transparent);
++      linear-gradient(color-mix(in srgb, var(--brand) 10%, transparent),
++          transparent 88px),
++      var(--hydrogen-card);
++  border: 1px solid var(--hydrogen-hairline);
++  border-radius: 18px;
++  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06),
++      0 1px 2px rgba(0, 0, 0, 0.1), 0 14px 36px -18px rgba(0, 0, 0, 0.4);
++  box-sizing: border-box;
+   color: var(--hydrogen-text);
+   display: flex;
+   flex-direction: column;
+-  gap: 10px;
+-  overflow: hidden;
+-  padding: 16px 18px 14px;
+-  position: relative;
+-  transition: transform 180ms cubic-bezier(0.2, 0, 0, 1),
+-      box-shadow 180ms cubic-bezier(0.2, 0, 0, 1);
+-}
+-
+-/* A thin line of the brand along the top. */
+-.hydrogen-summary::before {
+-  background: var(--brand-wash);
+-  content: '';
+-  height: 3px;
+-  inset: 0 0 auto;
+-  opacity: 0.85;
+-  position: absolute;
+-}
+-
+-.hydrogen-summary:hover {
+-  box-shadow: 0 1px 0 color-mix(in srgb, white 6%, transparent) inset,
+-      0 16px 40px -14px color-mix(in srgb, var(--brand) 55%, transparent);
+-  transform: translateY(-2px);
++  gap: 6px;
++  padding: 14px 18px 12px;
++  text-align: start;
++  width: 100%;
+ }
+ 
+ .hydrogen-summary header {
+   align-items: center;
+   display: flex;
+-  gap: 10px;
++  gap: 8px;
++  min-width: 0;
+ }
+ 
+ .hydrogen-summary-badge {
+   align-items: center;
+-  background: color-mix(in srgb, var(--brand) 16%, var(--hydrogen-box));
+-  border: 1px solid color-mix(in srgb, var(--brand) 30%, transparent);
+-  border-radius: 10px;
++  background: color-mix(in srgb, var(--brand) 18%, transparent);
++  border-radius: 7px;
+   color: var(--hydrogen-text);
+   display: flex;
+   flex-shrink: 0;
+-  height: 32px;
++  height: 22px;
+   justify-content: center;
+-  width: 32px;
++  width: 22px;
+ }
+ 
+ .hydrogen-summary-badge .hydrogen-assistant-logo {
+-  height: 18px;
+-  width: 18px;
+-}
+-
+-.hydrogen-summary-who {
+-  display: flex;
+-  flex: 1;
+-  flex-direction: column;
+-  min-width: 0;
++  height: 14px;
++  width: 14px;
+ }
+ 
+ .hydrogen-summary-name {
+   font-size: 13px;
+   font-weight: 600;
+-  letter-spacing: -0.01em;
++  letter-spacing: -0.005em;
+ }
+ 
+ .hydrogen-summary-when {
+   color: var(--hydrogen-muted);
+-  font-size: 11.5px;
++  font-size: 12px;
+   font-variant-numeric: tabular-nums;
++  margin-inline-start: auto;
+   overflow: hidden;
+   text-overflow: ellipsis;
+   white-space: nowrap;
+@@ -857,52 +882,46 @@ ntp-lens-upload-dialog {
+   color: var(--brand);
+ }
+ 
+-/* When it is asked each day, as a chip. */
+-.hydrogen-summary-at {
+-  align-items: center;
+-  background: color-mix(in srgb, var(--brand) 12%, transparent);
+-  border-radius: 999px;
+-  color: var(--hydrogen-text);
+-  display: inline-flex;
+-  flex-shrink: 0;
+-  font-size: 11.5px;
+-  font-variant-numeric: tabular-nums;
+-  font-weight: 500;
+-  gap: 5px;
+-  padding: 4px 9px 4px 7px;
+-}
+-
+-.hydrogen-summary-clock {
+-  background: currentColor;
+-  height: 12px;
+-  mask: url('data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="black" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>') center / contain no-repeat;
+-  opacity: 0.75;
+-  width: 12px;
+-}
+-
++/* The question, under the name: second in rank to the answer. */
+ .hydrogen-summary h2 {
+-  font-size: 15px;
+-  font-weight: 600;
+-  letter-spacing: -0.01em;
+-  line-height: 1.35;
++  color: var(--hydrogen-muted);
++  font-size: 12.5px;
++  font-weight: 500;
++  line-height: 1.4;
+   margin: 2px 0 0;
+ }
+ 
+ .hydrogen-summary p {
+   -webkit-box-orient: vertical;
+   -webkit-line-clamp: 8;
+-  color: color-mix(in srgb, var(--hydrogen-text) 82%, var(--hydrogen-muted));
+   display: -webkit-box;
+-  font-size: 13px;
++  font-size: 14px;
++  letter-spacing: -0.003em;
+   line-height: 1.5;
+-  margin: 0;
++  margin: 2px 0 0;
+   overflow: hidden;
+   white-space: pre-line;
+ }
+ 
+ .hydrogen-summary p.hydrogen-summary-none {
+   color: var(--hydrogen-muted);
+-  font-style: italic;
++  font-size: 13px;
++}
++
++.hydrogen-summary footer {
++  align-items: center;
++  border-top: 1px solid var(--hydrogen-hairline);
++  display: flex;
++  gap: 12px;
++  justify-content: space-between;
++  margin-top: 6px;
++  padding-top: 10px;
++}
++
++.hydrogen-summary-at {
++  color: var(--hydrogen-muted);
++  font-size: 12px;
++  font-variant-numeric: tabular-nums;
+ }
+ 
+ /* While the assistant answers: three lines that shimmer. */
+@@ -910,17 +929,17 @@ ntp-lens-upload-dialog {
+   display: flex;
+   flex-direction: column;
+   gap: 8px;
+-  padding: 4px 0 2px;
++  padding: 6px 0 2px;
+ }
+ 
+ .hydrogen-summary-wait span {
+   animation: hydrogen-shimmer 1.6s ease-in-out infinite;
+   background: linear-gradient(90deg,
+-      color-mix(in srgb, var(--brand) 10%, transparent) 0%,
+-      color-mix(in srgb, var(--brand) 28%, transparent) 50%,
+-      color-mix(in srgb, var(--brand) 10%, transparent) 100%) 0 0 / 200% 100%;
+-  border-radius: 6px;
+-  height: 10px;
++      color-mix(in srgb, var(--brand) 8%, transparent) 0%,
++      color-mix(in srgb, var(--brand) 20%, transparent) 50%,
++      color-mix(in srgb, var(--brand) 8%, transparent) 100%) 0 0 / 200% 100%;
++  border-radius: 5px;
++  height: 9px;
+ }
+ 
+ .hydrogen-summary-wait span:nth-child(2) {
+@@ -943,29 +962,30 @@ ntp-lens-upload-dialog {
+ 
+ .hydrogen-summary-go {
+   align-items: center;
+-  align-self: flex-start;
+-  border-radius: 999px;
++  border-radius: 8px;
+   color: var(--brand);
+   display: inline-flex;
++  flex-shrink: 0;
+   font-size: 12.5px;
+   font-weight: 600;
+-  gap: 6px;
+-  margin: 2px -10px 0;
+-  padding: 6px 10px;
++  gap: 4px;
++  margin: -4px -8px;
++  padding: 4px 8px;
+   text-decoration: none;
+-  transition: background-color 150ms ease-out;
++  transition: background-color 150ms ease-out, transform 100ms ease-out;
+ }
+ 
+ .hydrogen-summary-go:hover {
+   background: color-mix(in srgb, var(--brand) 12%, transparent);
+ }
+ 
+-.hydrogen-summary-go span {
+-  transition: transform 150ms ease-out;
++.hydrogen-summary-go:active {
++  transform: scale(0.97);
+ }
+ 
+-.hydrogen-summary-go:hover span {
+-  transform: translateX(3px);
++.hydrogen-summary-go span {
++  font-size: 15px;
++  line-height: 1;
+ }
+ 
+ .hydrogen-summary-go:focus-visible {
+@@ -973,21 +993,6 @@ ntp-lens-upload-dialog {
+   outline-offset: 1px;
+ }
+ 
+-@media (prefers-reduced-motion: reduce) {
+-  .hydrogen-summary,
+-  .hydrogen-summary-go span {
+-    transition: none;
+-  }
+-
+-  .hydrogen-summary:hover {
+-    transform: none;
+-  }
+-
+-  .hydrogen-summary-wait span {
+-    animation: none;
+-  }
+-}
+-
+ /* The box's top and size match CommandBar::Position(). */
+ #hydrogenHome {
+   align-items: center;
+@@ -1053,11 +1058,241 @@ ntp-lens-upload-dialog {
+   width: 18px;
+ }
+ 
++/* The parts of the page. In the standard column a part is just its content;
++ * placed by the user, each stands on its own: its middle at x, its top at y,
++ * scaled about its top middle. Keep in step with CommandBar::Position(). */
++.hydrogen-part {
++  display: contents;
++}
++
++.hydrogen-frame {
++  display: none;
++}
++
++#rhsContent[data-placed] #hydrogenHome {
++  display: contents;
++}
++
++/* A part the user never placed (it wasn't there while arranging) stays in
++ * the column, at the top. */
++#rhsContent[data-placed] .hydrogen-part[data-at] {
++  display: block;
++  position: absolute;
++  scale: var(--hydrogen-scale, 1);
++  transform-origin: top center;
++  translate: -50% 0;
++  width: max-content;
++}
++
++#rhsContent[data-placed] .hydrogen-part > :first-child {
++  margin: 0;
++}
++
++#rhsContent[data-placed] #hydrogenSearch {
++  width: clamp(280px, 100vw - 64px, var(--hydrogen-search-width, 680px));
++}
++
++#rhsContent:not([data-editing]) .hydrogen-part[data-hide] {
++  display: none;
++}
++
++/* Arranging: a frame over each part takes the pointer. Its border, name,
++ * button and corner keep their size however the part is scaled. */
++#rhsContent[data-editing] .hydrogen-part[data-hide] > :first-child {
++  opacity: 0.3;
++}
++
++#rhsContent[data-editing] .hydrogen-frame {
++  --unscale: calc(1 / var(--hydrogen-scale, 1));
++  animation: hydrogen-fade-in 200ms ease-out both;
++  background: color-mix(in srgb, var(--hydrogen-accent) 6%, transparent);
++  border: calc(1.5px * var(--unscale)) dashed
++      color-mix(in srgb, var(--hydrogen-accent) 70%, transparent);
++  border-radius: calc(14px * var(--unscale));
++  cursor: grab;
++  display: block;
++  inset: calc(-8px * var(--unscale));
++  position: absolute;
++  touch-action: none;
++  transition: background-color 150ms ease-out;
++}
++
++/* One that turned up while arranging has no place to frame yet. */
++#rhsContent[data-editing] .hydrogen-part:not([data-at]) > .hydrogen-frame {
++  display: none;
++}
++
++#rhsContent[data-editing] .hydrogen-frame:hover {
++  background: color-mix(in srgb, var(--hydrogen-accent) 12%, transparent);
++  border-style: solid;
++}
++
++#rhsContent[data-editing] .hydrogen-frame:active {
++  cursor: grabbing;
++}
++
++#rhsContent[data-editing] .hydrogen-frame:focus-visible {
++  border-style: solid;
++  outline: calc(2px * var(--unscale)) solid var(--hydrogen-accent);
++  outline-offset: calc(2px * var(--unscale));
++}
++
++.hydrogen-frame::before {
++  background: var(--hydrogen-accent);
++  border-radius: 6px;
++  bottom: 100%;
++  color: var(--hydrogen-canvas);
++  content: attr(data-name);
++  font-family: system-ui, sans-serif;
++  font-size: 11px;
++  font-weight: 600;
++  inset-inline-start: 0;
++  letter-spacing: 0.01em;
++  line-height: 1;
++  margin-bottom: 6px;
++  padding: 4px 8px;
++  position: absolute;
++  scale: var(--unscale);
++  text-shadow: none;
++  transform-origin: bottom left;
++  white-space: nowrap;
++}
++
++.hydrogen-frame-hide {
++  align-items: center;
++  background: var(--hydrogen-box);
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 50%;
++  color: var(--hydrogen-text);
++  cursor: pointer;
++  display: flex;
++  height: 26px;
++  inset-inline-end: -13px;
++  justify-content: center;
++  padding: 0;
++  position: absolute;
++  scale: var(--unscale);
++  top: -13px;
++  width: 26px;
++}
++
++.hydrogen-frame-hide::before {
++  background: currentColor;
++  content: '';
++  height: 14px;
++  mask: url(chrome://resources/images/icon_visibility.svg) center / contain
++      no-repeat;
++  width: 14px;
++}
++
++.hydrogen-frame-hide[aria-pressed='true']::before {
++  mask-image: url(chrome://resources/images/icon_visibility_off.svg);
++}
++
++.hydrogen-frame-hide:focus-visible {
++  outline: 2px solid var(--hydrogen-accent);
++  outline-offset: 2px;
++}
++
++.hydrogen-frame::after {
++  background: var(--hydrogen-box);
++  border: 2px solid var(--hydrogen-accent);
++  border-radius: 5px;
++  bottom: -8px;
++  box-sizing: border-box;
++  content: '';
++  cursor: nwse-resize;
++  height: 16px;
++  position: absolute;
++  right: -8px;
++  scale: var(--unscale);
++  width: 16px;
++}
++
++/* The page's middle, while a part snaps to it. */
++#rhsContent[data-snap]::after {
++  background: var(--hydrogen-accent);
++  content: '';
++  inset-block: 0;
++  left: 50%;
++  opacity: 0.6;
++  pointer-events: none;
++  position: absolute;
++  width: 1px;
++  z-index: 4;
++}
++
++/* The bar for arranging: a sheet of material that appears where it is. */
++#hydrogenEditBar {
++  align-items: center;
++  animation: hydrogen-materialize 260ms cubic-bezier(0.2, 0, 0, 1) both;
++  backdrop-filter: blur(24px) saturate(180%);
++  background: color-mix(in srgb, var(--hydrogen-box) 72%, transparent);
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 999px;
++  box-shadow: 0 12px 32px -12px rgba(0, 0, 0, 0.4);
++  color: var(--hydrogen-muted);
++  display: flex;
++  font-size: 13px;
++  gap: 4px;
++  left: 50%;
++  padding: 5px 5px 5px 16px;
++  position: absolute;
++  top: 16px;
++  translate: -50% 0;
++  white-space: nowrap;
++  z-index: 5;
++}
++
++#hydrogenEditBar span {
++  margin-inline-end: 8px;
++}
++
++@keyframes hydrogen-materialize {
++  from {
++    filter: blur(6px);
++    opacity: 0;
++    scale: 0.96;
++  }
++}
++
++.hydrogen-edit-action {
++  background: transparent;
++  border: 0;
++  border-radius: 999px;
++  color: var(--hydrogen-text);
++  cursor: pointer;
++  font: inherit;
++  font-weight: 500;
++  padding: 6px 14px;
++  transition: background-color 150ms ease-out, transform 100ms ease-out;
++}
++
++.hydrogen-edit-action:hover {
++  background: color-mix(in srgb, var(--hydrogen-text) 8%, transparent);
++}
++
++.hydrogen-edit-action:active {
++  transform: scale(0.96);
++}
++
++.hydrogen-edit-action:focus-visible {
++  outline: 2px solid var(--hydrogen-accent);
++  outline-offset: 1px;
++}
++
++.hydrogen-edit-action[data-primary] {
++  background: var(--hydrogen-accent);
++  color: var(--hydrogen-canvas);
++}
++
+ @media (prefers-color-scheme: dark) {
+-  #rhsContent {
++  #rhsWrapper[data-hydrogen-background] {
+     --hydrogen-canvas: #090b10;
+     --hydrogen-box: #161b28;
+     --hydrogen-edge: rgba(255, 255, 255, 0.17);
++    --hydrogen-hairline: rgba(255, 255, 255, 0.08);
++    --hydrogen-card: rgba(22, 27, 40, 0.74);
+     --hydrogen-text: #f8fafc;
+     --hydrogen-muted: #94a3b8;
+     --hydrogen-accent: #06b6d4;
+@@ -1069,19 +1304,55 @@ ntp-lens-upload-dialog {
+   }
+ }
+ 
++@media (prefers-reduced-motion: reduce) {
++  .hydrogen-summary-go,
++  .hydrogen-edit-action {
++    transition: none;
++  }
++
++  .hydrogen-summary-wait span {
++    animation: none;
++  }
++
++  #hydrogenEditBar {
++    animation-name: hydrogen-fade-in;
++  }
++
++  .hydrogen-backdrop[data-enter] {
++    animation-duration: 400ms;
++  }
++}
++
++@media (prefers-reduced-transparency: reduce) {
++  .hydrogen-corner-button,
++  #hydrogenEditBar {
++    backdrop-filter: none;
++    background: var(--hydrogen-box);
++  }
++
++  .hydrogen-summary {
++    backdrop-filter: none;
++    background: var(--hydrogen-box);
++  }
++}
++
+ @media (forced-colors: active) {
+   .hydrogen-summary,
+   .hydrogen-summary[data-assistant] {
+     --brand: LinkText;
+-    --brand-wash: LinkText;
+     backdrop-filter: none;
+     background: Canvas;
+     border-color: CanvasText;
+     box-shadow: none;
+   }
+-  .hydrogen-summary-clock,
++
++  #rhsContent[data-editing] .hydrogen-frame {
++    border-color: Highlight;
++  }
++
+   #hydrogenSearchIcon,
+-  #hydrogenSettings span,
++  .hydrogen-corner-button span,
++  .hydrogen-frame-hide::before,
+   .hydrogen-assistant-logo[data-mono] {
+     background: ButtonText;
+   }
+--- a/chrome/browser/resources/new_tab_page/app.html
++++ b/chrome/browser/resources/new_tab_page/app.html
+@@ -1,95 +1,213 @@
+ <div id="content">
+-  <div id="rhsWrapper">
++  <div id="rhsWrapper"
++      data-hydrogen-background="${this.hydrogenBackground_}">
++    ${this.hydrogenBackdrops_.map((url, index) => html`
++      <div class="hydrogen-backdrop" aria-hidden="true"
++          ?data-enter="${index > 0}"
++          style="background-image: url(&quot;${url}&quot;)"
++          @animationend="${this.onHydrogenBackdropAnimationend_}"></div>
++    `)}
+     <div id="rhsContent" @scroll="${this.onRhsContentScroll_}"
+-        data-hydrogen-background="${this.hydrogenBackground_}"
+-        style="${this.hydrogenBackgroundStyle_()}">
+-      <button id="hydrogenSettings" title="Home screen settings"
+-          aria-label="Home screen settings"
+-          @click="${this.onHydrogenSettingsClick_}">
+-        <span aria-hidden="true"></span>
+-      </button>
++        ?data-hydrogen-picture="${this.hydrogenBackdrops_.length > 0}"
++        ?data-placed="${!!this.hydrogenLayout_}"
++        ?data-editing="${this.hydrogenEditing_}"
++        @pointerdown="${this.onHydrogenPartPointerdown_}"
++        @keydown="${this.onHydrogenPartKeydown_}">
++      ${this.hydrogenEditing_ ? html`
++        <div id="hydrogenEditBar" role="toolbar"
++            aria-label="Arrange the home screen">
++          <span>Drag to move · corner to resize</span>
++          <button class="hydrogen-edit-action" @click="${this.onHydrogenResetClick_}">
++            Reset
++          </button>
++          <button class="hydrogen-edit-action" @click="${this.onHydrogenCancelClick_}">
++            Cancel
++          </button>
++          <button class="hydrogen-edit-action" data-primary
++              @click="${this.onHydrogenDoneClick_}">
++            Done
++          </button>
++        </div>
++      ` : html`
++        <div id="hydrogenCorner">
++          <button id="hydrogenArrange" class="hydrogen-corner-button"
++              title="Arrange the home screen"
++              aria-label="Arrange the home screen"
++              @click="${this.onHydrogenArrangeClick_}">
++            <span aria-hidden="true"></span>
++          </button>
++          <button id="hydrogenSettings" class="hydrogen-corner-button"
++              title="Home screen settings" aria-label="Home screen settings"
++              @click="${this.onHydrogenSettingsClick_}">
++            <span aria-hidden="true"></span>
++          </button>
++        </div>
++      `}
+       <div id="hydrogenHome" data-font="${this.hydrogenFont_}">
+         ${this.hydrogenWeather_ ? html`
+-          <div id="hydrogenWeather">${this.hydrogenWeather_}</div>
++          <div class="hydrogen-part" data-part="weather"
++            style="${this.hydrogenPlaceStyle_('weather')}"
++            ?data-hide="${this.hydrogenHidden_('weather')}"
++            ?data-at="${!!this.hydrogenLayout_?.['weather']}">
++            <div id="hydrogenWeather">${this.hydrogenWeather_}</div>
++            <div class="hydrogen-frame" data-frame="weather" data-name="Weather"
++                tabindex="0" role="group"
++                aria-label="Weather. Arrow keys move it, plus and minus resize it.">
++              <button class="hydrogen-frame-hide" data-part="weather"
++                  aria-label="Hide Weather"
++                  aria-pressed="${this.hydrogenHidden_('weather')}"
++                  @click="${this.onHydrogenHideClick_}"></button>
++            </div>
++          </div>
+         ` : ''}
+-        <div id="hydrogenClock">${this.hydrogenTime_}</div>
+-        <h1 id="hydrogenGreeting">
+-          ${this.hydrogenMessage_ || this.hydrogenGreeting_}
+-        </h1>
+-        <button id="hydrogenSearch" @click="${this.onHydrogenSearchClick_}"
+-            ?data-covered="${this.hydrogenSearchCovered_}">
+-          <span id="hydrogenSearchIcon" aria-hidden="true"></span>
+-          ${this.hydrogenPlaceholder_()}
+-        </button>
++        <div class="hydrogen-part" data-part="clock"
++            style="${this.hydrogenPlaceStyle_('clock')}"
++            ?data-hide="${this.hydrogenHidden_('clock')}"
++            ?data-at="${!!this.hydrogenLayout_?.['clock']}">
++          <div id="hydrogenClock">${this.hydrogenTime_}</div>
++          <div class="hydrogen-frame" data-frame="clock" data-name="Clock"
++              tabindex="0" role="group"
++              aria-label="Clock. Arrow keys move it, plus and minus resize it.">
++            <button class="hydrogen-frame-hide" data-part="clock"
++                aria-label="Hide Clock"
++                aria-pressed="${this.hydrogenHidden_('clock')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
++        </div>
++        <div class="hydrogen-part" data-part="greeting"
++            style="${this.hydrogenPlaceStyle_('greeting')}"
++            ?data-hide="${this.hydrogenHidden_('greeting')}"
++            ?data-at="${!!this.hydrogenLayout_?.['greeting']}">
++          <h1 id="hydrogenGreeting">
++            ${this.hydrogenMessage_ || this.hydrogenGreeting_}
++          </h1>
++          <div class="hydrogen-frame" data-frame="greeting" data-name="Greeting"
++              tabindex="0" role="group"
++              aria-label="Greeting. Arrow keys move it, plus and minus resize it.">
++            <button class="hydrogen-frame-hide" data-part="greeting"
++                aria-label="Hide Greeting"
++                aria-pressed="${this.hydrogenHidden_('greeting')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
++        </div>
++        <div class="hydrogen-part" data-part="search"
++            style="${this.hydrogenPlaceStyle_('search')}"
++            ?data-hide="${this.hydrogenHidden_('search')}"
++            ?data-at="${!!this.hydrogenLayout_?.['search']}">
++          <button id="hydrogenSearch" @click="${this.onHydrogenSearchClick_}"
++              ?data-covered="${this.hydrogenSearchCovered_}">
++            <span id="hydrogenSearchIcon" aria-hidden="true"></span>
++            ${this.hydrogenPlaceholder_()}
++          </button>
++          <div class="hydrogen-frame" data-frame="search" data-name="Search box"
++              tabindex="0" role="group"
++              aria-label="Search box. Arrow keys move it, plus and minus widen it.">
++            <button class="hydrogen-frame-hide" data-part="search"
++                aria-label="Hide Search box"
++                aria-pressed="${this.hydrogenHidden_('search')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
++        </div>
+       </div>
+       ${this.hydrogenAssistants_.length ? html`
+-        <div id="hydrogenAssistants" role="group" aria-label="Ask an assistant">
+-          ${this.hydrogenAssistants_.map(assistant => html`
+-            <button class="hydrogen-assistant"
+-                data-keyword="${assistant.keyword}"
+-                @click="${this.onHydrogenAssistantClick_}">
+-              <span class="hydrogen-assistant-logo" aria-hidden="true"
+-                  ?data-mono="${this.hydrogenLogoMono_(assistant.keyword)}"
+-                  style="${this.hydrogenLogoStyle_(assistant.keyword)}"></span>
+-              ${assistant.name}
+-            </button>
+-          `)}
++        <div class="hydrogen-part" data-part="assistants"
++            style="${this.hydrogenPlaceStyle_('assistants')}"
++            ?data-hide="${this.hydrogenHidden_('assistants')}"
++            ?data-at="${!!this.hydrogenLayout_?.['assistants']}">
++          <div id="hydrogenAssistants" role="group"
++              aria-label="Ask an assistant">
++            ${this.hydrogenAssistants_.map(assistant => html`
++              <button class="hydrogen-assistant"
++                  data-keyword="${assistant.keyword}"
++                  @click="${this.onHydrogenAssistantClick_}">
++                <span class="hydrogen-assistant-logo" aria-hidden="true"
++                    ?data-mono="${this.hydrogenLogoMono_(assistant.keyword)}"
++                    style="${this.hydrogenLogoStyle_(assistant.keyword)}"></span>
++                ${assistant.name}
++              </button>
++            `)}
++          </div>
++          <div class="hydrogen-frame" data-frame="assistants" data-name="Assistants"
++              tabindex="0" role="group"
++              aria-label="Assistants. Arrow keys move it, plus and minus resize it.">
++            <button class="hydrogen-frame-hide" data-part="assistants"
++                aria-label="Hide Assistants"
++                aria-pressed="${this.hydrogenHidden_('assistants')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
+         </div>
+       ` : ''}
+       ${this.hydrogenSummaries_.length ? html`
+-        <section id="hydrogenSummaries" data-font="${this.hydrogenFont_}"
+-            aria-label="Daily answers">
+-          ${this.hydrogenSummaries_.map(summary => html`
+-            <article class="hydrogen-summary"
+-                data-assistant="${summary.keyword.toLowerCase()}"
+-                ?data-pending="${!!summary.pending}">
+-              <header>
+-                <span class="hydrogen-summary-badge" aria-hidden="true">
+-                  <span class="hydrogen-assistant-logo"
+-                      ?data-mono="${this.hydrogenLogoMono_(
+-                          summary.keyword.toLowerCase())}"
+-                      style="${this.hydrogenLogoStyle_(
+-                          summary.keyword.toLowerCase())}"></span>
+-                </span>
+-                <span class="hydrogen-summary-who">
++        <div class="hydrogen-part" data-part="cards"
++            style="${this.hydrogenPlaceStyle_('cards')}"
++            ?data-hide="${this.hydrogenHidden_('cards')}"
++            ?data-at="${!!this.hydrogenLayout_?.['cards']}">
++          <section id="hydrogenSummaries" data-font="${this.hydrogenFont_}"
++              data-cards="${this.hydrogenCards_}" aria-label="Daily answers">
++            ${this.hydrogenSummaries_.map(summary => html`
++              <article class="hydrogen-summary"
++                  data-assistant="${summary.keyword.toLowerCase()}"
++                  ?data-pending="${!!summary.pending}">
++                <header>
++                  <span class="hydrogen-summary-badge" aria-hidden="true">
++                    <span class="hydrogen-assistant-logo"
++                        ?data-mono="${this.hydrogenLogoMono_(
++                            summary.keyword.toLowerCase())}"
++                        style="${this.hydrogenLogoStyle_(
++                            summary.keyword.toLowerCase())}"></span>
++                  </span>
+                   <span class="hydrogen-summary-name">
+                     ${this.hydrogenAssistantName_(summary.keyword)}
+                   </span>
+                   <span class="hydrogen-summary-when">
+                     ${this.hydrogenSummaryStatus_(summary)}
+                   </span>
+-                </span>
+-                <span class="hydrogen-summary-at"
+-                    title="Asked every day at ${this.hydrogenSummaryAt_(summary)}">
+-                  <span class="hydrogen-summary-clock" aria-hidden="true"></span>
+-                  ${this.hydrogenSummaryAt_(summary)}
+-                </span>
+-              </header>
+-              <h2>${summary.question}</h2>
+-              ${summary.text ? html`<p>${summary.text}</p>` : ''}
+-              ${!summary.text && summary.pending ? html`
+-                <div class="hydrogen-summary-wait" role="status"
+-                    aria-label="Waiting for the answer">
+-                  <span></span><span></span><span></span>
+-                </div>
+-              ` : ''}
+-              ${!summary.text && !summary.pending ? html`
+-                <p class="hydrogen-summary-none">
+-                  ${this.hydrogenSummaryMissing_(summary)}
+-                </p>
+-              ` : ''}
+-              ${summary.url ? html`
+-                <a class="hydrogen-summary-go" href="${summary.url}">
+-                  Continue in ${this.hydrogenAssistantName_(summary.keyword)}
+-                  <span aria-hidden="true">→</span>
+-                </a>
+-              ` : ''}
+-            </article>
+-          `)}
+-        </section>
++                </header>
++                <h2>${summary.question}</h2>
++                ${summary.text ? html`
++                  <p>${this.hydrogenAnswer_(summary)}</p>
++                ` : ''}
++                ${!summary.text && summary.pending ? html`
++                  <div class="hydrogen-summary-wait" role="status"
++                      aria-label="Waiting for the answer">
++                    <span></span><span></span><span></span>
++                  </div>
++                ` : ''}
++                ${!summary.text && !summary.pending ? html`
++                  <p class="hydrogen-summary-none">
++                    ${this.hydrogenSummaryMissing_(summary)}
++                  </p>
++                ` : ''}
++                <footer>
++                  <span class="hydrogen-summary-at">
++                    Daily at ${this.hydrogenSummaryAt_(summary)}
++                  </span>
++                  ${summary.url ? html`
++                    <a class="hydrogen-summary-go" href="${summary.url}">
++                      Continue in ${this.hydrogenAssistantName_(summary.keyword)}
++                      <span aria-hidden="true">›</span>
++                    </a>
++                  ` : ''}
++                </footer>
++              </article>
++            `)}
++          </section>
++          <div class="hydrogen-frame" data-frame="cards" data-name="Daily answers"
++              tabindex="0" role="group"
++              aria-label="Daily answers. Arrow keys move it, plus and minus resize it.">
++            <button class="hydrogen-frame-hide" data-part="cards"
++                aria-label="Hide Daily answers"
++                aria-pressed="${this.hydrogenHidden_('cards')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
++        </div>
+       ` : ''}
+       ${this.lazyRender_ ? html`
+         ${this.shortcutsEnabled_ ? html`
++        <div class="hydrogen-part" data-part="shortcuts"
++            style="${this.hydrogenPlaceStyle_('shortcuts')}"
++            ?data-hide="${this.hydrogenHidden_('shortcuts')}"
++            ?data-at="${!!this.hydrogenLayout_?.['shortcuts']}">
+           <cr-most-visited id="mostVisited" .theme="${this.theme_?.mostVisited || null}"
+               single-row reflow-on-overflow
+               ?expandable-tiles-enabled="${this.ntpNextFeaturesEnabled_}"
+@@ -100,6 +218,15 @@
+               ?shortcuts-reorder-enabled="${this.shortcutsReorderEnabled_}"
+               .containerWidth="${this.rhsWidth_}">
+           </cr-most-visited>
++          <div class="hydrogen-frame" data-frame="shortcuts" data-name="Shortcuts"
++              tabindex="0" role="group"
++              aria-label="Shortcuts. Arrow keys move it, plus and minus resize it.">
++            <button class="hydrogen-frame-hide" data-part="shortcuts"
++                aria-label="Hide Shortcuts"
++                aria-pressed="${this.hydrogenHidden_('shortcuts')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
++        </div>
+         ` : ''}
+       ${!this.isFooterVisible_ ? html`
+           ${this.showCustomizeButton_ ? html`
+--- a/chrome/browser/resources/new_tab_page/app.ts
++++ b/chrome/browser/resources/new_tab_page/app.ts
+@@ -156,6 +156,48 @@ interface HydrogenSummary {
+   pending?: boolean;
+ }
+ 
++// Hydrogen: where the user put a part of the home screen (see
++// hydrogen::kHomeLayoutPref): x is its middle and y its top, as fractions of
++// the page; s scales it; w is the search box's widest width.
++interface HydrogenPlace {
++  x: number;
++  y: number;
++  s?: number;
++  w?: number;
++  hide?: boolean;
++}
++type HydrogenLayout = Record<string, HydrogenPlace>;
++
++// Keep in step with kMinWidth and the 4 * kMaxWidth cap in command_bar.cc.
++const HYDROGEN_SEARCH_WIDTH = {min: 280, standard: 680, max: 2720};
++
++function hydrogenClamp(value: number, min: number, max: number): number {
++  return Math.min(max, Math.max(min, value));
++}
++
++function parseHydrogenLayout(json: string): HydrogenLayout|null {
++  try {
++    const layout = JSON.parse(json);
++    return layout && typeof layout === 'object' && !Array.isArray(layout) ?
++        layout :
++        null;
++  } catch {
++    return null;
++  }
++}
++
++function hydrogenPlaceCss(place: HydrogenPlace|undefined): string {
++  if (!place) {
++    return '';
++  }
++  return `left: ${place.x * 100}%; top: ${place.y * 100}%; ` +
++      `--hydrogen-scale: ${place.s ?? 1};` +
++      (place.w ? ` --hydrogen-search-width: ${place.w}px;` : '');
++}
++
++// Only base64 pictures, so the URL can't leave the CSS url("...").
++const HYDROGEN_PICTURE = /^data:image\/[\w.+-]+;base64,[A-Za-z0-9+/=]+$/;
++
+ export class AppElement extends AppElementBase {
+   static get is() {
+     return 'ntp-app';
+@@ -195,6 +237,10 @@ export class AppElement extends AppEleme
+       hydrogenBackground_: {type: Number},
+       hydrogenAssistants_: {type: Array},
+       hydrogenSummaries_: {type: Array},
++      hydrogenLayout_: {type: Object},
++      hydrogenEditing_: {type: Boolean},
++      hydrogenCards_: {type: Number},
++      hydrogenBackdrops_: {type: Array},
+ 
+       hasVoiceSearchError: {type: Boolean},
+ 
+@@ -466,6 +512,29 @@ export class AppElement extends AppEleme
+       JSON.parse(loadTimeData.getString('hydrogenSummaries'));
+   protected accessor hydrogenWeather_: string = '';
+   private hydrogenCommandBarListenerId_: number|null = null;
++  // Hydrogen: the parts as the user placed them, or null for the standard
++  // column; whether they are being arranged, and the layout before that.
++  protected accessor hydrogenLayout_: HydrogenLayout|null =
++      parseHydrogenLayout(loadTimeData.getString('hydrogenLayout'));
++  protected accessor hydrogenEditing_: boolean = false;
++  private hydrogenLayoutBefore_: HydrogenLayout|null = null;
++  private hydrogenDrag_: {
++    part: string,
++    wrapper: HTMLElement,
++    resize: boolean,
++    startX: number,
++    startY: number,
++    width: number,
++    pageWidth: number,
++    pageHeight: number,
++    place: HydrogenPlace,
++    moved?: HydrogenPlace,
++  }|null = null;
++  protected accessor hydrogenCards_: number =
++      loadTimeData.getInteger('hydrogenCards');
++  // Background pictures, the newest last; older ones go once it has faded in.
++  protected accessor hydrogenBackdrops_: string[] = [];
++  private hydrogenBackdropTimer_: number = 0;
+   protected accessor ntpRealboxNextEnabled_: boolean =
+       loadTimeData.getBoolean('ntpRealboxNextEnabled');
+   protected accessor searchboxCyclingPlaceholders_: boolean =
+@@ -651,6 +720,7 @@ export class AppElement extends AppEleme
+     this.hydrogenClockTimer_ =
+         window.setInterval(() => this.updateHydrogenClock_(), 1000);
+     this.updateHydrogenWeather_();
++    this.updateHydrogenBackdrop_();
+     // The box is where typing goes on a new tab, not the address bar.
+     if (document.visibilityState === 'visible') {
+       this.pageHandler_.openCommandBar('');
+@@ -711,6 +781,7 @@ export class AppElement extends AppEleme
+     this.callbackRouter_.removeListener(this.footerVisibilityUpdatedListener_!);
+     this.eventTracker_.removeAll();
+     window.clearInterval(this.hydrogenClockTimer_);
++    window.clearTimeout(this.hydrogenBackdropTimer_);
+     this.callbackRouter_.removeListener(this.hydrogenCommandBarListenerId_!);
+   }
+ 
+@@ -727,6 +798,9 @@ export class AppElement extends AppEleme
+   }
+ 
+   protected onHydrogenSearchClick_() {
++    if (this.hydrogenEditing_) {
++      return;
++    }
+     this.pageHandler_.openCommandBar('');
+   }
+ 
+@@ -769,12 +843,241 @@ export class AppElement extends AppEleme
+     }
+   }
+ 
+-  protected hydrogenBackgroundStyle_(): string {
+-    const image = loadTimeData.getString('hydrogenBackgroundImage');
+-    // Only pictures the settings page stored, as data: URLs.
+-    return this.hydrogenBackground_ === 2 && image.startsWith('data:image/') ?
+-        `--hydrogen-image: url("${image}")` :
+-        '';
++  // The next background picture: the user's own (stored by Settings, one per
++  // line), or one the browser fetched or read from the folder. With an
++  // interval, the picture of the current period, changed when it ends;
++  // otherwise a new one with each New Tab page.
++  private async updateHydrogenBackdrop_() {
++    const mode = this.hydrogenBackground_;
++    if (mode < 2) {
++      return;
++    }
++    const minutes = loadTimeData.getInteger('hydrogenBackgroundInterval');
++    let index = 0;
++    if (minutes > 0) {
++      index = Math.floor(Date.now() / (minutes * 60000));
++    } else {
++      index = (Number(localStorage.getItem('hydrogenPicture')) || 0) + 1;
++      localStorage.setItem('hydrogenPicture', String(index % 1000000));
++    }
++    let url: string|null = null;
++    if (mode === 2) {
++      const pictures =
++          loadTimeData.getString('hydrogenBackgroundImage').split('\n');
++      url = pictures[index % pictures.length] || null;
++    } else {
++      url = (await this.pageHandler_.getBackgroundPicture(index >>> 0)).dataUrl;
++    }
++    if (url && HYDROGEN_PICTURE.test(url) &&
++        url !== this.hydrogenBackdrops_[this.hydrogenBackdrops_.length - 1]) {
++      this.hydrogenBackdrops_ = [...this.hydrogenBackdrops_, url];
++    }
++    if (minutes > 0) {
++      const period = minutes * 60000;
++      this.hydrogenBackdropTimer_ = window.setTimeout(
++          () => this.updateHydrogenBackdrop_(),
++          period - Date.now() % period + 50);
++    }
++  }
++
++  // The newest picture has faded in over the others.
++  protected onHydrogenBackdropAnimationend_() {
++    this.hydrogenBackdrops_ = this.hydrogenBackdrops_.slice(-1);
++  }
++
++  protected hydrogenPlaceStyle_(part: string): string {
++    return hydrogenPlaceCss(this.hydrogenLayout_?.[part]);
++  }
++
++  protected hydrogenHidden_(part: string): boolean {
++    return !!this.hydrogenLayout_?.[part]?.hide;
++  }
++
++  // Where each part is now, so that arranging starts from what shows.
++  private hydrogenMeasureLayout_(): HydrogenLayout {
++    const content = this.$.rhsContent;
++    const box = content.getBoundingClientRect();
++    const layout: HydrogenLayout = {...this.hydrogenLayout_};
++    for (const wrapper of content.querySelectorAll<HTMLElement>(
++             '.hydrogen-part')) {
++      const part = wrapper.dataset['part']!;
++      const shown = wrapper.firstElementChild?.getBoundingClientRect();
++      if (layout[part] || !shown || !shown.width) {
++        continue;
++      }
++      layout[part] = {
++        x: (shown.left + shown.width / 2 - box.left) / content.clientWidth,
++        y: (shown.top - box.top + content.scrollTop) / content.clientHeight,
++        s: 1,
++      };
++      if (part === 'search') {
++        layout[part].w = HYDROGEN_SEARCH_WIDTH.standard;
++      }
++    }
++    return layout;
++  }
++
++  protected onHydrogenArrangeClick_() {
++    this.hydrogenLayoutBefore_ = this.hydrogenLayout_;
++    this.hydrogenLayout_ = this.hydrogenMeasureLayout_();
++    this.hydrogenEditing_ = true;
++  }
++
++  protected onHydrogenDoneClick_() {
++    this.hydrogenEditing_ = false;
++    this.pageHandler_.saveHomeLayout(JSON.stringify(this.hydrogenLayout_));
++  }
++
++  protected onHydrogenCancelClick_() {
++    this.hydrogenLayout_ = this.hydrogenLayoutBefore_;
++    this.hydrogenEditing_ = false;
++  }
++
++  // Back to the standard column, which follows the window's size.
++  protected onHydrogenResetClick_() {
++    this.hydrogenLayout_ = null;
++    this.hydrogenEditing_ = false;
++    this.pageHandler_.saveHomeLayout('');
++  }
++
++  protected onHydrogenHideClick_(e: Event) {
++    const part = (e.currentTarget as HTMLElement).dataset['part']!;
++    const place = this.hydrogenLayout_![part]!;
++    this.hydrogenLayout_ = {
++      ...this.hydrogenLayout_,
++      [part]: {...place, hide: !place.hide},
++    };
++  }
++
++  // While arranging, a frame over each part takes the pointer (see app.html).
++  // A drag on it moves its part with the pointer, from where it was grabbed;
++  // on its bottom corner it scales it (the search box: widens it) about its
++  // middle. The middle snaps to the page's middle within 8 pixels.
++  protected onHydrogenPartPointerdown_(e: PointerEvent) {
++    const target = e.target as HTMLElement;
++    const frame = target.closest<HTMLElement>('.hydrogen-frame');
++    if (!this.hydrogenEditing_ || e.button !== 0 || !frame ||
++        target.closest('.hydrogen-frame-hide')) {
++      return;
++    }
++    e.preventDefault();
++    frame.focus();
++    const part = frame.dataset['frame']!;
++    const wrapper = frame.parentElement!;
++    // The corner is drawn by CSS (.hydrogen-frame::after), 16 pixels square.
++    const corner = frame.getBoundingClientRect();
++    this.hydrogenDrag_ = {
++      part,
++      wrapper,
++      resize: e.clientX > corner.right - 20 && e.clientY > corner.bottom - 20,
++      startX: e.clientX,
++      startY: e.clientY,
++      width: wrapper.getBoundingClientRect().width,
++      pageWidth: this.$.rhsContent.clientWidth,
++      pageHeight: this.$.rhsContent.clientHeight,
++      place: {...this.hydrogenLayout_![part]!},
++    };
++    frame.setPointerCapture(e.pointerId);
++    frame.addEventListener('pointermove', this.onHydrogenPointerMove_);
++    frame.addEventListener('pointerup', this.onHydrogenPointerUp_);
++    frame.addEventListener('pointercancel', this.onHydrogenPointerUp_);
++  }
++
++  private onHydrogenPointerMove_ = (e: PointerEvent) => {
++    const drag = this.hydrogenDrag_;
++    if (!drag) {
++      return;
++    }
++    const dx = e.clientX - drag.startX;
++    const place = {...drag.place};
++    if (drag.resize && drag.part === 'search') {
++      place.w = Math.round(hydrogenClamp(
++          drag.width + 2 * dx, HYDROGEN_SEARCH_WIDTH.min,
++          HYDROGEN_SEARCH_WIDTH.max));
++    } else if (drag.resize) {
++      place.s = Math.round(hydrogenClamp(
++                    (place.s ?? 1) * (drag.width + 2 * dx) / drag.width, 0.4,
++                    3) * 100) / 100;
++    } else {
++      const x = drag.place.x + dx / drag.pageWidth;
++      const snapped = Math.abs(x - 0.5) * drag.pageWidth < 8;
++      this.$.rhsContent.toggleAttribute('data-snap', snapped);
++      place.x = snapped ? 0.5 : hydrogenClamp(x, 0, 1);
++      place.y = hydrogenClamp(
++          drag.place.y + (e.clientY - drag.startY) / drag.pageHeight, 0, 0.98);
++    }
++    // Straight to the element: a render per move would be wasted.
++    drag.wrapper.setAttribute('style', hydrogenPlaceCss(place));
++    drag.moved = place;
++  };
++
++  private onHydrogenPointerUp_ = (e: PointerEvent) => {
++    const frame = e.currentTarget as HTMLElement;
++    frame.removeEventListener('pointermove', this.onHydrogenPointerMove_);
++    frame.removeEventListener('pointerup', this.onHydrogenPointerUp_);
++    frame.removeEventListener('pointercancel', this.onHydrogenPointerUp_);
++    this.$.rhsContent.removeAttribute('data-snap');
++    const drag = this.hydrogenDrag_;
++    this.hydrogenDrag_ = null;
++    if (drag?.moved) {
++      this.hydrogenLayout_ = {...this.hydrogenLayout_, [drag.part]: drag.moved};
++    }
++  };
++
++  // The keyboard way: arrows move the focused part (with Shift, further),
++  // plus and minus resize it, Escape leaves without saving.
++  protected onHydrogenPartKeydown_(e: KeyboardEvent) {
++    if (!this.hydrogenEditing_) {
++      return;
++    }
++    if (e.key === 'Escape') {
++      this.onHydrogenCancelClick_();
++      return;
++    }
++    const frame = e.target as HTMLElement;
++    const part = frame.dataset?.['frame'];
++    if (!part) {
++      return;
++    }
++    const place = {...this.hydrogenLayout_![part]!};
++    const step = e.shiftKey ? 0.05 : 0.005;
++    const grow = e.key === '+' || e.key === '=' ? 1 :
++        e.key === '-'                          ? -1 :
++                                                 0;
++    switch (e.key) {
++      case 'ArrowLeft':
++      case 'ArrowRight':
++        place.x = hydrogenClamp(
++            place.x + (e.key === 'ArrowLeft' ? -step : step), 0, 1);
++        break;
++      case 'ArrowUp':
++      case 'ArrowDown':
++        place.y = hydrogenClamp(
++            place.y + (e.key === 'ArrowUp' ? -step : step), 0, 0.98);
++        break;
++      default:
++        if (!grow) {
++          return;
++        }
++        if (part === 'search') {
++          place.w = hydrogenClamp(
++              (place.w ?? HYDROGEN_SEARCH_WIDTH.standard) + 20 * grow,
++              HYDROGEN_SEARCH_WIDTH.min, HYDROGEN_SEARCH_WIDTH.max);
++        } else {
++          place.s = Math.round(
++                        hydrogenClamp((place.s ?? 1) + 0.05 * grow, 0.4, 3) *
++                        100) / 100;
++        }
++    }
++    e.preventDefault();
++    this.hydrogenLayout_ = {...this.hydrogenLayout_, [part]: place};
++  }
++
++  // "Gemini said" and the like, as some pages start their answer.
++  protected hydrogenAnswer_(summary: HydrogenSummary): string {
++    return (summary.text || '')
++        .replace(/^\s*[\p{L} .-]{1,24} said\s*:?\s*\n+/u, '')
++        .trim();
+   }
+ 
+   // The assistant's own name, as the search engine list has it.
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -265,6 +265,18 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+   (*s_allowlist)[::hydrogen::kHomeLogosMonoPref] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kHomeClockPref] = settings_api::PrefType::kNumber;
++  (*s_allowlist)[::hydrogen::kHomeSuggestedShortcutsPref] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::hydrogen::kHomeCardsPref] = settings_api::PrefType::kNumber;
++  (*s_allowlist)[::hydrogen::kHomeLayoutPref] = settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kHomeBackgroundUrlsPref] =
++      settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kHomeBackgroundFolderPref] =
++      settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kHomeBackgroundIntervalPref] =
++      settings_api::PrefType::kNumber;
++  (*s_allowlist)[ntp_prefs::kNtpCustomLinksVisible] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kCtrlTNewTabPagePref] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kPalettePref] = settings_api::PrefType::kNumber;
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -188,7 +188,8 @@ export function getHtml(this: SettingsAp
+           Shown in place of the greeting. Leave empty for "Good morning".
+         </div>
+       </div>
+-      <input id="hydrogenHomeMessage" data-pref="hydrogen.home.message"
++      <input id="hydrogenHomeMessage" class="hydrogen-field"
++          data-pref="hydrogen.home.message"
+           maxlength="80" style="width: 240px"
+           .value="${this.hydrogenHomeMessagePref_?.value ?? ''}"
+           @change="${this.onHydrogenTextChange_}">
+@@ -196,6 +197,40 @@ export function getHtml(this: SettingsAp
+     <settings-toggle-button pref-key="hydrogen.home.shortcuts"
+         label="Shortcuts">
+     </settings-toggle-button>
++    <div class="list-frame"
++        ?hidden="${!this.hydrogenHomeShortcutsPref_?.value}">
++      <settings-toggle-button pref-key="ntp.custom_links_visible"
++          label="Your shortcuts"
++          sub-label="The sites you add, in the order you put them">
++      </settings-toggle-button>
++      <settings-toggle-button pref-key="hydrogen.home.suggested_shortcuts"
++          label="Suggested shortcuts"
++          sub-label="Sites you visit often, picked from your history">
++      </settings-toggle-button>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text">
++        <div>Arrangement</div>
++        <div class="secondary">
++          Move, resize and hide the parts of the home screen with the pencil
++          button in its top corner.
++        </div>
++      </div>
++      <cr-button id="hydrogenLayoutReset"
++          ?disabled="${!this.hydrogenHomeLayoutPref_?.value}"
++          @click="${this.onHydrogenLayoutResetClick_}">
++        Reset
++      </cr-button>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Daily answer cards
++      </div>
++      <settings-dropdown-menu id="hydrogenHomeCards" label="Daily answer cards"
++          pref-key="hydrogen.home.cards"
++          .menuOptions="${this.hydrogenCardsOptions_}">
++      </settings-dropdown-menu>
++    </div>
+     <settings-toggle-button pref-key="hydrogen.home.logos_mono"
+         label="Assistant logos in black and white"
+         sub-label="Under the search box and in the setup. Off shows their colours.">
+@@ -207,7 +242,8 @@ export function getHtml(this: SettingsAp
+       <div class="flex cr-padded-text">
+         <label for="hydrogenHomePlace">Place</label>
+       </div>
+-      <input id="hydrogenHomePlace" data-pref="hydrogen.home.weather_place"
++      <input id="hydrogenHomePlace" class="hydrogen-field"
++          data-pref="hydrogen.home.weather_place"
+           placeholder="A town or city" style="width: 240px"
+           .value="${this.hydrogenHomePlacePref_?.value ?? ''}"
+           @change="${this.onHydrogenTextChange_}">
+@@ -220,33 +256,140 @@ export function getHtml(this: SettingsAp
+           .menuOptions="${this.hydrogenBackgroundOptions_}">
+       </settings-dropdown-menu>
+     </div>
+-    <div class="cr-row"
+-        ?hidden="${this.hydrogenHomeBackgroundPref_?.value !== 2}">
+-      <div class="flex cr-padded-text">Picture</div>
+-      <cr-button id="hydrogenHomePicture"
+-          @click="${this.onHydrogenPictureClick_}">
+-        Choose a picture…
+-      </cr-button>
+-      <input type="file" id="hydrogenHomePictureFile" accept="image/*" hidden
+-          @change="${this.onHydrogenPictureChange_}">
++    <div class="list-frame" ?hidden="${this.hydrogenBackground_() < 2}">
++      <div class="cr-row first" ?hidden="${this.hydrogenBackground_() !== 2}">
++        <div class="flex cr-padded-text">
++          <div>Your pictures</div>
++          <div class="secondary">
++            Up to ${this.hydrogenMaxPictures_}. With more than one, they take turns.
++          </div>
++        </div>
++        <cr-button id="hydrogenHomePicture"
++            ?disabled="${this.hydrogenPictures_().length >=
++                         this.hydrogenMaxPictures_}"
++            @click="${this.onHydrogenPictureClick_}">
++          Add pictures…
++        </cr-button>
++        <input type="file" id="hydrogenHomePictureFile" accept="image/*"
++            multiple hidden @change="${this.onHydrogenPictureChange_}">
++      </div>
++      <div id="hydrogenPictures" role="list" aria-label="Your pictures"
++          ?hidden="${this.hydrogenBackground_() !== 2 ||
++                     !this.hydrogenPictures_().length}">
++        ${this.hydrogenPictures_().map((url, index) => html`
++          <div class="hydrogen-thumb" role="listitem">
++            <img src="${url}" alt="Picture ${index + 1}">
++            <cr-icon-button iron-icon="cr:close" data-index="${index}"
++                title="Remove" aria-label="Remove picture ${index + 1}"
++                @click="${this.onHydrogenPictureRemoveClick_}">
++            </cr-icon-button>
++          </div>
++        `)}
++      </div>
++      <div class="cr-row first" ?hidden="${this.hydrogenBackground_() !== 3}">
++        <div class="flex cr-padded-text">
++          <label for="hydrogenBackgroundUrls">Picture addresses</label>
++          <div class="secondary">
++            One per line, starting with https://. An address that gives a
++            different picture each time it is opened gives a new background
++            each time too.
++          </div>
++        </div>
++      </div>
++      <div class="cr-row" ?hidden="${this.hydrogenBackground_() !== 3}">
++        <textarea id="hydrogenBackgroundUrls" class="hydrogen-field"
++            data-pref="hydrogen.home.background_urls" rows="3"
++            placeholder="https://example.com/picture.jpg"
++            .value="${this.hydrogenHomeUrlsPref_?.value ?? ''}"
++            @change="${this.onHydrogenTextChange_}"></textarea>
++      </div>
++      <div class="cr-row first" ?hidden="${this.hydrogenBackground_() !== 4}">
++        <div class="flex cr-padded-text">
++          <div>Folder</div>
++          <div class="secondary" id="hydrogenFolder">
++            ${this.hydrogenHomeFolderPref_?.value ||
++              'None chosen yet. Hydrogen shows the JPEG, PNG, WebP, GIF, BMP and AVIF pictures in it.'}
++          </div>
++        </div>
++        <cr-button id="hydrogenChooseFolder"
++            @click="${this.onHydrogenChooseFolderClick_}">
++          Choose folder…
++        </cr-button>
++      </div>
++      <div class="cr-row">
++        <div class="flex cr-padded-text" aria-hidden="true">
++          Change the picture
++        </div>
++        <settings-dropdown-menu id="hydrogenBackgroundInterval"
++            label="Change the picture"
++            pref-key="hydrogen.home.background_interval"
++            .menuOptions="${this.hydrogenIntervalOptions_}">
++        </settings-dropdown-menu>
++      </div>
+     </div>
+     <div class="cr-row">
+       <div class="flex cr-padded-text">
+-        <label for="hydrogenSummaries">Daily answers from assistants</label>
++        <div>Daily answers from assistants</div>
+         <div class="secondary">
+-          One per line: a time and a question, such as
+-          "08:00 claude, summarise today's tech news". Join assistants with +
+-          to ask each of them: "08:00 claude+gemini+chatgpt, …". At that time,
+-          or when Hydrogen next runs, it asks in background tabs and shows
+-          each answer as a card on the home screen.
++          At each time, or when Hydrogen next runs, the question is asked in
++          a background tab and the answer shows as a card on the home screen.
++          Pick more than one assistant to compare their answers.
+         </div>
+       </div>
+     </div>
+-    <div class="cr-row">
+-      <textarea id="hydrogenSummaries" data-pref="hydrogen.home.summaries"
+-          rows="4" style="width: 100%; box-sizing: border-box; font: inherit"
+-          .value="${this.hydrogenHomeSummariesPref_?.value ?? ''}"
+-          @change="${this.onHydrogenTextChange_}"></textarea>
++    <div id="hydrogenQuestions" class="list-frame">
++      ${this.hydrogenQuestions_.map((question, index) => html`
++        <div class="hydrogen-question">
++          <div class="hydrogen-question-top">
++            <input type="time" class="hydrogen-field" required
++                aria-label="Time of question ${index + 1}"
++                .value="${question.time}" data-index="${index}"
++                @change="${this.onHydrogenQuestionTimeChange_}">
++            ${question.assistants.map((keyword, slot) => html`
++              <span class="hydrogen-pick">
++                <select class="md-select"
++                    aria-label="Assistant ${slot + 1} for question ${index + 1}"
++                    data-index="${index}" data-slot="${slot}"
++                    @change="${this.onHydrogenQuestionAssistantChange_}">
++                  ${this.hydrogenAiDefaultOptions_.map(option => html`
++                    <option value="${option.value}"
++                        ?selected="${option.value === keyword}">
++                      ${option.name}
++                    </option>
++                  `)}
++                </select>
++                ${question.assistants.length > 1 ? html`
++                  <cr-icon-button iron-icon="cr:close" title="Don't ask"
++                      aria-label="Don't ask this assistant"
++                      data-index="${index}" data-slot="${slot}"
++                      @click="${this.onHydrogenQuestionDropAssistantClick_}">
++                  </cr-icon-button>
++                ` : ''}
++              </span>
++            `)}
++            <cr-button class="hydrogen-add-assistant" data-index="${index}"
++                ?hidden="${question.assistants.length >=
++                           this.hydrogenAiDefaultOptions_.length}"
++                @click="${this.onHydrogenQuestionAddAssistantClick_}">
++              Add assistant
++            </cr-button>
++            <span class="flex"></span>
++            <cr-icon-button iron-icon="cr:delete" title="Remove"
++                aria-label="Remove question ${index + 1}" data-index="${index}"
++                @click="${this.onHydrogenQuestionRemoveClick_}">
++            </cr-icon-button>
++          </div>
++          <input class="hydrogen-field hydrogen-question-text" maxlength="500"
++              aria-label="Question ${index + 1}"
++              placeholder="What to ask, such as: summarise today's tech news"
++              .value="${question.question}" data-index="${index}"
++              @change="${this.onHydrogenQuestionTextChange_}">
++        </div>
++      `)}
++      <cr-button id="hydrogenQuestionAdd"
++          @click="${this.onHydrogenQuestionAddClick_}">
++        Add a question
++      </cr-button>
+     </div>
+     <settings-toggle-button class="hr" elide-label
+         ?hidden="${!this.pageVisibility_.homeButton}"
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -4,6 +4,8 @@
+ 
+ import 'chrome://resources/cr_components/managed_dialog/managed_dialog.js';
+ import 'chrome://resources/cr_elements/cr_button/cr_button.js';
++import 'chrome://resources/cr_elements/cr_icon_button/cr_icon_button.js';
++import 'chrome://resources/cr_elements/icons.html.js';
+ import 'chrome://resources/cr_elements/cr_link_row/cr_link_row.js';
+ import '../controls/controlled_radio_button.js';
+ import '/shared/settings/controls/extension_controlled_indicator.js';
+@@ -125,6 +127,38 @@ const SettingsAppearancePageElementBase
+  * null for a grey one. Pixels are sorted into twelve hues; the hues with the
+  * most colourful pixels win.
+  */
++// Hydrogen: the user's own background pictures, stored one per line.
++const HYDROGEN_MAX_PICTURES = 12;
++
++// A daily question, as Settings edits it. Stored as the lines
++// hydrogen::ParseSummaryLine() reads: "08:00 claude+gemini, question".
++interface HydrogenQuestion {
++  time: string;
++  assistants: string[];
++  question: string;
++}
++
++function parseHydrogenQuestions(text: string): HydrogenQuestion[] {
++  return text.split('\n').filter(line => line.trim()).map(line => {
++    const found = line.match(/^\s*(\d{1,2}):(\d{2})\s+([^,]+?)\s*,\s*(.*)$/);
++    if (!found) {
++      return {time: '08:00', assistants: ['claude'], question: line.trim()};
++    }
++    return {
++      time: `${found[1].padStart(2, '0')}:${found[2]}`,
++      assistants: found[3].toLowerCase().split('+').filter(Boolean),
++      question: found[4].trim(),
++    };
++  });
++}
++
++function writeHydrogenQuestions(questions: HydrogenQuestion[]): string {
++  return questions.filter(question => question.question.trim())
++      .map(question => `${question.time} ${question.assistants.join('+')}, ${
++               question.question.trim().replace(/\s*\n\s*/g, ' ')}`)
++      .join('\n');
++}
++
+ async function hydrogenImageColors(file: File): Promise<string[]|null> {
+   const side = 48;
+   const bitmap = await createImageBitmap(
+@@ -222,6 +256,14 @@ export class SettingsAppearancePageEleme
+       hydrogenClockOptions_: {type: Array},
+       hydrogenCtrlTOptions_: {type: Array},
+       hydrogenBackgroundOptions_: {type: Array},
++      hydrogenCardsOptions_: {type: Array},
++      hydrogenIntervalOptions_: {type: Array},
++      hydrogenHomeShortcutsPref_: {type: Object},
++      hydrogenHomeLayoutPref_: {type: Object},
++      hydrogenHomeImagePref_: {type: Object},
++      hydrogenHomeUrlsPref_: {type: Object},
++      hydrogenHomeFolderPref_: {type: Object},
++      hydrogenQuestions_: {type: Array},
+       hydrogenHomeMessagePref_: {type: Object},
+       hydrogenHomeWeatherPref_: {type: Object},
+       hydrogenHomePlacePref_: {type: Object},
+@@ -348,9 +390,38 @@ export class SettingsAppearancePageEleme
+   protected accessor hydrogenBackgroundOptions_: DropdownMenuOptionList = [
+     {value: 0, name: 'Hydrogen colours'},
+     {value: 1, name: 'Plain'},
+-    {value: 2, name: 'A picture'},
++    {value: 2, name: 'Your pictures'},
++    {value: 3, name: 'Pictures from the web'},
++    {value: 4, name: 'A folder of pictures'},
++  ];
++
++  protected accessor hydrogenCardsOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'Stacked'},
++    {value: 1, name: 'Side by side'},
++  ];
++
++  protected accessor hydrogenIntervalOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'With each new tab'},
++    {value: 10, name: 'Every 10 minutes'},
++    {value: 60, name: 'Every hour'},
++    {value: 1440, name: 'Every day'},
+   ];
+ 
++  protected accessor hydrogenHomeShortcutsPref_: PrefObject<boolean>|
++      undefined = undefined;
++  protected accessor hydrogenHomeLayoutPref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeImagePref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeUrlsPref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeFolderPref_: PrefObject<string>|undefined =
++      undefined;
++  protected readonly hydrogenMaxPictures_ = HYDROGEN_MAX_PICTURES;
++  // The questions as edited; the pref holds those with a question.
++  protected accessor hydrogenQuestions_: HydrogenQuestion[] = [];
++  private hydrogenQuestionsWritten_: string|null = null;
++
+   protected accessor hydrogenHomeMessagePref_: PrefObject<string>|undefined =
+       undefined;
+   protected accessor hydrogenHomeWeatherPref_: PrefObject<boolean>|undefined =
+@@ -478,6 +549,11 @@ export class SettingsAppearancePageEleme
+       'hydrogen.home.weather_place': 'hydrogenHomePlacePref_',
+       'hydrogen.home.background': 'hydrogenHomeBackgroundPref_',
+       'hydrogen.home.summaries': 'hydrogenHomeSummariesPref_',
++      'hydrogen.home.shortcuts': 'hydrogenHomeShortcutsPref_',
++      'hydrogen.home.layout': 'hydrogenHomeLayoutPref_',
++      'hydrogen.home.background_image': 'hydrogenHomeImagePref_',
++      'hydrogen.home.background_urls': 'hydrogenHomeUrlsPref_',
++      'hydrogen.home.background_folder': 'hydrogenHomeFolderPref_',
+       // <if expr="is_linux">
+       'extensions.theme.system_theme': 'themeSystemThemePref_',
+       // </if>
+@@ -520,6 +596,15 @@ export class SettingsAppearancePageEleme
+     const changedPrivateProperties =
+         changedProperties as Map<PropertyKey, unknown>;
+ 
++    // Hydrogen: the daily questions, unless the change is our own.
++    if (changedPrivateProperties.has('hydrogenHomeSummariesPref_')) {
++      const text = this.hydrogenHomeSummariesPref_?.value ?? '';
++      if (text !== this.hydrogenQuestionsWritten_) {
++        this.hydrogenQuestionsWritten_ = text;
++        this.hydrogenQuestions_ = parseHydrogenQuestions(text);
++      }
++    }
++
+     if (changedPrivateProperties.has('defaultFontSizePref_')) {
+       this.defaultFontSizeChanged_();
+     }
+@@ -656,23 +741,135 @@ export class SettingsAppearancePageEleme
+         '#hydrogenHomePictureFile')!.click();
+   }
+ 
+-  // Stored scaled to at most 1920 pixels wide, as a JPEG data: URL.
++  protected hydrogenBackground_(): number {
++    return this.hydrogenHomeBackgroundPref_?.value ?? 0;
++  }
++
++  protected hydrogenPictures_(): string[] {
++    return (this.hydrogenHomeImagePref_?.value || '')
++        .split('\n')
++        .filter(url => url.startsWith('data:image/'));
++  }
++
++  // Each stored scaled to at most 1920 pixels wide, as a JPEG data: URL.
+   protected async onHydrogenPictureChange_(e: Event) {
+     const input = e.target as HTMLInputElement;
+-    const file = input.files?.[0];
++    const files = Array.from(input.files || []);
+     input.value = '';
+-    const bitmap = file ? await createImageBitmap(file).catch(() => null) : null;
+-    if (!bitmap) {
+-      return;
++    const pictures = this.hydrogenPictures_();
++    for (const file of files) {
++      if (pictures.length >= HYDROGEN_MAX_PICTURES) {
++        break;
++      }
++      const bitmap = await createImageBitmap(file).catch(() => null);
++      if (!bitmap) {
++        continue;
++      }
++      const scale = Math.min(1, 1920 / bitmap.width);
++      const canvas = document.createElement('canvas');
++      canvas.width = Math.round(bitmap.width * scale);
++      canvas.height = Math.round(bitmap.height * scale);
++      canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width,
++                                         canvas.height);
++      pictures.push(canvas.toDataURL('image/jpeg', 0.85));
+     }
+-    const scale = Math.min(1, 1920 / bitmap.width);
+-    const canvas = document.createElement('canvas');
+-    canvas.width = Math.round(bitmap.width * scale);
+-    canvas.height = Math.round(bitmap.height * scale);
+-    canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width,
+-                                       canvas.height);
+     PrefService.getInstance().setPrefValue(
+-        'hydrogen.home.background_image', canvas.toDataURL('image/jpeg', 0.85));
++        'hydrogen.home.background_image', pictures.join('\n'));
++  }
++
++  protected onHydrogenPictureRemoveClick_(e: Event) {
++    const index = Number((e.currentTarget as HTMLElement).dataset['index']);
++    const pictures = this.hydrogenPictures_();
++    pictures.splice(index, 1);
++    PrefService.getInstance().setPrefValue(
++        'hydrogen.home.background_image', pictures.join('\n'));
++  }
++
++  // The browser asks for the folder and stores it.
++  protected onHydrogenChooseFolderClick_() {
++    chrome.send('hydrogenChooseBackgroundFolder');
++  }
++
++  protected onHydrogenLayoutResetClick_() {
++    PrefService.getInstance().setPrefValue('hydrogen.home.layout', '');
++  }
++
++  // Daily questions: edited here, written to the pref as lines.
++  private hydrogenSaveQuestions_(questions: HydrogenQuestion[]) {
++    this.hydrogenQuestions_ = questions;
++    this.hydrogenQuestionsWritten_ = writeHydrogenQuestions(questions);
++    PrefService.getInstance().setPrefValue(
++        'hydrogen.home.summaries', this.hydrogenQuestionsWritten_);
++  }
++
++  private hydrogenQuestionAt_(e: Event): [HydrogenQuestion[], number, number] {
++    const target = e.currentTarget as HTMLElement;
++    return [
++      this.hydrogenQuestions_.map(
++          question => ({...question, assistants: [...question.assistants]})),
++      Number(target.dataset['index']),
++      Number(target.dataset['slot'] ?? 0),
++    ];
++  }
++
++  protected onHydrogenQuestionTimeChange_(e: Event) {
++    const value = (e.currentTarget as HTMLInputElement).value;
++    const [questions, index] = this.hydrogenQuestionAt_(e);
++    if (/^\d{2}:\d{2}$/.test(value)) {
++      questions[index].time = value;
++    }
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected onHydrogenQuestionAssistantChange_(e: Event) {
++    const value = (e.currentTarget as HTMLSelectElement).value;
++    const [questions, index, slot] = this.hydrogenQuestionAt_(e);
++    questions[index].assistants[slot] = value;
++    questions[index].assistants = [...new Set(questions[index].assistants)];
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected onHydrogenQuestionAddAssistantClick_(e: Event) {
++    const [questions, index] = this.hydrogenQuestionAt_(e);
++    const chosen = questions[index].assistants;
++    const next = this.hydrogenAiDefaultOptions_.find(
++        option => !chosen.includes(option.value as string));
++    if (next) {
++      chosen.push(next.value as string);
++      this.hydrogenSaveQuestions_(questions);
++    }
++  }
++
++  protected onHydrogenQuestionDropAssistantClick_(e: Event) {
++    const [questions, index, slot] = this.hydrogenQuestionAt_(e);
++    questions[index].assistants.splice(slot, 1);
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected onHydrogenQuestionTextChange_(e: Event) {
++    const [questions, index] = this.hydrogenQuestionAt_(e);
++    questions[index].question = (e.currentTarget as HTMLInputElement).value;
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected onHydrogenQuestionRemoveClick_(e: Event) {
++    const [questions, index] = this.hydrogenQuestionAt_(e);
++    questions.splice(index, 1);
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected async onHydrogenQuestionAddClick_() {
++    const first =
++        PrefService.getInstance().getPref<string>('hydrogen.ai.default').value ||
++        'claude';
++    this.hydrogenQuestions_ = [
++      ...this.hydrogenQuestions_,
++      {time: '08:00', assistants: [first], question: ''},
++    ];
++    await this.updateComplete;
++    const fields = this.shadowRoot.querySelectorAll<HTMLInputElement>(
++        '.hydrogen-question-text');
++    fields[fields.length - 1]?.focus();
+   }
+ 
+   protected onThemeClick_() {
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
+@@ -219,6 +219,13 @@ interface PageHandler {
+   // Hydrogen: fetches `url` from Open-Meteo for the weather, as the page
+   // itself may not load web resources. Null if it failed or isn't Open-Meteo.
+   FetchWeather(string url) => (string? body);
++  // Hydrogen: stores where the user placed the parts of the page, as JSON
++  // (see hydrogen::kHomeLayoutPref); empty for the standard column.
++  SaveHomeLayout(string layout);
++  // Hydrogen: the `index`th background picture (counted round) from the web
++  // addresses or the folder chosen in Settings, decoded out of process and
++  // returned as a JPEG data: URL. Null if there is none or it can't be read.
++  GetBackgroundPicture(uint32 index) => (string? data_url);
+ 
+   // ======= METRICS =======
+   // Logs that the One Google Bar was added to the DOM / loaded in an iframe at
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
+@@ -18,7 +18,9 @@
+ #include "base/containers/fixed_flat_map.h"
+ #include "base/containers/fixed_flat_set.h"
+ #include "base/containers/flat_map.h"
++#include "base/files/file_enumerator.h"
+ #include "base/files/file_path.h"
++#include "base/files/file_util.h"
+ #include "base/functional/bind.h"
+ #include "base/hash/hash.h"
+ #include "base/i18n/rtl.h"
+@@ -34,11 +36,13 @@
+ #include "base/strings/string_util.h"
+ #include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
+ #include "base/values.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/desktop_to_mobile_promos/promos_pref_names.h"
+ #include "chrome/browser/desktop_to_mobile_promos/promos_utils.h"
+ #include "chrome/browser/enterprise/util/managed_browser_utils.h"
++#include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/window_features.h"
+ #include "chrome/browser/new_tab_page/feature_promo_helper/new_tab_page_feature_promo_helper.h"
+ #include "chrome/browser/new_tab_page/microsoft_auth/microsoft_auth_service.h"
+@@ -98,9 +102,11 @@
+ #include "content/public/browser/storage_partition.h"
+ #include "content/public/browser/web_contents.h"
+ #include "mojo/public/cpp/bindings/callback_helpers.h"
++#include "services/data_decoder/public/cpp/decode_image.h"
+ #include "services/network/public/cpp/resource_request.h"
+ #include "services/network/public/cpp/simple_url_loader.h"
+ #include "services/network/public/mojom/url_response_head.mojom.h"
++#include "skia/ext/image_operations.h"
+ #include "third_party/skia/include/core/SkColor.h"
+ #include "ui/actions/actions.h"
+ #include "ui/base/interaction/element_tracker.h"
+@@ -108,6 +114,7 @@
+ #include "ui/base/theme_provider.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/animation/animation.h"
++#include "ui/gfx/codec/jpeg_codec.h"
+ #include "ui/gfx/codec/webp_codec.h"
+ #include "ui/gfx/color_palette.h"
+ #include "ui/gfx/color_utils.h"
+@@ -934,6 +941,180 @@ void NewTabPageHandler::FetchWeather(con
+                   std::move(callback)));
+ }
+ 
++namespace {
++
++// Hydrogen: background pictures. Files and downloads up to this size; decoded
++// pictures are shrunk to fit kMaxDecodedBytes and then to kMaxPictureWidth.
++constexpr int64_t kMaxPictureBytes = 40 * 1024 * 1024;
++constexpr uint64_t kMaxDecodedBytes = 64 * 1024 * 1024;
++constexpr int kMaxPictureWidth = 2560;
++
++// The `index`th picture (counted round, in name order) in `folder`, read on a
++// pool thread.
++std::optional<std::string> ReadFolderPicture(const base::FilePath& folder,
++                                             uint32_t index) {
++  if (folder.empty() || !folder.IsAbsolute()) {
++    return std::nullopt;
++  }
++  std::vector<base::FilePath> pictures;
++  base::FileEnumerator found(folder, /*recursive=*/false,
++                             base::FileEnumerator::FILES);
++  for (base::FilePath path = found.Next(); !path.empty(); path = found.Next()) {
++    for (const auto* extension :
++         {FILE_PATH_LITERAL(".jpg"), FILE_PATH_LITERAL(".jpeg"),
++          FILE_PATH_LITERAL(".png"), FILE_PATH_LITERAL(".webp"),
++          FILE_PATH_LITERAL(".gif"), FILE_PATH_LITERAL(".bmp"),
++          FILE_PATH_LITERAL(".avif")}) {
++      if (path.MatchesFinalExtension(extension) &&
++          found.GetInfo().GetSize() <= kMaxPictureBytes) {
++        pictures.push_back(path);
++        break;
++      }
++    }
++  }
++  if (pictures.empty()) {
++    return std::nullopt;
++  }
++  std::ranges::sort(pictures);
++  std::string bytes;
++  if (!base::ReadFileToStringWithMaxSize(pictures[index % pictures.size()],
++                                         &bytes, kMaxPictureBytes)) {
++    return std::nullopt;
++  }
++  return bytes;
++}
++
++// Shrinks the decoded picture and writes it as a JPEG data: URL.
++std::optional<std::string> EncodePicture(SkBitmap bitmap) {
++  if (bitmap.width() > kMaxPictureWidth) {
++    bitmap = skia::ImageOperations::Resize(
++        bitmap, skia::ImageOperations::RESIZE_GOOD, kMaxPictureWidth,
++        std::max(1, bitmap.height() * kMaxPictureWidth / bitmap.width()));
++  }
++  std::optional<std::vector<uint8_t>> jpeg =
++      gfx::JPEGCodec::Encode(bitmap, 85);
++  if (!jpeg) {
++    return std::nullopt;
++  }
++  return base::StrCat({"data:image/jpeg;base64,", base::Base64Encode(*jpeg)});
++}
++
++// The page only ever decodes what came out of the sandboxed decoder.
++void DecodePicture(
++    new_tab_page::mojom::PageHandler::GetBackgroundPictureCallback callback,
++    std::optional<std::string> bytes) {
++  if (!bytes || bytes->empty()) {
++    std::move(callback).Run(std::nullopt);
++    return;
++  }
++  data_decoder::DecodeImageIsolated(
++      base::as_byte_span(*bytes), data_decoder::mojom::ImageCodec::kDefault,
++      /*shrink_to_fit=*/true, kMaxDecodedBytes, gfx::Size(),
++      base::BindOnce(
++          [](new_tab_page::mojom::PageHandler::GetBackgroundPictureCallback
++                 callback,
++             const SkBitmap& bitmap) {
++            if (bitmap.isNull()) {
++              std::move(callback).Run(std::nullopt);
++              return;
++            }
++            base::ThreadPool::PostTaskAndReplyWithResult(
++                FROM_HERE, {base::TaskPriority::USER_VISIBLE},
++                base::BindOnce(&EncodePicture, bitmap), std::move(callback));
++          },
++          std::move(callback)));
++}
++
++constexpr net::NetworkTrafficAnnotationTag kBackgroundPictureAnnotation =
++    net::DefineNetworkTrafficAnnotation("hydrogen_home_background", R"(
++        semantics {
++          sender: "Hydrogen New Tab page"
++          description:
++            "Downloads a picture the user listed in Settings > Appearance > "
++            "Home screen as a background for the New Tab page."
++          trigger: "Opening a New Tab page with web pictures as background."
++          data: "None; the address the user typed is requested."
++          destination: OTHER
++        }
++        policy {
++          cookies_allowed: NO
++          setting:
++            "Choose another background in Settings > Appearance > Home screen."
++          policy_exception_justification: "Set by the user."
++        })");
++
++}  // namespace
++
++void NewTabPageHandler::SaveHomeLayout(const std::string& layout) {
++  // Reachable from the renderer: only a small JSON object, or nothing.
++  if (layout.size() > 16 * 1024 ||
++      (!layout.empty() &&
++       !base::JSONReader::ReadDict(layout, base::JSON_PARSE_RFC))) {
++    return;
++  }
++  profile_->GetPrefs()->SetString(hydrogen::kHomeLayoutPref, layout);
++}
++
++void NewTabPageHandler::GetBackgroundPicture(
++    uint32_t index,
++    GetBackgroundPictureCallback callback) {
++  const PrefService* const prefs = profile_->GetPrefs();
++  switch (static_cast<hydrogen::HomeBackground>(
++      prefs->GetInteger(hydrogen::kHomeBackgroundPref))) {
++    case hydrogen::HomeBackground::kFolder:
++      base::ThreadPool::PostTaskAndReplyWithResult(
++          FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++          base::BindOnce(&ReadFolderPicture,
++                         base::FilePath::FromUTF8Unsafe(prefs->GetString(
++                             hydrogen::kHomeBackgroundFolderPref)),
++                         index),
++          base::BindOnce(&DecodePicture, std::move(callback)));
++      return;
++    case hydrogen::HomeBackground::kWeb: {
++      std::vector<GURL> urls;
++      for (std::string_view line : base::SplitStringPiece(
++               prefs->GetString(hydrogen::kHomeBackgroundUrlsPref), "\n",
++               base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
++        GURL url(line);
++        if (url.is_valid() && url.SchemeIs(url::kHttpsScheme)) {
++          urls.push_back(std::move(url));
++        }
++      }
++      if (urls.empty()) {
++        break;
++      }
++      auto request = std::make_unique<network::ResourceRequest>();
++      request->url = urls[index % urls.size()];
++      request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++      std::unique_ptr<network::SimpleURLLoader> loader =
++          network::SimpleURLLoader::Create(std::move(request),
++                                           kBackgroundPictureAnnotation);
++      network::SimpleURLLoader* const raw = loader.get();
++      // The loader rides in its own callback, which deletes it.
++      raw->DownloadToString(
++          profile_->GetURLLoaderFactory().get(),
++          base::BindOnce(
++              [](std::unique_ptr<network::SimpleURLLoader> loader,
++                 GetBackgroundPictureCallback callback,
++                 std::optional<std::string> body) {
++                const bool ok =
++                    loader->NetError() == net::OK && loader->ResponseInfo() &&
++                    loader->ResponseInfo()->headers &&
++                    loader->ResponseInfo()->headers->response_code() / 100 ==
++                        2;
++                DecodePicture(std::move(callback),
++                              ok ? std::move(body) : std::nullopt);
++              },
++              std::move(loader), std::move(callback)),
++          kMaxPictureBytes);
++      return;
++    }
++    default:
++      break;
++  }
++  std::move(callback).Run(std::nullopt);
++}
++
+ void NewTabPageHandler::OnAppRendered(double time) {
+   LogEvent(NTP_APP_RENDERED, base::Time::FromMillisecondsSinceUnixEpoch(time) -
+                                  ntp_navigation_start_time_);
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
+@@ -138,6 +138,9 @@ class NewTabPageHandler
+   void OpenHomeSettings() override;
+   void FetchWeather(const std::string& url,
+                     FetchWeatherCallback callback) override;
++  void SaveHomeLayout(const std::string& layout) override;
++  void GetBackgroundPicture(uint32_t index,
++                            GetBackgroundPictureCallback callback) override;
+   void OnModulesLoadedWithData(
+       const std::vector<std::string>& module_ids) override;
+   void OnModuleUsed(const std::string& module_id) override;
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
+@@ -333,6 +333,11 @@ void AddHydrogenHomeData(Profile& profil
+   json.clear();
+   base::JSONWriter::Write(base::Value(std::move(summaries)), &json);
+   dict.Set("hydrogenSummaries", json);
++
++  dict.Set("hydrogenLayout", prefs->GetString(hydrogen::kHomeLayoutPref));
++  dict.Set("hydrogenCards", prefs->GetInteger(hydrogen::kHomeCardsPref));
++  dict.Set("hydrogenBackgroundInterval",
++           prefs->GetInteger(hydrogen::kHomeBackgroundIntervalPref));
+ }
+ 
+ }  // namespace
+@@ -432,9 +437,15 @@ base::DictValue NewTabPageUI::GetLoadTim
+            ntp_features::kNtpNextDisablementContextMenuParam.Get());
+   dict.Set("oneGoogleBarEnabled",
+            base::FeatureList::IsEnabled(ntp_features::kNtpOneGoogleBar));
++  // Hydrogen: hidden too when neither the user's own nor suggested shortcuts
++  // are on.
+   dict.Set("shortcutsEnabled",
+            base::FeatureList::IsEnabled(ntp_features::kNtpShortcuts) &&
+-               profile->GetPrefs()->GetBoolean(hydrogen::kHomeShortcutsPref));
++               profile->GetPrefs()->GetBoolean(hydrogen::kHomeShortcutsPref) &&
++               (profile->GetPrefs()->GetBoolean(
++                    ntp_prefs::kNtpCustomLinksVisible) ||
++                profile->GetPrefs()->GetBoolean(
++                    hydrogen::kHomeSuggestedShortcutsPref)));
+   AddHydrogenHomeData(*profile, dict);
+   dict.Set("logoEnabled", base::FeatureList::IsEnabled(ntp_features::kNtpLogo));
+   dict.Set("animatedDoodlesEnabled",
+--- a/chrome/browser/ui/webui/settings/appearance_handler.cc
++++ b/chrome/browser/ui/webui/settings/appearance_handler.cc
+@@ -9,6 +9,7 @@
+ #include "base/values.h"
+ #include "build/build_config.h"
+ #include "chrome/app/chrome_command_ids.h"
++#include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/themes/theme_service_factory.h"
+ #include "chrome/browser/ui/browser_commands.h"
+@@ -20,7 +21,11 @@
+ #include "chrome/browser/ui/toolbar/pinned_toolbar/pinned_toolbar_actions_model.h"
+ #include "chrome/browser/ui/webui/settings/settings_element_ids.h"
+ #include "chrome/browser/ui/webui/settings/settings_utils.h"
++#include "chrome/browser/ui/select_file_policy/chrome_select_file_policy.h"
+ #include "chrome/common/pref_names.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/web_contents.h"
++#include "ui/shell_dialogs/selected_file_info.h"
+ #include "content/public/browser/web_ui.h"
+ #include "ui/actions/actions.h"
+ 
+@@ -29,7 +34,11 @@ namespace settings {
+ AppearanceHandler::AppearanceHandler(content::WebUI* webui)
+     : profile_(Profile::FromWebUI(webui)) {}
+ 
+-AppearanceHandler::~AppearanceHandler() = default;
++AppearanceHandler::~AppearanceHandler() {
++  if (select_folder_dialog_) {
++    select_folder_dialog_->ListenerDestroyed();
++  }
++}
+ 
+ void AppearanceHandler::OnJavascriptAllowed() {}
+ void AppearanceHandler::OnJavascriptDisallowed() {}
+@@ -67,6 +76,10 @@ void AppearanceHandler::RegisterMessages
+       base::BindRepeating(&AppearanceHandler::PinnedToolbarActionsAreDefault,
+                           base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
++      "hydrogenChooseBackgroundFolder",
++      base::BindRepeating(&AppearanceHandler::HandleChooseBackgroundFolder,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
+       "recordVerticalTabStripModeChanged",
+       base::BindRepeating(
+           &AppearanceHandler::HandleRecordVerticalTabStripModeChanged,
+@@ -122,4 +135,33 @@ void AppearanceHandler::HandleRecordVert
+       is_vertical, tabs::VerticalTabStripEntryPoint::kSettings);
+ }
+ 
++void AppearanceHandler::HandleChooseBackgroundFolder(
++    const base::ListValue& args) {
++  if (select_folder_dialog_) {
++    return;
++  }
++  select_folder_dialog_ = ui::SelectFileDialog::Create(
++      this,
++      std::make_unique<ChromeSelectFilePolicy>(web_ui()->GetWebContents()));
++  ui::SelectFileDialog::FileTypeInfo info;
++  info.allowed_paths = ui::SelectFileDialog::FileTypeInfo::NATIVE_PATH;
++  select_folder_dialog_->SelectFile(
++      ui::SelectFileDialog::SELECT_FOLDER, u"Folder of pictures",
++      base::FilePath::FromUTF8Unsafe(
++          profile_->GetPrefs()->GetString(hydrogen::kHomeBackgroundFolderPref)),
++      &info, 0, base::FilePath::StringType(),
++      web_ui()->GetWebContents()->GetTopLevelNativeWindow(), nullptr);
++}
++
++void AppearanceHandler::FileSelected(const ui::SelectedFileInfo& file,
++                                     int index) {
++  select_folder_dialog_ = nullptr;
++  profile_->GetPrefs()->SetString(hydrogen::kHomeBackgroundFolderPref,
++                                  file.path().AsUTF8Unsafe());
++}
++
++void AppearanceHandler::FileSelectionCanceled() {
++  select_folder_dialog_ = nullptr;
++}
++
+ }  // namespace settings
+--- a/chrome/browser/ui/webui/settings/appearance_handler.h
++++ b/chrome/browser/ui/webui/settings/appearance_handler.h
+@@ -10,6 +10,7 @@
+ #include "build/build_config.h"
+ #include "chrome/browser/themes/theme_service.h"
+ #include "chrome/browser/ui/webui/settings/settings_page_ui_handler.h"
++#include "ui/shell_dialogs/select_file_dialog.h"
+ 
+ namespace content {
+ class WebUI;
+@@ -20,7 +21,8 @@ class Profile;
+ namespace settings {
+ 
+ // Chrome "Appearance" settings page UI handler.
+-class AppearanceHandler : public SettingsPageUIHandler {
++class AppearanceHandler : public SettingsPageUIHandler,
++                          public ui::SelectFileDialog::Listener {
+  public:
+   explicit AppearanceHandler(content::WebUI* webui);
+ 
+@@ -48,6 +50,14 @@ class AppearanceHandler : public Setting
+   void PinnedToolbarActionsAreDefault(const base::ListValue& args);
+   // Records the vertical tab strip mode change.
+   void HandleRecordVerticalTabStripModeChanged(const base::ListValue& args);
++  // Hydrogen: asks for the folder of home screen backgrounds.
++  void HandleChooseBackgroundFolder(const base::ListValue& args);
++
++  // ui::SelectFileDialog::Listener:
++  void FileSelected(const ui::SelectedFileInfo& file, int index) override;
++  void FileSelectionCanceled() override;
++
++  scoped_refptr<ui::SelectFileDialog> select_folder_dialog_;
+ 
+   raw_ptr<Profile> profile_;  // Weak pointer.
+ 
+--- a/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.cc
++++ b/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.cc
+@@ -112,6 +112,14 @@ void MostVisitedHandler::EnableTileTypes
+   most_visited_sites_->EnableTileTypes(options);
+ }
+ 
++// Hydrogen: with suggested shortcuts beside the user's own, only the user's are
++// edited as custom links; a suggested one is hidden as before.
++bool MostVisitedHandler::OwnsTile(ntp_tiles::TileSource source) const {
++  return most_visited_sites_->IsCustomLinksEnabled() &&
++         (!most_visited_sites_->IsTopSitesEnabled() ||
++          source == ntp_tiles::TileSource::CUSTOM_LINKS);
++}
++
+ void MostVisitedHandler::SetShortcutsVisible(bool visible) {
+   most_visited_sites_->SetShortcutsVisible(visible);
+ }
+@@ -141,7 +149,7 @@ void MostVisitedHandler::DeleteMostVisit
+     return;
+   }
+ 
+-  if (most_visited_sites_->IsCustomLinksEnabled()) {
++  if (OwnsTile(tile->source)) {
+     most_visited_sites_->DeleteCustomLink(tile->url);
+     logger_->LogEvent(NTP_CUSTOMIZE_SHORTCUT_REMOVE,
+                       base::TimeDelta() /* unused */);
+@@ -200,7 +208,7 @@ void MostVisitedHandler::UndoMostVisited
+     return;
+   }
+ 
+-  if (most_visited_sites_->IsCustomLinksEnabled()) {
++  if (OwnsTile(source)) {
+     most_visited_sites_->UndoCustomLinkAction();
+     logger_->LogEvent(NTP_CUSTOMIZE_SHORTCUT_UNDO,
+                       base::TimeDelta() /* unused */);
+--- a/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.h
++++ b/chrome/browser/ui/webui/cr_components/most_visited/most_visited_handler.h
+@@ -120,6 +120,9 @@ class MostVisitedHandler : public most_v
+ 
+   bool MaybeRemoveStaleShortcuts();
+ 
++  // Hydrogen: whether a tile from `source` is one of the user's own shortcuts.
++  bool OwnsTile(ntp_tiles::TileSource source) const;
++
+   raw_ptr<Profile> profile_;
+ // TODO(b/502297163): Implement for Android.
+ #if !BUILDFLAG(IS_ANDROID)
+--- a/chrome/browser/ui/webui/cr_components/most_visited/most_visited_pref_observer.cc
++++ b/chrome/browser/ui/webui/cr_components/most_visited/most_visited_pref_observer.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/webui/cr_components/most_visited/most_visited_pref_observer.h"
+ 
+ #include "base/functional/bind.h"
++#include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/new_tab_page/new_tab_page_util.h"
+ #include "chrome/browser/new_tab_page/prefs/ntp_pref_names.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -27,6 +28,10 @@ MostVisitedPrefObserver::MostVisitedPref
+       base::BindRepeating(&MostVisitedPrefObserver::OnTileTypesChanged,
+                           base::Unretained(this)));
+   pref_change_registrar_.Add(
++      hydrogen::kHomeSuggestedShortcutsPref,
++      base::BindRepeating(&MostVisitedPrefObserver::OnTileTypesChanged,
++                          base::Unretained(this)));
++  pref_change_registrar_.Add(
+       ntp_prefs::kNtpEnterpriseShortcutsVisible,
+       base::BindRepeating(&MostVisitedPrefObserver::OnTileTypesChanged,
+                           base::Unretained(this)));
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.css
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.css
+@@ -48,12 +48,11 @@
+ }
+ 
+ /* Hydrogen: its text fields as the setup pages draw them. */
+-#hydrogenHomeMessage,
+-#hydrogenHomePlace,
+-#hydrogenSummaries {
++.hydrogen-field {
+   background: color-mix(in srgb, var(--hydrogen-elevated) 8%, transparent);
+   border: 1px solid transparent;
+   border-radius: 10px;
++  box-sizing: border-box;
+   color: var(--hydrogen-text);
+   font: inherit;
+   outline: none;
+@@ -61,18 +60,96 @@
+   transition: border-color 120ms ease-out, background-color 120ms ease-out;
+ }
+ 
+-#hydrogenHomeMessage:hover,
+-#hydrogenHomePlace:hover,
+-#hydrogenSummaries:hover {
++.hydrogen-field:hover {
+   background: color-mix(in srgb, var(--hydrogen-elevated) 12%, transparent);
+ }
+ 
+-#hydrogenHomeMessage:focus-visible,
+-#hydrogenHomePlace:focus-visible,
+-#hydrogenSummaries:focus-visible {
++.hydrogen-field:focus-visible {
+   border-color: var(--hydrogen-accent);
+ }
+ 
++textarea.hydrogen-field {
++  width: 100%;
++}
++
++/* Your pictures, as a row of thumbnails. */
++#hydrogenPictures {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 10px;
++  padding: 4px 0 12px;
++}
++
++.hydrogen-thumb {
++  position: relative;
++}
++
++.hydrogen-thumb img {
++  aspect-ratio: 16 / 10;
++  border-radius: 8px;
++  display: block;
++  object-fit: cover;
++  width: 112px;
++}
++
++.hydrogen-thumb cr-icon-button {
++  --cr-icon-button-size: 24px;
++  --cr-icon-button-icon-size: 16px;
++  background: var(--cr-card-background-color, white);
++  border-radius: 50%;
++  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
++  inset-inline-end: -8px;
++  margin: 0;
++  position: absolute;
++  top: -8px;
++}
++
++/* Daily answers: a card per question, its time and assistants above it. */
++#hydrogenQuestions {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  padding-bottom: 16px;
++}
++
++#hydrogenQuestions > cr-button {
++  align-self: flex-start;
++}
++
++.hydrogen-question {
++  border: 1px solid var(--cr-separator-color);
++  border-radius: 12px;
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 10px 12px;
++}
++
++.hydrogen-question-top {
++  align-items: center;
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.hydrogen-question-top input[type=time] {
++  width: 120px;
++}
++
++.hydrogen-pick {
++  align-items: center;
++  display: inline-flex;
++}
++
++.hydrogen-pick cr-icon-button {
++  --cr-icon-button-size: 28px;
++  margin-inline-start: 0;
++}
++
++.hydrogen-question-text {
++  width: 100%;
++}
++
+ #hydrogenColors input[type=color] {
+   background: none;
+   block-size: 32px;

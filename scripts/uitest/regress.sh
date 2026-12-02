@@ -66,6 +66,18 @@ echo "== home screen and assistants"
 start r20 '{"hydrogen":{"home":{"summaries":"00:00 claude, daily news"}}}' "--hydrogen-assistant-url=http://claude.test:8765/assistant?q={searchTerms}"; timeout 150 node home.mjs "$(port r20)" "$PID" || status=1; stop
 echo "== assistants beside Essentials of the same domain, cards per assistant, picture-in-picture in Essentials"
 start r24 '{"hydrogen":{"home":{"summaries":"23:59 claude+gemini, daily news"}}}' --ignore-certificate-errors --autoplay-policy=no-user-gesture-required "--hydrogen-assistant-url=http://ai.shop.test:8765/assistant?q={searchTerms}" "http://mail.shop.test:8765/inbox"; timeout 150 node lumen.mjs "$(port r24)" "$PID" || status=1; stop
+echo "== home screen arrangement, backgrounds and Settings"
+PICS="$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uitest/pics"
+mkdir -p "$PICS"
+python -c "
+from PIL import Image
+Image.new('RGB', (1200, 800), (40, 70, 120)).save(r'$PICS/a.jpg')
+Image.new('RGB', (3200, 1800), (200, 120, 40)).save(r'$PICS/b.png')
+open(r'$PICS/notes.txt', 'w').write('not a picture')"
+start r25 "$(python homeprefs.py)" chrome://newtab/; timeout 90 node canvas.mjs "$(port r25)" "$PID" || status=1; stop
+start r26 "$(python homeprefs.py 4 "$(cygpath -w "$PICS")")" chrome://newtab/; timeout 60 node backdrop.mjs "$(port r26)" "$PID" folder || status=1; stop
+start r27 "$(python homeprefs.py 3 "$(cygpath -w "$PICS")")" --ignore-certificate-errors chrome://newtab/; timeout 60 node backdrop.mjs "$(port r27)" "$PID" web || status=1; stop
+start r28 "$(python homeprefs.py)" about:blank; timeout 60 node settingsui.mjs "$(port r28)" "$PID" || status=1; stop
 echo "== command bar motion"
 for m in moves fades reopen; do
   M=--ui-slow-animations; [ $m = fades ] && M="$M --force-prefers-reduced-motion"

@@ -16,9 +16,12 @@ const ntp = await c.open((t) => t.type === 'page' && /^(chrome|hydrogen):\/\/new
 const got = await ntp.evaluate(`(async () => {
   const app = document.querySelector('ntp-app');
   const rhs = app.shadowRoot.querySelector('#rhsContent');
+  const layer = [...app.shadowRoot.querySelectorAll('.hydrogen-backdrop')].at(-1);
   const refused = await app.pageHandler_.fetchWeather('https://example.com/');
   return {
-    background: getComputedStyle(rhs).backgroundImage.slice(0, 40),
+    // The picture lies on a backdrop layer, and the wash steps aside for it.
+    background: rhs.hasAttribute('data-hydrogen-picture') && layer ?
+        getComputedStyle(layer).backgroundImage.slice(0, 40) : 'none',
     time: app.hydrogenTime_,
     refused: refused.body,
   };
