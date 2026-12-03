@@ -78,6 +78,11 @@ start r25 "$(python homeprefs.py)" chrome://newtab/; timeout 90 node canvas.mjs 
 start r26 "$(python homeprefs.py 4 "$(cygpath -w "$PICS")")" chrome://newtab/; timeout 60 node backdrop.mjs "$(port r26)" "$PID" folder || status=1; stop
 start r27 "$(python homeprefs.py 3 "$(cygpath -w "$PICS")")" --ignore-certificate-errors chrome://newtab/; timeout 60 node backdrop.mjs "$(port r27)" "$PID" web || status=1; stop
 start r28 "$(python homeprefs.py)" about:blank; timeout 60 node settingsui.mjs "$(port r28)" "$PID" || status=1; stop
+echo "== folder sync between two profiles"
+SYNC="$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uitest/drive"
+mkdir -p "$SYNC"
+start r29 '{}' "http://shop.test:8765/links.html"; timeout 90 node foldersync.mjs "$(port r29)" "$PID" "$(cygpath -w "$SYNC")" first || status=1; stop
+start r30 '{}' about:blank; timeout 90 node foldersync.mjs "$(port r30)" "$PID" "$(cygpath -w "$SYNC")" second || status=1; stop
 echo "== command bar motion"
 for m in moves fades reopen; do
   M=--ui-slow-animations; [ $m = fades ] && M="$M --force-prefers-reduced-motion"

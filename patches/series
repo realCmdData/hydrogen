@@ -64,3 +64,4 @@ hydrogen/idle.patch
 hydrogen/updates.patch
 hydrogen/lumen.patch
 hydrogen/canvas.patch
+hydrogen/atlas.patch
