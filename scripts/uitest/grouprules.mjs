@@ -21,7 +21,7 @@ async function groups() {
 }
 
 await sleep(2000);
-await ext(`await chrome.tabs.create({url: 'chrome://settings/appearance'})`);
+await ext(`await chrome.tabs.create({url: 'chrome://settings/hydrogen'})`);
 const settings = await c.open((t) => t.type === 'page' && t.url.startsWith('chrome://settings'));
 await sleep(2500);
 // An element of the page by id, through the shadow roots.

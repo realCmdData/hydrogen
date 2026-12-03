@@ -27,7 +27,7 @@ const bookmarks = await open('chrome://bookmarks');
 await bookmarks.evaluate(`new Promise((ok) => chrome.bookmarks.create({parentId: '1', title: '${mode}', url: 'http://${mode}.test/'}, ok))`);
 const hasBookmark = (url) => bookmarks.evaluate(`new Promise((ok) => chrome.bookmarks.search({url: '${url}'}, (r) => ok(r.length)))`);
 
-const settings = await open('chrome://settings/appearance');
+const settings = await open('chrome://settings/sync');
 await sleep(1000);
 const el = `(() => {
   const walk = (root) => {
@@ -39,7 +39,25 @@ const el = `(() => {
   };
   return walk(document);
 })()`;
-check('Settings shows the sync section', await settings.evaluate(`!!${el}?.state_?.available`));
+check('Settings shows the sync page', await settings.evaluate(`!!${el}?.state_?.available`));
+check('which looks for cloud drives on this computer',
+      Array.isArray(await waitForDrives()), null);
+check('and offers what syncs', await settings.evaluate(`(() => {
+  const page = ${el}.getRootNode().host;
+  return ['Bookmarks', 'History', 'Open tabs'].every((label) =>
+      [...page.shadowRoot.querySelectorAll('settings-toggle-button')].some((t) => t.label === label));
+})()`));
+
+async function waitForDrives() {
+  for (let t = 0; t < 10000; t += 500) {
+    const drives = await settings.evaluate(`${el}.drives_`);
+    if (drives) return drives;
+    await sleep(500);
+  }
+  return null;
+}
+const setPref = (name, value) => settings.evaluate(
+    `new Promise((ok) => chrome.settingsPrivate.setPref('${name}', ${value}, '', ok))`);
 
 const turnOn = (secret, folderMethod) => settings.evaluate(`(async () => {
   const s = ${el};
@@ -73,6 +91,16 @@ if (mode === 'first') {
         bytes.subarray(0, 4).toString() === 'HSY1' && !bytes.includes('first.test') && !bytes.includes('shop.test'),
         bytes.subarray(0, 16).toString('hex'));
 } else {
+  // Picking a drive from the list reads how its folder is locked.
+  await settings.evaluate(`(() => {
+    const s = ${el};
+    s.drives_ = [{service: 'onedrive', name: 'OneDrive', folder: ${JSON.stringify(folder)}}];
+    s.onDriveClick_({currentTarget: {dataset: {index: '0'}}});
+  })()`);
+  const picked = await waitFor(`${el}.folderMethod_ ? [${el}.folder_, ${el}.folderMethod_, ${el}.folderNote_()] : null`, 5000);
+  check('a drive from the list is picked, locked with a password',
+        picked?.[0] === folder && picked?.[1] === 'password' && picked?.[2].startsWith('This folder already holds'), picked);
+  await settings.evaluate(`${el}.onCancelClick_()`);
   // The chooser would report how the folder is locked; set it as it would.
   const wrong = await turnOn('not the password', 'password');
   check('a wrong password is refused', wrong !== '', wrong);
@@ -84,6 +112,12 @@ if (mode === 'first') {
   check('with its open tab', devices?.[0]?.tabs.some((t) => t.url.includes('shop.test')), devices?.[0]?.tabs);
   check('its bookmark arrived', await hasBookmark('http://first.test/') === 1);
   check("and this computer's own bookmark stayed", await hasBookmark('http://second.test/') === 1);
+  // Leaving open tabs out: the others' aren't taken in either.
+  await setPref('hydrogen.sync.tabs', false);
+  const shared = await waitFor(`${el}.state_.devices[0]?.tabsShared === false ? ${el}.syncingText_() : null`);
+  check("leaving open tabs out hides the other computer's tabs", shared !== null, shared);
+  check('and says what still syncs', shared === 'Syncing bookmarks and history, encrypted with your password.', shared);
+  await setPref('hydrogen.sync.tabs', true);
   await settings.evaluate(`${el}.onTurnOffClick_()`);
   await sleep(1500);
   const left = readdirSync(join(folder, 'Hydrogen Sync', 'devices'));

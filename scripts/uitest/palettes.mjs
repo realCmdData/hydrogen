@@ -7,9 +7,9 @@ import { connect, sleep } from './cdp.mjs';
 const [, , port, pid, image, shots] = process.argv;
 const c = await connect(+port);
 const worker = await c.open((t) => t.type === 'service_worker' && t.url.endsWith('/worker.js'));
-await worker.evaluate(`chrome.tabs.create({url: 'chrome://settings/appearance'})`);
+await worker.evaluate(`chrome.tabs.create({url: 'chrome://settings/hydrogen'})`);
 await sleep(3000);
-const page = await c.open((t) => t.type === 'page' && t.url.startsWith('chrome://settings/appearance'));
+const page = await c.open((t) => t.type === 'page' && t.url.startsWith('chrome://settings/hydrogen'));
 let failures = 0;
 const check = (name, ok, detail) => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${ok ? '' : '  ' + JSON.stringify(detail)}`);

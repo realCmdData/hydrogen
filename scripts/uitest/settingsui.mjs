@@ -1,4 +1,4 @@
-// Settings > Appearance > Home screen (canvas.patch): the shortcut toggles, the
+// Settings > Hydrogen > New Tab page (canvas.patch): the shortcut toggles, the
 // background rows and the daily-question builder, which writes lines such as
 // "08:00 gemini+claude, question" to hydrogen.home.summaries.
 // Usage: node settingsui.mjs <port> <pid> [shots-dir]
@@ -15,15 +15,15 @@ const check = (name, ok, detail) => {
 };
 
 // A chrome:// address on the command line opens the New Tab page instead.
-await fetch(`http://127.0.0.1:${port}/json/new?chrome://settings/appearance`, { method: 'PUT' });
+await fetch(`http://127.0.0.1:${port}/json/new?chrome://settings/hydrogen`, { method: 'PUT' });
 await sleep(1500);
 const page = await c.open((t) => t.type === 'page' && t.url.startsWith('chrome://settings'));
 await sleep(1500);
-// The appearance page, found through the shadow roots.
+// The Hydrogen page, found through the shadow roots.
 const find = `(() => {
   const walk = (root) => {
     for (const el of root.querySelectorAll('*')) {
-      if (el.localName === 'settings-appearance-page') return el;
+      if (el.localName === 'settings-hydrogen-page') return el;
       if (el.shadowRoot) { const f = walk(el.shadowRoot); if (f) return f; }
     }
     return null;

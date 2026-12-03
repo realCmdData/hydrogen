@@ -1,0 +1,3154 @@
+--- a/chrome/browser/hydrogen/folder_sync.cc
++++ b/chrome/browser/hydrogen/folder_sync.cc
+@@ -13,11 +13,14 @@
+ 
+ #include "base/files/file_enumerator.h"
+ #include "base/files/file_util.h"
++#include "base/environment.h"
+ #include "base/files/important_file_writer.h"
+ #include "base/hash/hash.h"
+ #include "base/json/json_reader.h"
+ #include "base/json/json_writer.h"
+ #include "base/json/values_util.h"
++#include "base/path_service.h"
++#include "base/strings/cstring_view.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/thread_pool.h"
+@@ -351,6 +354,11 @@ std::optional<base::Time> TimeAt(const b
+ 
+ FolderSync::FolderSync(Profile* profile) : profile_(profile) {
+   PrefService* const prefs = profile_->GetPrefs();
++  choices_.Init(prefs);
++  for (const char* pref : {kSyncBookmarksPref, kSyncHistoryPref, kSyncTabsPref}) {
++    choices_.Add(pref, base::BindRepeating(&FolderSync::OnChoiceChanged,
++                                           base::Unretained(this)));
++  }
+   if (prefs->GetString(kSyncFolderPref).empty()) {
+     return;
+   }
+@@ -536,6 +544,10 @@ void FolderSync::OnRead(base::DictValue
+     return;
+   }
+   problem_ = std::move(problem);
++  PrefService* const prefs = profile_->GetPrefs();
++  const bool sync_bookmarks = prefs->GetBoolean(kSyncBookmarksPref);
++  const bool sync_history = prefs->GetBoolean(kSyncHistoryPref);
++  const bool sync_tabs = prefs->GetBoolean(kSyncTabsPref);
+ 
+   devices_.clear();
+   for (const base::DictValue& remote : remotes) {
+@@ -543,7 +555,10 @@ void FolderSync::OnRead(base::DictValue
+     const std::string* const name = remote.FindString("name");
+     device.name = name ? *name : "A computer";
+     device.at = TimeAt(remote, "at").value_or(base::Time());
+-    if (const base::ListValue* const tabs = remote.FindList("tabs")) {
++    const base::ListValue* const tabs =
++        sync_tabs ? remote.FindList("tabs") : nullptr;
++    device.tabs_shared = tabs;
++    if (tabs) {
+       for (const base::Value& tab : *tabs) {
+         const std::string* const url =
+             tab.is_dict() ? tab.GetDict().FindString("url") : nullptr;
+@@ -560,12 +575,28 @@ void FolderSync::OnRead(base::DictValue
+   }
+   std::ranges::sort(devices_, std::greater<>(), &Device::at);
+ 
+-  MergeHistory(remotes, local_history_times);
+-  base::DictValue bookmarks = MergeBookmarks(remotes);
++  base::DictValue payload;
++  payload.Set("version", 1);
++  payload.Set("name", prefs->GetString(kSyncDeviceNamePref));
++  if (sync_history) {
++    MergeHistory(remotes, local_history_times);
++    payload.Set("history", std::move(local_history));
++  }
++  if (sync_bookmarks) {
++    payload.Set("bookmarks", MergeBookmarks(remotes));
++  } else {
++    // Left out for a while: when it comes back, this computer joins again, so
++    // that bookmarks made elsewhere meanwhile aren't overruled.
++    base::DictValue state = prefs->GetDict(kSyncStatePref).Clone();
++    state.Remove(kBookmarksHash);
++    state.Remove(kBookmarksAt);
++    state.Remove(kMergedAt);
++    prefs->SetDict(kSyncStatePref, std::move(state));
++  }
+ 
+   base::ListValue tabs;
+   for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
+-    if (browser->GetProfile() != profile_ ||
++    if (!sync_tabs || browser->GetProfile() != profile_ ||
+         browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
+       continue;
+     }
+@@ -581,13 +612,9 @@ void FolderSync::OnRead(base::DictValue
+     }
+   }
+ 
+-  PrefService* const prefs = profile_->GetPrefs();
+-  base::DictValue payload;
+-  payload.Set("version", 1);
+-  payload.Set("name", prefs->GetString(kSyncDeviceNamePref));
+-  payload.Set("tabs", std::move(tabs));
+-  payload.Set("bookmarks", std::move(bookmarks));
+-  payload.Set("history", std::move(local_history));
++  if (sync_tabs) {
++    payload.Set("tabs", std::move(tabs));
++  }
+   // Written only when something changed, or now and then to say it's alive.
+   const std::string content_hash = Hash(base::Value(payload.Clone()));
+   const base::Time now = base::Time::Now();
+@@ -771,6 +798,93 @@ void FolderSync::Notify() {
+   observers_.Notify();
+ }
+ 
++void FolderSync::OnChoiceChanged() {
++  Notify();
++  SyncNow();
++}
++
++// static
++std::vector<FolderSync::Drive> FolderSync::FindDrives() {
++  std::vector<Drive> found;
++  const auto add = [&found](const char* service, const char* name,
++                            const base::FilePath& folder) {
++    if (folder.empty() || !base::DirectoryExists(folder) ||
++        std::ranges::any_of(found, [&](const Drive& drive) {
++          return base::FilePath::CompareEqualIgnoreCase(drive.folder.value(),
++                                                        folder.value());
++        })) {
++      return;
++    }
++    found.push_back({service, name, folder});
++  };
++  base::FilePath home;
++  base::PathService::Get(base::DIR_HOME, &home);
++
++  // Proton Drive: Proton Drive\<account>\My files in the home folder.
++  base::FileEnumerator accounts(home.AppendASCII("Proton Drive"), false,
++                                base::FileEnumerator::DIRECTORIES);
++  for (base::FilePath account = accounts.Next(); !account.empty();
++       account = accounts.Next()) {
++    add("proton", "Proton Drive", account.AppendASCII("My files"));
++  }
++
++  // Google Drive: the drive letter it's mounted as, or My Drive in the home
++  // folder when it mirrors files.
++  wchar_t letters[128];
++  const DWORD length = GetLogicalDriveStringsW(std::size(letters), letters);
++  for (const wchar_t* root = letters;
++       length && length < std::size(letters) && *root;
++       root += wcslen(root) + 1) {
++    const UINT type = GetDriveTypeW(root);
++    wchar_t label[MAX_PATH + 1] = {};
++    if ((type == DRIVE_FIXED || type == DRIVE_REMOTE) &&
++        GetVolumeInformationW(root, label, std::size(label), nullptr, nullptr,
++                              nullptr, nullptr, 0) &&
++        std::wstring_view(label) == L"Google Drive") {
++      add("google", "Google Drive", base::FilePath(root).Append(L"My Drive"));
++    }
++  }
++  add("google", "Google Drive", home.Append(L"My Drive"));
++
++  // OneDrive: its app sets these for the personal and work accounts.
++  std::unique_ptr<base::Environment> environment = base::Environment::Create();
++  for (const base::cstring_view variable :
++       {base::cstring_view("OneDriveConsumer"),
++        base::cstring_view("OneDriveCommercial"),
++        base::cstring_view("OneDrive")}) {
++    if (std::optional<std::string> folder = environment->GetVar(variable)) {
++      add("onedrive", "OneDrive", base::FilePath::FromUTF8Unsafe(*folder));
++    }
++  }
++
++  // Dropbox: its info.json says where each account's folder is.
++  for (const int key : {base::DIR_ROAMING_APP_DATA, base::DIR_LOCAL_APP_DATA}) {
++    base::FilePath data;
++    std::string text;
++    if (!base::PathService::Get(key, &data) ||
++        !base::ReadFileToStringWithMaxSize(
++            data.AppendASCII("Dropbox").AppendASCII("info.json"), &text,
++            64 * 1024)) {
++      continue;
++    }
++    std::optional<base::Value> info =
++        base::JSONReader::Read(text, base::JSON_PARSE_RFC);
++    for (const char* account : {"personal", "business"}) {
++      const std::string* const path =
++          info && info->is_dict()
++              ? info->GetDict().FindStringByDottedPath(
++                    std::string(account) + ".path")
++              : nullptr;
++      if (path) {
++        add("dropbox", "Dropbox", base::FilePath::FromUTF8Unsafe(*path));
++      }
++    }
++  }
++
++  add("icloud", "iCloud Drive", home.AppendASCII("iCloudDrive"));
++  return found;
++}
++
+ void FolderSync::Shutdown() {
+   timer_.Stop();
+   first_sync_.Stop();
+--- a/chrome/browser/hydrogen/folder_sync.h
++++ b/chrome/browser/hydrogen/folder_sync.h
+@@ -18,6 +18,8 @@
+ //   but bookmarks added here since the last merge are kept, so nothing added
+ //   anywhere gets lost; deletions travel;
+ // - open tabs: listed per computer in Settings.
++// Each of the three can be left out (kSyncBookmarksPref and the others): then
++// it is neither written nor taken from the other computers.
+ 
+ #ifndef CHROME_BROWSER_HYDROGEN_FOLDER_SYNC_H_
+ #define CHROME_BROWSER_HYDROGEN_FOLDER_SYNC_H_
+@@ -39,6 +41,7 @@
+ #include "base/values.h"
+ #include "chrome/browser/profiles/profile_keyed_service_factory.h"
+ #include "components/keyed_service/core/keyed_service.h"
++#include "components/prefs/pref_change_registrar.h"
+ #include "ui/gfx/native_ui_types.h"
+ #include "url/gurl.h"
+ 
+@@ -60,6 +63,14 @@ class FolderSync : public KeyedService {
+     std::string name;
+     base::Time at;
+     std::vector<Tab> tabs;
++    // False when that computer, or this one, leaves its tabs out.
++    bool tabs_shared = false;
++  };
++  // A cloud drive's own folder, as its app made it.
++  struct Drive {
++    std::string service;  // "google", "proton", "onedrive", "dropbox", "icloud"
++    std::string name;
++    base::FilePath folder;
+   };
+ 
+   explicit FolderSync(Profile* profile);
+@@ -79,6 +90,9 @@ class FolderSync : public KeyedService {
+   const std::string& problem() const { return problem_; }
+   const std::vector<Device>& devices() const { return devices_; }
+ 
++  // The cloud drives' folders on this computer. Blocks: call off the UI thread.
++  static std::vector<Drive> FindDrives();
++
+   // How the folder's key is unlocked: a sync_key method, or empty when it has
+   // no synced data yet.
+   void InspectFolder(const base::FilePath& folder,
+@@ -115,6 +129,8 @@ class FolderSync : public KeyedService {
+                     const base::DictValue& local_times);
+   base::DictValue MergeBookmarks(const std::vector<base::DictValue>& remotes);
+   void Notify();
++  // One of the what-syncs prefs changed.
++  void OnChoiceChanged();
+ 
+   const raw_ptr<Profile> profile_;
+   std::vector<uint8_t> key_;
+@@ -126,6 +142,7 @@ class FolderSync : public KeyedService {
+   base::OneShotTimer first_sync_;
+   base::CancelableTaskTracker history_tasks_;
+   base::RepeatingClosureList observers_;
++  PrefChangeRegistrar choices_;
+   base::WeakPtrFactory<FolderSync> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -67,6 +67,9 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterStringPref(kSyncDeviceNamePref, std::string());
+   registry->RegisterStringPref(kSyncSealedKeyPref, std::string());
+   registry->RegisterDictionaryPref(kSyncStatePref);
++  registry->RegisterBooleanPref(kSyncBookmarksPref, true);
++  registry->RegisterBooleanPref(kSyncHistoryPref, true);
++  registry->RegisterBooleanPref(kSyncTabsPref, true);
+ }
+ 
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -157,6 +157,10 @@ inline constexpr char kSyncDeviceIdPref[
+ inline constexpr char kSyncDeviceNamePref[] = "hydrogen.sync.device_name";
+ inline constexpr char kSyncSealedKeyPref[] = "hydrogen.sync.sealed_key";
+ inline constexpr char kSyncStatePref[] = "hydrogen.sync.state";
++// What syncs, each on by default.
++inline constexpr char kSyncBookmarksPref[] = "hydrogen.sync.bookmarks";
++inline constexpr char kSyncHistoryPref[] = "hydrogen.sync.history";
++inline constexpr char kSyncTabsPref[] = "hydrogen.sync.tabs";
+ 
+ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
+ 
+--- a/chrome/browser/resources/settings/BUILD.gn
++++ b/chrome/browser/resources/settings/BUILD.gn
+@@ -214,6 +214,10 @@ build_webui("build") {
+     "appearance_page/hydrogen_explainer.ts",
+     "appearance_page/hydrogen_sync.html.ts",
+     "appearance_page/hydrogen_sync.ts",
++    "hydrogen_page/hydrogen_page.html.ts",
++    "hydrogen_page/hydrogen_page.ts",
++    "hydrogen_page/sync_page.html.ts",
++    "hydrogen_page/sync_page.ts",
+     "autofill_page/account_card.html.ts",
+     "autofill_page/account_card.ts",
+     "autofill_page/autofill_ai_add_or_edit_dialog.html.ts",
+@@ -606,6 +610,8 @@ build_webui("build") {
+     "appearance_page/home_url_input.css",
+     "appearance_page/hydrogen_explainer.css",
+     "appearance_page/hydrogen_sync.css",
++    "hydrogen_page/hydrogen_page.css",
++    "hydrogen_page/sync_page.css",
+     "autofill_page/account_card.css",
+     "autofill_page/autofill_ai_add_or_edit_dialog.css",
+     "autofill_page/autofill_ai_entries_list.css",
+--- a/chrome/browser/resources/settings/route.ts
++++ b/chrome/browser/resources/settings/route.ts
+@@ -219,6 +219,10 @@ function createRoutes(): SettingsRoutes
+     r.FONTS = r.APPEARANCE.createChild('/fonts');
+   }
+ 
++  // Hydrogen: what it adds to the browser, and Sync, each a page of its own.
++  r.HYDROGEN = r.BASIC.createSection('/hydrogen', 'hydrogen', 'Hydrogen');
++  r.HYDROGEN_SYNC = r.BASIC.createSection('/sync', 'hydrogenSync', 'Sync');
++
+   if (visibility.privacy !== false) {
+     r.PRIVACY = r.BASIC.createSection(
+         '/privacy', 'privacy', loadTimeData.getString('privacyPageTitle'));
+--- a/chrome/browser/resources/settings/router.ts
++++ b/chrome/browser/resources/settings/router.ts
+@@ -41,6 +41,8 @@ export interface SettingsRoutes {
+   GLIC_SECTION: Route;
+   HELIUM_SERVICES: Route;
+   HISTORY_SEARCH: Route;
++  HYDROGEN: Route;
++  HYDROGEN_SYNC: Route;
+   IDENTITY_DOCS: Route;
+   INLINE_CUE_MENU: Route;
+   LANGUAGES: Route;
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -255,6 +255,12 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kNumber;
+   (*s_allowlist)[::hydrogen::kSyncDeviceNamePref] =
+       settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kSyncBookmarksPref] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::hydrogen::kSyncHistoryPref] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::hydrogen::kSyncTabsPref] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kAiDefaultPref] = settings_api::PrefType::kString;
+   (*s_allowlist)[::hydrogen::kHomeFontPref] = settings_api::PrefType::kNumber;
+   (*s_allowlist)[::hydrogen::kHomeMessagePref] =
+--- a/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
++++ b/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.html
+@@ -42,83 +42,4 @@
+       sub-label="$i18n{keepPinsDescription}">
+   </settings-toggle-button>
+ 
+-  <hydrogen-explainer class="hr" kind="group" heading="Grouping"
+-      text="Tabs of one site come together in a group named after it. Your own rules below come first.">
+-  </hydrogen-explainer>
+-
+-  <settings-toggle-button id="hydrogenAutoGroup"
+-      pref-key="hydrogen.tabs.auto_group"
+-      label="Group tabs by site"
+-      sub-label="Once three tabs are from one site. Tabs you move or group yourself stay where you put them.">
+-  </settings-toggle-button>
+-
+-  <div class="cr-row">
+-    <div class="flex cr-padded-text">
+-      <div class="secondary">
+-        One group per line: its name, a colon, then sites or title words,
+-        separated by commas. The first line that matches a tab wins, even for a
+-        single tab.
+-      </div>
+-      <cr-textarea id="hydrogenGroupRules" label="Your grouping rules"
+-          placeholder="Work: github.com/chromium, jira.example.com, title:stand-up"
+-          rows="4" autogrow on-input="onGroupRulesInput_"
+-          on-focusout="saveGroupRules_">
+-      </cr-textarea>
+-      <div class="secondary" role="status">[[groupRulesProblem_]]</div>
+-    </div>
+-  </div>
+-
+-  <hydrogen-explainer class="hr" kind="close" heading="Closing unused tabs"
+-      text="A tab you haven't looked at for the time you choose closes by itself. Essentials, pinned tabs and tabs playing sound stay.">
+-  </hydrogen-explainer>
+-
+-  <div class="cr-row">
+-    <div class="flex cr-padded-text" aria-hidden="true">
+-      Close tabs that haven't been used for
+-      <div class="secondary">
+-        Pinned tabs and tabs in use stay. Reopen with Ctrl+Shift+T.
+-      </div>
+-    </div>
+-    <settings-dropdown-menu id="hydrogenAutoClose"
+-        label="Close tabs that haven't been used for"
+-        pref-key="hydrogen.tabs.auto_close_hours"
+-        menu-options="[[autoCloseOptions]]">
+-    </settings-dropdown-menu>
+-  </div>
+-
+-  <hydrogen-explainer class="hr" kind="spaces" heading="Workspaces"
+-      text="Separate sets of tabs, each with its own Essentials. Switch with the dots beside New tab; right-click a dot to rename it. Your sign-ins are the same in all of them.">
+-  </hydrogen-explainer>
+-
+-  <div class="cr-row">
+-    <div class="flex cr-padded-text" aria-hidden="true">
+-      Unload a workspace you left after
+-      <div class="secondary">
+-        Until then its tabs wait frozen, so switching back is instant. Tabs
+-        playing sound keep playing.
+-      </div>
+-    </div>
+-    <settings-dropdown-menu id="hydrogenWorkspaceUnload"
+-        label="Unload a workspace you left after"
+-        pref-key="hydrogen.workspace.unload_minutes"
+-        menu-options="[[workspaceUnloadOptions]]">
+-    </settings-dropdown-menu>
+-  </div>
+-
+-  <hydrogen-explainer class="hr" kind="key" heading="Security key codes"
+-      text="The one-time codes on a YubiKey or a compatible key, from the key button in the toolbar. Click one and it fills in.">
+-  </hydrogen-explainer>
+-
+-  <settings-toggle-button id="hydrogenKeyAutoOpen"
+-      pref-key="hydrogen.key.auto_open"
+-      label="Open when a code field is clicked"
+-      sub-label="Only while a key is plugged in. Close it and it waits a while before opening by itself again.">
+-  </settings-toggle-button>
+-
+-  <hydrogen-explainer class="hr" kind="sync" heading="Sync"
+-      text="Bookmarks, history and open tabs, between your computers, through the cloud drive you already use. Encrypted here; the drive only stores what it can't read.">
+-  </hydrogen-explainer>
+-
+-  <hydrogen-sync></hydrogen-sync>
+-
+ </settings-section>
+--- a/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_behavior_page.ts
+@@ -2,21 +2,14 @@
+ // You can use, redistribute, and/or modify this source code under
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+-import 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
+-import '../controls/settings_dropdown_menu.js';
+ import '../controls/settings_toggle_button.js';
+ import '../settings_page/settings_section.js';
+-import './hydrogen_explainer.js';
+-import './hydrogen_sync.js';
+ 
+ import {PolymerElement} from 'chrome://resources/polymer/v3_0/polymer/polymer_bundled.min.js';
+ 
+-import type {CrTextareaElement} from 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
+-
+-import type {DropdownMenuOptionList} from '../controls/settings_dropdown_menu.js';
+-
+ import {getTemplate} from './appearance_behavior_page.html.js';
+ 
++// Hydrogen's own tab settings moved to the Hydrogen page (hydrogen_page/).
+ export class AppearanceBehaviorPageElement extends PolymerElement {
+   static get is() {
+     return 'settings-appearance-behavior-page';
+@@ -25,86 +18,6 @@ export class AppearanceBehaviorPageEleme
+   static get template() {
+     return getTemplate();
+   }
+-
+-  static get properties() {
+-    return {
+-      groupRulesProblem_: String,
+-
+-      autoCloseOptions: {
+-        type: Array,
+-        value: (): DropdownMenuOptionList => [
+-          {value: 0, name: 'Never'},
+-          {value: 12, name: '12 hours'},
+-          {value: 24, name: '24 hours'},
+-          {value: 168, name: '7 days'},
+-        ],
+-      },
+-      workspaceUnloadOptions: {
+-        type: Array,
+-        value: (): DropdownMenuOptionList => [
+-          {value: 0, name: 'Right away'},
+-          {value: 5, name: '5 minutes'},
+-          {value: 15, name: '15 minutes'},
+-          {value: 60, name: '1 hour'},
+-          {value: -1, name: 'Never'},
+-        ],
+-      },
+-    };
+-  }
+-
+-  declare autoCloseOptions: DropdownMenuOptionList;
+-  declare workspaceUnloadOptions: DropdownMenuOptionList;
+-  declare private groupRulesProblem_: string;
+-  private groupRulesEdited_: boolean = false;
+-  private saveOnLeave_ = () => this.saveGroupRules_();
+-
+-  override connectedCallback() {
+-    super.connectedCallback();
+-    window.addEventListener('pagehide', this.saveOnLeave_);
+-    chrome.settingsPrivate.getPref('hydrogen.tabs.group_rules').then(pref => {
+-      if (!this.groupRulesEdited_) {
+-        this.groupRulesField_().value = pref.value;
+-        this.onGroupRulesInput_();
+-        this.groupRulesEdited_ = false;
+-      }
+-    });
+-  }
+-
+-  override disconnectedCallback() {
+-    super.disconnectedCallback();
+-    window.removeEventListener('pagehide', this.saveOnLeave_);
+-    this.saveGroupRules_();
+-  }
+-
+-  private groupRulesField_(): CrTextareaElement {
+-    return this.shadowRoot!.querySelector<CrTextareaElement>(
+-        '#hydrogenGroupRules')!;
+-  }
+-
+-  // Names the lines that make no rule, so that none is ignored unnoticed.
+-  private onGroupRulesInput_() {
+-    this.groupRulesEdited_ = true;
+-    const ignored =
+-        (this.groupRulesField_().value || '')
+-            .split('\n')
+-            .map((line, index) => ({line: line.trim(), number: index + 1}))
+-            .filter(
+-                ({line}) => line && !/^[^:]*[^:\s][^:]*:.*[^\s,*]/.test(line))
+-            .map(({number}) => number);
+-    this.groupRulesProblem_ = ignored.length ?
+-        `Not a rule yet: line ${ignored.join(', ')}. ` +
+-            'A rule needs a name, a colon and a site or title.' :
+-        '';
+-  }
+-
+-  // Saved on leaving the field, so that half a rule doesn't group tabs.
+-  private saveGroupRules_() {
+-    if (this.groupRulesEdited_) {
+-      this.groupRulesEdited_ = false;
+-      chrome.settingsPrivate.setPref(
+-          'hydrogen.tabs.group_rules', this.groupRulesField_().value || '');
+-    }
+-  }
+ }
+ 
+ declare global {
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.css
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.css
+@@ -46,115 +46,3 @@
+ .indented-rows .cr-row {
+   padding-inline-start: 0;
+ }
+-
+-/* Hydrogen: its text fields as the setup pages draw them. */
+-.hydrogen-field {
+-  background: color-mix(in srgb, var(--hydrogen-elevated) 8%, transparent);
+-  border: 1px solid transparent;
+-  border-radius: 10px;
+-  box-sizing: border-box;
+-  color: var(--hydrogen-text);
+-  font: inherit;
+-  outline: none;
+-  padding: 8px 12px;
+-  transition: border-color 120ms ease-out, background-color 120ms ease-out;
+-}
+-
+-.hydrogen-field:hover {
+-  background: color-mix(in srgb, var(--hydrogen-elevated) 12%, transparent);
+-}
+-
+-.hydrogen-field:focus-visible {
+-  border-color: var(--hydrogen-accent);
+-}
+-
+-textarea.hydrogen-field {
+-  width: 100%;
+-}
+-
+-/* Your pictures, as a row of thumbnails. */
+-#hydrogenPictures {
+-  display: flex;
+-  flex-wrap: wrap;
+-  gap: 10px;
+-  padding: 4px 0 12px;
+-}
+-
+-.hydrogen-thumb {
+-  position: relative;
+-}
+-
+-.hydrogen-thumb img {
+-  aspect-ratio: 16 / 10;
+-  border-radius: 8px;
+-  display: block;
+-  object-fit: cover;
+-  width: 112px;
+-}
+-
+-.hydrogen-thumb cr-icon-button {
+-  --cr-icon-button-size: 24px;
+-  --cr-icon-button-icon-size: 16px;
+-  background: var(--cr-card-background-color, white);
+-  border-radius: 50%;
+-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+-  inset-inline-end: -8px;
+-  margin: 0;
+-  position: absolute;
+-  top: -8px;
+-}
+-
+-/* Daily answers: a card per question, its time and assistants above it. */
+-#hydrogenQuestions {
+-  display: flex;
+-  flex-direction: column;
+-  gap: 10px;
+-  padding-bottom: 16px;
+-}
+-
+-#hydrogenQuestions > cr-button {
+-  align-self: flex-start;
+-}
+-
+-.hydrogen-question {
+-  border: 1px solid var(--cr-separator-color);
+-  border-radius: 12px;
+-  display: flex;
+-  flex-direction: column;
+-  gap: 8px;
+-  padding: 10px 12px;
+-}
+-
+-.hydrogen-question-top {
+-  align-items: center;
+-  display: flex;
+-  flex-wrap: wrap;
+-  gap: 8px;
+-}
+-
+-.hydrogen-question-top input[type=time] {
+-  width: 120px;
+-}
+-
+-.hydrogen-pick {
+-  align-items: center;
+-  display: inline-flex;
+-}
+-
+-.hydrogen-pick cr-icon-button {
+-  --cr-icon-button-size: 28px;
+-  margin-inline-start: 0;
+-}
+-
+-.hydrogen-question-text {
+-  width: 100%;
+-}
+-
+-#hydrogenColors input[type=color] {
+-  background: none;
+-  block-size: 32px;
+-  border: 0;
+-  border-radius: 8px;
+-  inline-size: 40px;
+-  padding: 0;
+-}
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -83,321 +83,6 @@ export function getHtml(this: SettingsAp
+         label="$i18n{nativeFrameMaterials}"
+         sub-label="$i18n{nativeFrameMaterialsDescription}">
+     </settings-toggle-button>
+-    <hydrogen-explainer class="hr" kind="colours"
+-        heading="Colours that follow the page"
+-        text="The window takes each site's colour, and every tab is shaded after its icon. The slider sets how strongly."
+-        .amount="${this.hydrogenTintPref_?.value ?? 40}">
+-    </hydrogen-explainer>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text" aria-hidden="true">
+-        Colour the browser after the page
+-        <div class="secondary">
+-          The frame follows the page, and each tab is shaded after its icon
+-        </div>
+-      </div>
+-      <settings-slider id="hydrogenTint"
+-          pref-key="hydrogen.theme.tint_amount"
+-          .ticks="${this.hydrogenTintTicks_}"
+-          label-aria="Colour the browser after the page"
+-          label-min="Off" label-max="Strong">
+-      </settings-slider>
+-    </div>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text" aria-hidden="true">
+-        Frame colours
+-      </div>
+-      <settings-dropdown-menu id="hydrogenPalette" label="Frame colours"
+-          pref-key="hydrogen.theme.palette"
+-          .menuOptions="${this.hydrogenPaletteOptions_}">
+-      </settings-dropdown-menu>
+-    </div>
+-    <div class="cr-row" id="hydrogenColors"
+-        ?hidden="${this.hydrogenPalettePref_?.value !== 3}">
+-      <div class="flex cr-padded-text">Your colours</div>
+-      ${['Top colour', 'Middle colour', 'Bottom colour'].map(
+-          (label, index) => html`
+-        <input type="color" aria-label="${label}" title="${label}"
+-            data-index="${index}" .value="${this.hydrogenColor_(index)}"
+-            @input="${this.onHydrogenColorInput_}">
+-      `)}
+-      <cr-button id="hydrogenFromImage"
+-          @click="${this.onHydrogenFromImageClick_}">
+-        From an image…
+-      </cr-button>
+-      <input type="file" id="hydrogenImage" accept="image/*" hidden
+-          @change="${this.onHydrogenImageChange_}">
+-    </div>
+-    <hydrogen-explainer class="hr" kind="command" heading="Command bar"
+-        text="Ctrl+T opens one box for search, open tabs, history and commands. Type &quot;claude, …&quot; to ask an assistant.">
+-    </hydrogen-explainer>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text" aria-hidden="true">
+-        Ctrl+T opens
+-        <div class="secondary">
+-          The New tab button and menu item always open the New Tab page
+-        </div>
+-      </div>
+-      <settings-dropdown-menu id="hydrogenCtrlT" label="Ctrl+T opens"
+-          pref-key="hydrogen.commandbar.ctrl_t_ntp"
+-          .menuOptions="${this.hydrogenCtrlTOptions_}">
+-      </settings-dropdown-menu>
+-    </div>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text" aria-hidden="true">
+-        Open questions to an assistant
+-        <div class="secondary">
+-          From the command bar (Ctrl+T). Alt+Enter uses the other place.
+-        </div>
+-      </div>
+-      <settings-dropdown-menu id="hydrogenAiDestination"
+-          label="Open questions to an assistant"
+-          pref-key="hydrogen.ai.destination"
+-          .menuOptions="${this.hydrogenAiDestinationOptions_}">
+-      </settings-dropdown-menu>
+-    </div>
+-    <settings-toggle-button
+-        pref-key="hydrogen.ai.auto_send"
+-        label="Send questions to the assistant right away"
+-        sub-label="Once its page opens with your question, Hydrogen presses Enter">
+-    </settings-toggle-button>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text" aria-hidden="true">
+-        Assistant offered first
+-        <div class="secondary">On the New Tab page</div>
+-      </div>
+-      <settings-dropdown-menu id="hydrogenAiDefault"
+-          label="Assistant offered first" pref-key="hydrogen.ai.default"
+-          .menuOptions="${this.hydrogenAiDefaultOptions_}">
+-      </settings-dropdown-menu>
+-    </div>
+-    <hydrogen-explainer class="hr" id="hydrogenHomeScreen" kind="home"
+-        heading="Home screen"
+-        text="The New Tab page: a clock, the assistants, weather, a picture and daily answers.">
+-    </hydrogen-explainer>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text" aria-hidden="true">Font</div>
+-      <settings-dropdown-menu id="hydrogenHomeFont" label="Home screen font"
+-          pref-key="hydrogen.home.font"
+-          .menuOptions="${this.hydrogenFontOptions_}">
+-      </settings-dropdown-menu>
+-    </div>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text" aria-hidden="true">Clock</div>
+-      <settings-dropdown-menu id="hydrogenHomeClock" label="Home screen clock"
+-          pref-key="hydrogen.home.clock"
+-          .menuOptions="${this.hydrogenClockOptions_}">
+-      </settings-dropdown-menu>
+-    </div>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text">
+-        <label for="hydrogenHomeMessage">Message</label>
+-        <div class="secondary">
+-          Shown in place of the greeting. Leave empty for "Good morning".
+-        </div>
+-      </div>
+-      <input id="hydrogenHomeMessage" class="hydrogen-field"
+-          data-pref="hydrogen.home.message"
+-          maxlength="80" style="width: 240px"
+-          .value="${this.hydrogenHomeMessagePref_?.value ?? ''}"
+-          @change="${this.onHydrogenTextChange_}">
+-    </div>
+-    <settings-toggle-button pref-key="hydrogen.home.shortcuts"
+-        label="Shortcuts">
+-    </settings-toggle-button>
+-    <div class="list-frame"
+-        ?hidden="${!this.hydrogenHomeShortcutsPref_?.value}">
+-      <settings-toggle-button pref-key="ntp.custom_links_visible"
+-          label="Your shortcuts"
+-          sub-label="The sites you add, in the order you put them">
+-      </settings-toggle-button>
+-      <settings-toggle-button pref-key="hydrogen.home.suggested_shortcuts"
+-          label="Suggested shortcuts"
+-          sub-label="Sites you visit often, picked from your history">
+-      </settings-toggle-button>
+-    </div>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text">
+-        <div>Arrangement</div>
+-        <div class="secondary">
+-          Move, resize and hide the parts of the home screen with the pencil
+-          button in its top corner.
+-        </div>
+-      </div>
+-      <cr-button id="hydrogenLayoutReset"
+-          ?disabled="${!this.hydrogenHomeLayoutPref_?.value}"
+-          @click="${this.onHydrogenLayoutResetClick_}">
+-        Reset
+-      </cr-button>
+-    </div>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text" aria-hidden="true">
+-        Daily answer cards
+-      </div>
+-      <settings-dropdown-menu id="hydrogenHomeCards" label="Daily answer cards"
+-          pref-key="hydrogen.home.cards"
+-          .menuOptions="${this.hydrogenCardsOptions_}">
+-      </settings-dropdown-menu>
+-    </div>
+-    <settings-toggle-button pref-key="hydrogen.home.logos_mono"
+-        label="Assistant logos in black and white"
+-        sub-label="Under the search box and in the setup. Off shows their colours.">
+-    </settings-toggle-button>
+-    <settings-toggle-button pref-key="hydrogen.home.weather" label="Weather"
+-        sub-label="From Open-Meteo, which is sent the place below">
+-    </settings-toggle-button>
+-    <div class="cr-row" ?hidden="${!this.hydrogenHomeWeatherPref_?.value}">
+-      <div class="flex cr-padded-text">
+-        <label for="hydrogenHomePlace">Place</label>
+-      </div>
+-      <input id="hydrogenHomePlace" class="hydrogen-field"
+-          data-pref="hydrogen.home.weather_place"
+-          placeholder="A town or city" style="width: 240px"
+-          .value="${this.hydrogenHomePlacePref_?.value ?? ''}"
+-          @change="${this.onHydrogenTextChange_}">
+-    </div>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text" aria-hidden="true">Background</div>
+-      <settings-dropdown-menu id="hydrogenHomeBackground"
+-          label="Home screen background"
+-          pref-key="hydrogen.home.background"
+-          .menuOptions="${this.hydrogenBackgroundOptions_}">
+-      </settings-dropdown-menu>
+-    </div>
+-    <div class="list-frame" ?hidden="${this.hydrogenBackground_() < 2}">
+-      <div class="cr-row first" ?hidden="${this.hydrogenBackground_() !== 2}">
+-        <div class="flex cr-padded-text">
+-          <div>Your pictures</div>
+-          <div class="secondary">
+-            Up to ${this.hydrogenMaxPictures_}. With more than one, they take turns.
+-          </div>
+-        </div>
+-        <cr-button id="hydrogenHomePicture"
+-            ?disabled="${this.hydrogenPictures_().length >=
+-                         this.hydrogenMaxPictures_}"
+-            @click="${this.onHydrogenPictureClick_}">
+-          Add pictures…
+-        </cr-button>
+-        <input type="file" id="hydrogenHomePictureFile" accept="image/*"
+-            multiple hidden @change="${this.onHydrogenPictureChange_}">
+-      </div>
+-      <div id="hydrogenPictures" role="list" aria-label="Your pictures"
+-          ?hidden="${this.hydrogenBackground_() !== 2 ||
+-                     !this.hydrogenPictures_().length}">
+-        ${this.hydrogenPictures_().map((url, index) => html`
+-          <div class="hydrogen-thumb" role="listitem">
+-            <img src="${url}" alt="Picture ${index + 1}">
+-            <cr-icon-button iron-icon="cr:close" data-index="${index}"
+-                title="Remove" aria-label="Remove picture ${index + 1}"
+-                @click="${this.onHydrogenPictureRemoveClick_}">
+-            </cr-icon-button>
+-          </div>
+-        `)}
+-      </div>
+-      <div class="cr-row first" ?hidden="${this.hydrogenBackground_() !== 3}">
+-        <div class="flex cr-padded-text">
+-          <label for="hydrogenBackgroundUrls">Picture addresses</label>
+-          <div class="secondary">
+-            One per line, starting with https://. An address that gives a
+-            different picture each time it is opened gives a new background
+-            each time too.
+-          </div>
+-        </div>
+-      </div>
+-      <div class="cr-row" ?hidden="${this.hydrogenBackground_() !== 3}">
+-        <textarea id="hydrogenBackgroundUrls" class="hydrogen-field"
+-            data-pref="hydrogen.home.background_urls" rows="3"
+-            placeholder="https://example.com/picture.jpg"
+-            .value="${this.hydrogenHomeUrlsPref_?.value ?? ''}"
+-            @change="${this.onHydrogenTextChange_}"></textarea>
+-      </div>
+-      <div class="cr-row first" ?hidden="${this.hydrogenBackground_() !== 4}">
+-        <div class="flex cr-padded-text">
+-          <div>Folder</div>
+-          <div class="secondary" id="hydrogenFolder">
+-            ${this.hydrogenHomeFolderPref_?.value ||
+-              'None chosen yet. Hydrogen shows the JPEG, PNG, WebP, GIF, BMP and AVIF pictures in it.'}
+-          </div>
+-        </div>
+-        <cr-button id="hydrogenChooseFolder"
+-            @click="${this.onHydrogenChooseFolderClick_}">
+-          Choose folder…
+-        </cr-button>
+-      </div>
+-      <div class="cr-row">
+-        <div class="flex cr-padded-text" aria-hidden="true">
+-          Change the picture
+-        </div>
+-        <settings-dropdown-menu id="hydrogenBackgroundInterval"
+-            label="Change the picture"
+-            pref-key="hydrogen.home.background_interval"
+-            .menuOptions="${this.hydrogenIntervalOptions_}">
+-        </settings-dropdown-menu>
+-      </div>
+-    </div>
+-    <div class="cr-row">
+-      <div class="flex cr-padded-text">
+-        <div>Daily answers from assistants</div>
+-        <div class="secondary">
+-          At each time, or when Hydrogen next runs, the question is asked in
+-          a background tab and the answer shows as a card on the home screen.
+-          Pick more than one assistant to compare their answers.
+-        </div>
+-      </div>
+-    </div>
+-    <div id="hydrogenQuestions" class="list-frame">
+-      ${this.hydrogenQuestions_.map((question, index) => html`
+-        <div class="hydrogen-question">
+-          <div class="hydrogen-question-top">
+-            <input type="time" class="hydrogen-field" required
+-                aria-label="Time of question ${index + 1}"
+-                .value="${question.time}" data-index="${index}"
+-                @change="${this.onHydrogenQuestionTimeChange_}">
+-            ${question.assistants.map((keyword, slot) => html`
+-              <span class="hydrogen-pick">
+-                <select class="md-select"
+-                    aria-label="Assistant ${slot + 1} for question ${index + 1}"
+-                    data-index="${index}" data-slot="${slot}"
+-                    @change="${this.onHydrogenQuestionAssistantChange_}">
+-                  ${this.hydrogenAiDefaultOptions_.map(option => html`
+-                    <option value="${option.value}"
+-                        ?selected="${option.value === keyword}">
+-                      ${option.name}
+-                    </option>
+-                  `)}
+-                </select>
+-                ${question.assistants.length > 1 ? html`
+-                  <cr-icon-button iron-icon="cr:close" title="Don't ask"
+-                      aria-label="Don't ask this assistant"
+-                      data-index="${index}" data-slot="${slot}"
+-                      @click="${this.onHydrogenQuestionDropAssistantClick_}">
+-                  </cr-icon-button>
+-                ` : ''}
+-              </span>
+-            `)}
+-            <cr-button class="hydrogen-add-assistant" data-index="${index}"
+-                ?hidden="${question.assistants.length >=
+-                           this.hydrogenAiDefaultOptions_.length}"
+-                @click="${this.onHydrogenQuestionAddAssistantClick_}">
+-              Add assistant
+-            </cr-button>
+-            <span class="flex"></span>
+-            <cr-icon-button iron-icon="cr:delete" title="Remove"
+-                aria-label="Remove question ${index + 1}" data-index="${index}"
+-                @click="${this.onHydrogenQuestionRemoveClick_}">
+-            </cr-icon-button>
+-          </div>
+-          <input class="hydrogen-field hydrogen-question-text" maxlength="500"
+-              aria-label="Question ${index + 1}"
+-              placeholder="What to ask, such as: summarise today's tech news"
+-              .value="${question.question}" data-index="${index}"
+-              @change="${this.onHydrogenQuestionTextChange_}">
+-        </div>
+-      `)}
+-      <cr-button id="hydrogenQuestionAdd"
+-          @click="${this.onHydrogenQuestionAddClick_}">
+-        Add a question
+-      </cr-button>
+-    </div>
+     <settings-toggle-button class="hr" elide-label
+         ?hidden="${!this.pageVisibility_.homeButton}"
+         pref-key="browser.show_home_button" label="$i18n{showHomeButton}"
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -13,7 +13,6 @@ import '../controls/settings_radio_group
+ import '../controls/settings_toggle_button.js';
+ import '../settings_page/settings_section.js';
+ import './home_url_input.js';
+-import './hydrogen_explainer.js';
+ import '../controls/settings_dropdown_menu.js';
+ import '../controls/settings_slider.js';
+ 
+@@ -122,84 +121,6 @@ const SettingsAppearancePageElementBase
+     SettingsViewMixinLit(HelpBubbleMixinLit(RelaunchMixinLit(
+         I18nMixinLit(PrefServiceObserverMixinLit(CrLitElement)))));
+ 
+-/**
+- * Three leading colours of a picture, ordered from its top to its bottom, or
+- * null for a grey one. Pixels are sorted into twelve hues; the hues with the
+- * most colourful pixels win.
+- */
+-// Hydrogen: the user's own background pictures, stored one per line.
+-const HYDROGEN_MAX_PICTURES = 12;
+-
+-// A daily question, as Settings edits it. Stored as the lines
+-// hydrogen::ParseSummaryLine() reads: "08:00 claude+gemini, question".
+-interface HydrogenQuestion {
+-  time: string;
+-  assistants: string[];
+-  question: string;
+-}
+-
+-function parseHydrogenQuestions(text: string): HydrogenQuestion[] {
+-  return text.split('\n').filter(line => line.trim()).map(line => {
+-    const found = line.match(/^\s*(\d{1,2}):(\d{2})\s+([^,]+?)\s*,\s*(.*)$/);
+-    if (!found) {
+-      return {time: '08:00', assistants: ['claude'], question: line.trim()};
+-    }
+-    return {
+-      time: `${found[1].padStart(2, '0')}:${found[2]}`,
+-      assistants: found[3].toLowerCase().split('+').filter(Boolean),
+-      question: found[4].trim(),
+-    };
+-  });
+-}
+-
+-function writeHydrogenQuestions(questions: HydrogenQuestion[]): string {
+-  return questions.filter(question => question.question.trim())
+-      .map(question => `${question.time} ${question.assistants.join('+')}, ${
+-               question.question.trim().replace(/\s*\n\s*/g, ' ')}`)
+-      .join('\n');
+-}
+-
+-async function hydrogenImageColors(file: File): Promise<string[]|null> {
+-  const side = 48;
+-  const bitmap = await createImageBitmap(
+-      file, {resizeWidth: side, resizeHeight: side});
+-  const context = new OffscreenCanvas(side, side).getContext('2d')!;
+-  context.drawImage(bitmap, 0, 0);
+-  const data = context.getImageData(0, 0, side, side).data;
+-  const hues = Array.from(
+-      {length: 12}, () => ({weight: 0, r: 0, g: 0, b: 0, y: 0}));
+-  for (let i = 0; i < data.length; i += 4) {
+-    const [r, g, b, a] = [data[i], data[i + 1], data[i + 2], data[i + 3]];
+-    const max = Math.max(r, g, b);
+-    const range = max - Math.min(r, g, b);
+-    if (a < 128 || range < 24) {
+-      continue;
+-    }
+-    const sector = max === r ? (g - b) / range :
+-        max === g           ? 2 + (b - r) / range :
+-                              4 + (r - g) / range;
+-    const hue = hues[Math.floor((sector * 2 + 12) % 12)];
+-    hue.weight += range;
+-    hue.r += r * range;
+-    hue.g += g * range;
+-    hue.b += b * range;
+-    hue.y += (i / 4 / side) * range;
+-  }
+-  const best = hues.filter(hue => hue.weight > 0)
+-                   .sort((a, b) => b.weight - a.weight)
+-                   .slice(0, 3);
+-  if (!best.length) {
+-    return null;
+-  }
+-  const picked = [0, 1, 2].map(index => best[index % best.length])
+-                     .sort((a, b) => a.y / a.weight - b.y / b.weight);
+-  const hex = (sum: number, weight: number) =>
+-      Math.round(sum / weight).toString(16).padStart(2, '0');
+-  return picked.map(
+-      hue => '#' + hex(hue.r, hue.weight) + hex(hue.g, hue.weight) +
+-          hex(hue.b, hue.weight));
+-}
+-
+ export class SettingsAppearancePageElement extends
+     SettingsAppearancePageElementBase {
+   static get is() {
+@@ -250,31 +171,7 @@ export class SettingsAppearancePageEleme
+ 
+       showHoverCardImagesOption_: {type: Boolean},
+       showManagedThemeDialog_: {type: Boolean},
+-      hydrogenTintTicks_: {type: Array},
+-      hydrogenAiDefaultOptions_: {type: Array},
+-      hydrogenFontOptions_: {type: Array},
+-      hydrogenClockOptions_: {type: Array},
+-      hydrogenCtrlTOptions_: {type: Array},
+       hydrogenModeOptions_: {type: Array},
+-      hydrogenBackgroundOptions_: {type: Array},
+-      hydrogenCardsOptions_: {type: Array},
+-      hydrogenIntervalOptions_: {type: Array},
+-      hydrogenHomeShortcutsPref_: {type: Object},
+-      hydrogenHomeLayoutPref_: {type: Object},
+-      hydrogenHomeImagePref_: {type: Object},
+-      hydrogenHomeUrlsPref_: {type: Object},
+-      hydrogenHomeFolderPref_: {type: Object},
+-      hydrogenQuestions_: {type: Array},
+-      hydrogenHomeMessagePref_: {type: Object},
+-      hydrogenHomeWeatherPref_: {type: Object},
+-      hydrogenHomePlacePref_: {type: Object},
+-      hydrogenHomeBackgroundPref_: {type: Object},
+-      hydrogenHomeSummariesPref_: {type: Object},
+-      hydrogenPaletteOptions_: {type: Array},
+-      hydrogenPalettePref_: {type: Object},
+-      hydrogenTintPref_: {type: Object},
+-      hydrogenColorsPref_: {type: Object},
+-      hydrogenAiDestinationOptions_: {type: Array},
+       glassEffectOptions_: {type: Array},
+       tabStripOptions_: {type: Array},
+       showNativeFrameMaterialsOption_: {type: Boolean},
+@@ -358,30 +255,6 @@ export class SettingsAppearancePageEleme
+     {value: 24, name: loadTimeData.getString('veryLarge')},
+   ];
+ 
+-  protected accessor hydrogenAiDefaultOptions_: DropdownMenuOptionList = [
+-    {value: 'claude', name: 'Claude'},
+-    {value: 'chatgpt', name: 'ChatGPT'},
+-    {value: 'gemini', name: 'Gemini'},
+-    {value: 'perplexity', name: 'Perplexity'},
+-    {value: 'copilot', name: 'Copilot'},
+-    {value: 'grok', name: 'Grok'},
+-    {value: 'mistral', name: 'Le Chat'},
+-    {value: 'deepseek', name: 'DeepSeek'},
+-  ];
+-
+-  protected accessor hydrogenFontOptions_: DropdownMenuOptionList = [
+-    {value: 0, name: 'System'},
+-    {value: 1, name: 'Serif'},
+-    {value: 2, name: 'Monospace'},
+-    {value: 3, name: 'Light'},
+-  ];
+-
+-  protected accessor hydrogenClockOptions_: DropdownMenuOptionList = [
+-    {value: 0, name: 'As the language writes it'},
+-    {value: 1, name: '12 hours (AM/PM)'},
+-    {value: 2, name: '24 hours'},
+-  ];
+-
+   // ThemeService::BrowserColorScheme.
+   protected accessor hydrogenModeOptions_: DropdownMenuOptionList = [
+     {value: 0, name: 'Same as Windows'},
+@@ -389,81 +262,6 @@ export class SettingsAppearancePageEleme
+     {value: 2, name: 'Dark'},
+   ];
+ 
+-  // A boolean pref; the dropdown reads it as a string.
+-  protected accessor hydrogenCtrlTOptions_: DropdownMenuOptionList = [
+-    {value: 'false', name: 'The command bar'},
+-    {value: 'true', name: 'The New Tab page'},
+-  ];
+-
+-  protected accessor hydrogenBackgroundOptions_: DropdownMenuOptionList = [
+-    {value: 0, name: 'Hydrogen colours'},
+-    {value: 1, name: 'Plain'},
+-    {value: 2, name: 'Your pictures'},
+-    {value: 3, name: 'Pictures from the web'},
+-    {value: 4, name: 'A folder of pictures'},
+-  ];
+-
+-  protected accessor hydrogenCardsOptions_: DropdownMenuOptionList = [
+-    {value: 0, name: 'Stacked'},
+-    {value: 1, name: 'Side by side'},
+-  ];
+-
+-  protected accessor hydrogenIntervalOptions_: DropdownMenuOptionList = [
+-    {value: 0, name: 'With each new tab'},
+-    {value: 10, name: 'Every 10 minutes'},
+-    {value: 60, name: 'Every hour'},
+-    {value: 1440, name: 'Every day'},
+-  ];
+-
+-  protected accessor hydrogenHomeShortcutsPref_: PrefObject<boolean>|
+-      undefined = undefined;
+-  protected accessor hydrogenHomeLayoutPref_: PrefObject<string>|undefined =
+-      undefined;
+-  protected accessor hydrogenHomeImagePref_: PrefObject<string>|undefined =
+-      undefined;
+-  protected accessor hydrogenHomeUrlsPref_: PrefObject<string>|undefined =
+-      undefined;
+-  protected accessor hydrogenHomeFolderPref_: PrefObject<string>|undefined =
+-      undefined;
+-  protected readonly hydrogenMaxPictures_ = HYDROGEN_MAX_PICTURES;
+-  // The questions as edited; the pref holds those with a question.
+-  protected accessor hydrogenQuestions_: HydrogenQuestion[] = [];
+-  private hydrogenQuestionsWritten_: string|null = null;
+-
+-  protected accessor hydrogenHomeMessagePref_: PrefObject<string>|undefined =
+-      undefined;
+-  protected accessor hydrogenHomeWeatherPref_: PrefObject<boolean>|undefined =
+-      undefined;
+-  protected accessor hydrogenHomePlacePref_: PrefObject<string>|undefined =
+-      undefined;
+-  protected accessor hydrogenHomeBackgroundPref_: PrefObject<number>|
+-      undefined = undefined;
+-  protected accessor hydrogenHomeSummariesPref_: PrefObject<string>|undefined =
+-      undefined;
+-
+-  // 0 to 100, in steps of 10.
+-  protected accessor hydrogenTintTicks_: number[] =
+-      Array.from({length: 11}, (_, i) => i * 10);
+-
+-  protected accessor hydrogenPaletteOptions_: DropdownMenuOptionList = [
+-    {value: 0, name: 'Hydrogen'},
+-    {value: 1, name: 'Windows accent colour'},
+-    {value: 2, name: 'Wallpaper'},
+-    {value: 3, name: 'Your colours'},
+-  ];
+-
+-  protected accessor hydrogenPalettePref_: PrefObject<number>|undefined =
+-      undefined;
+-  protected accessor hydrogenTintPref_: PrefObject<number>|undefined =
+-      undefined;
+-  protected accessor hydrogenColorsPref_: PrefObject<string>|undefined =
+-      undefined;
+-
+-  protected accessor hydrogenAiDestinationOptions_: DropdownMenuOptionList = [
+-    {value: 0, name: 'In a new tab'},
+-    {value: 1, name: 'Beside the page'},
+-  ];
+-
+   protected accessor glassEffectOptions_: DropdownMenuOptionList = [
+     {value: 'false', name: loadTimeData.getString('glassEffectClassic')},
+     {value: 'true', name: loadTimeData.getString('glassEffectModern')},
+@@ -549,19 +347,6 @@ export class SettingsAppearancePageEleme
+       'browser.show_forward_button': 'showForwardButtonPref_',
+       'browser.show_home_button': 'showHomeButtonPref_',
+       'extensions.theme.id': 'themeIdPref_',
+-      'hydrogen.theme.colors': 'hydrogenColorsPref_',
+-      'hydrogen.theme.palette': 'hydrogenPalettePref_',
+-      'hydrogen.theme.tint_amount': 'hydrogenTintPref_',
+-      'hydrogen.home.message': 'hydrogenHomeMessagePref_',
+-      'hydrogen.home.weather': 'hydrogenHomeWeatherPref_',
+-      'hydrogen.home.weather_place': 'hydrogenHomePlacePref_',
+-      'hydrogen.home.background': 'hydrogenHomeBackgroundPref_',
+-      'hydrogen.home.summaries': 'hydrogenHomeSummariesPref_',
+-      'hydrogen.home.shortcuts': 'hydrogenHomeShortcutsPref_',
+-      'hydrogen.home.layout': 'hydrogenHomeLayoutPref_',
+-      'hydrogen.home.background_image': 'hydrogenHomeImagePref_',
+-      'hydrogen.home.background_urls': 'hydrogenHomeUrlsPref_',
+-      'hydrogen.home.background_folder': 'hydrogenHomeFolderPref_',
+       // <if expr="is_linux">
+       'extensions.theme.system_theme': 'themeSystemThemePref_',
+       // </if>
+@@ -604,15 +389,6 @@ export class SettingsAppearancePageEleme
+     const changedPrivateProperties =
+         changedProperties as Map<PropertyKey, unknown>;
+ 
+-    // Hydrogen: the daily questions, unless the change is our own.
+-    if (changedPrivateProperties.has('hydrogenHomeSummariesPref_')) {
+-      const text = this.hydrogenHomeSummariesPref_?.value ?? '';
+-      if (text !== this.hydrogenQuestionsWritten_) {
+-        this.hydrogenQuestionsWritten_ = text;
+-        this.hydrogenQuestions_ = parseHydrogenQuestions(text);
+-      }
+-    }
+-
+     if (changedPrivateProperties.has('defaultFontSizePref_')) {
+       this.defaultFontSizeChanged_();
+     }
+@@ -704,182 +480,6 @@ export class SettingsAppearancePageEleme
+         this.defaultFontSizePref_!.value - SIZE_DIFFERENCE_FIXED_STANDARD);
+   }
+ 
+-  protected hydrogenColor_(index: number): string {
+-    return this.hydrogenColorsPref_?.value.split(',')[index] || '#000000';
+-  }
+-
+-  protected onHydrogenColorInput_(e: Event) {
+-    const input = e.target as HTMLInputElement;
+-    const colors = [0, 1, 2].map(index => this.hydrogenColor_(index));
+-    colors[Number(input.dataset['index'])] = input.value;
+-    // Saved while the colour is being picked, so the frame follows along.
+-    PrefService.getInstance().setPrefValue(
+-        'hydrogen.theme.colors', colors.join(','));
+-  }
+-
+-  protected onHydrogenFromImageClick_() {
+-    this.shadowRoot.querySelector<HTMLInputElement>('#hydrogenImage')!.click();
+-  }
+-
+-  protected async onHydrogenImageChange_(e: Event) {
+-    const input = e.target as HTMLInputElement;
+-    const file = input.files?.[0];
+-    // So that choosing the same file again counts as a change.
+-    const done = () => input.value = '';
+-    if (!file) {
+-      return;
+-    }
+-    const colors = await hydrogenImageColors(file).catch(() => null);
+-    done();
+-    if (colors) {
+-      PrefService.getInstance().setPrefValue(
+-          'hydrogen.theme.colors', colors.join(','));
+-    }
+-  }
+-
+-  // Hydrogen: the home screen's text fields, saved as they are left.
+-  protected onHydrogenTextChange_(e: Event) {
+-    const field = e.target as HTMLInputElement | HTMLTextAreaElement;
+-    PrefService.getInstance().setPrefValue(
+-        field.dataset['pref']!, field.value.trim());
+-  }
+-
+-  protected onHydrogenPictureClick_() {
+-    this.shadowRoot.querySelector<HTMLInputElement>(
+-        '#hydrogenHomePictureFile')!.click();
+-  }
+-
+-  protected hydrogenBackground_(): number {
+-    return this.hydrogenHomeBackgroundPref_?.value ?? 0;
+-  }
+-
+-  protected hydrogenPictures_(): string[] {
+-    return (this.hydrogenHomeImagePref_?.value || '')
+-        .split('\n')
+-        .filter(url => url.startsWith('data:image/'));
+-  }
+-
+-  // Each stored scaled to at most 1920 pixels wide, as a JPEG data: URL.
+-  protected async onHydrogenPictureChange_(e: Event) {
+-    const input = e.target as HTMLInputElement;
+-    const files = Array.from(input.files || []);
+-    input.value = '';
+-    const pictures = this.hydrogenPictures_();
+-    for (const file of files) {
+-      if (pictures.length >= HYDROGEN_MAX_PICTURES) {
+-        break;
+-      }
+-      const bitmap = await createImageBitmap(file).catch(() => null);
+-      if (!bitmap) {
+-        continue;
+-      }
+-      const scale = Math.min(1, 1920 / bitmap.width);
+-      const canvas = document.createElement('canvas');
+-      canvas.width = Math.round(bitmap.width * scale);
+-      canvas.height = Math.round(bitmap.height * scale);
+-      canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width,
+-                                         canvas.height);
+-      pictures.push(canvas.toDataURL('image/jpeg', 0.85));
+-    }
+-    PrefService.getInstance().setPrefValue(
+-        'hydrogen.home.background_image', pictures.join('\n'));
+-  }
+-
+-  protected onHydrogenPictureRemoveClick_(e: Event) {
+-    const index = Number((e.currentTarget as HTMLElement).dataset['index']);
+-    const pictures = this.hydrogenPictures_();
+-    pictures.splice(index, 1);
+-    PrefService.getInstance().setPrefValue(
+-        'hydrogen.home.background_image', pictures.join('\n'));
+-  }
+-
+-  // The browser asks for the folder and stores it.
+-  protected onHydrogenChooseFolderClick_() {
+-    chrome.send('hydrogenChooseBackgroundFolder');
+-  }
+-
+-  protected onHydrogenLayoutResetClick_() {
+-    PrefService.getInstance().setPrefValue('hydrogen.home.layout', '');
+-  }
+-
+-  // Daily questions: edited here, written to the pref as lines.
+-  private hydrogenSaveQuestions_(questions: HydrogenQuestion[]) {
+-    this.hydrogenQuestions_ = questions;
+-    this.hydrogenQuestionsWritten_ = writeHydrogenQuestions(questions);
+-    PrefService.getInstance().setPrefValue(
+-        'hydrogen.home.summaries', this.hydrogenQuestionsWritten_);
+-  }
+-
+-  private hydrogenQuestionAt_(e: Event): [HydrogenQuestion[], number, number] {
+-    const target = e.currentTarget as HTMLElement;
+-    return [
+-      this.hydrogenQuestions_.map(
+-          question => ({...question, assistants: [...question.assistants]})),
+-      Number(target.dataset['index']),
+-      Number(target.dataset['slot'] ?? 0),
+-    ];
+-  }
+-
+-  protected onHydrogenQuestionTimeChange_(e: Event) {
+-    const value = (e.currentTarget as HTMLInputElement).value;
+-    const [questions, index] = this.hydrogenQuestionAt_(e);
+-    if (/^\d{2}:\d{2}$/.test(value)) {
+-      questions[index].time = value;
+-    }
+-    this.hydrogenSaveQuestions_(questions);
+-  }
+-
+-  protected onHydrogenQuestionAssistantChange_(e: Event) {
+-    const value = (e.currentTarget as HTMLSelectElement).value;
+-    const [questions, index, slot] = this.hydrogenQuestionAt_(e);
+-    questions[index].assistants[slot] = value;
+-    questions[index].assistants = [...new Set(questions[index].assistants)];
+-    this.hydrogenSaveQuestions_(questions);
+-  }
+-
+-  protected onHydrogenQuestionAddAssistantClick_(e: Event) {
+-    const [questions, index] = this.hydrogenQuestionAt_(e);
+-    const chosen = questions[index].assistants;
+-    const next = this.hydrogenAiDefaultOptions_.find(
+-        option => !chosen.includes(option.value as string));
+-    if (next) {
+-      chosen.push(next.value as string);
+-      this.hydrogenSaveQuestions_(questions);
+-    }
+-  }
+-
+-  protected onHydrogenQuestionDropAssistantClick_(e: Event) {
+-    const [questions, index, slot] = this.hydrogenQuestionAt_(e);
+-    questions[index].assistants.splice(slot, 1);
+-    this.hydrogenSaveQuestions_(questions);
+-  }
+-
+-  protected onHydrogenQuestionTextChange_(e: Event) {
+-    const [questions, index] = this.hydrogenQuestionAt_(e);
+-    questions[index].question = (e.currentTarget as HTMLInputElement).value;
+-    this.hydrogenSaveQuestions_(questions);
+-  }
+-
+-  protected onHydrogenQuestionRemoveClick_(e: Event) {
+-    const [questions, index] = this.hydrogenQuestionAt_(e);
+-    questions.splice(index, 1);
+-    this.hydrogenSaveQuestions_(questions);
+-  }
+-
+-  protected async onHydrogenQuestionAddClick_() {
+-    const first =
+-        PrefService.getInstance().getPref<string>('hydrogen.ai.default').value ||
+-        'claude';
+-    this.hydrogenQuestions_ = [
+-      ...this.hydrogenQuestions_,
+-      {time: '08:00', assistants: [first], question: ''},
+-    ];
+-    await this.updateComplete;
+-    const fields = this.shadowRoot.querySelectorAll<HTMLInputElement>(
+-        '.hydrogen-question-text');
+-    fields[fields.length - 1]?.focus();
+-  }
+-
+   protected onThemeClick_() {
+     this.appearanceBrowserProxy_.openCustomizeChrome();
+   }
+--- a/chrome/browser/resources/settings/appearance_page/hydrogen_sync.css
++++ b/chrome/browser/resources/settings/appearance_page/hydrogen_sync.css
+@@ -150,3 +150,63 @@ li a:hover {
+     scale: none;
+   }
+ }
++
++/* The cloud drives found on this computer, one row each in a rounded group. */
++.drives {
++  padding: 4px 20px 8px;
++}
++
++.drives [role=list] {
++  background: color-mix(in srgb, var(--hydrogen-elevated) 6%, transparent);
++  border-radius: 12px;
++  overflow: hidden;
++}
++
++.drive {
++  align-items: center;
++  display: flex;
++  gap: 12px;
++  padding: 10px 12px;
++}
++
++.drive + .drive {
++  border-top: 1px solid var(--cr-separator-color);
++}
++
++.mark {
++  align-items: center;
++  background: var(--mark, var(--hydrogen-accent));
++  border-radius: 50%;
++  color: white;
++  display: flex;
++  flex-shrink: 0;
++  font-weight: 600;
++  height: 28px;
++  justify-content: center;
++  width: 28px;
++}
++
++.mark[data-service=google] {
++  --mark: #1a73e8;
++}
++
++.mark[data-service=proton] {
++  --mark: #6d4aff;
++}
++
++.mark[data-service=onedrive] {
++  --mark: #0364b8;
++}
++
++.mark[data-service=dropbox] {
++  --mark: #0061fe;
++}
++
++.mark[data-service=icloud] {
++  --mark: #3693f3;
++}
++
++.get {
++  flex-wrap: wrap;
++  gap: 6px 14px;
++}
+--- a/chrome/browser/resources/settings/appearance_page/hydrogen_sync.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/hydrogen_sync.html.ts
+@@ -13,8 +13,7 @@ export function getHtml(this: HydrogenSy
+ this.state_.on ? html`
+ <div class="row">
+   <div class="text">
+-    <div>Syncing bookmarks, history and open tabs, encrypted with your
+-      ${this.methodName_(this.state_.method)}.</div>
++    <div>${this.syncingText_()}</div>
+     <div class="muted path">${this.state_.folder}</div>
+     <div class="muted" role="status">${this.statusText_()}</div>
+     ${this.state_.problem ? html`<div class="problem" role="alert">
+@@ -34,7 +33,8 @@ this.state_.on ? html`
+         <span class="device-name">${item.name}</span>
+         <span class="muted">${this.deviceAt_(item)}</span>
+       </div>
+-      ${!item.tabs.length ? html`<div class="muted">No open tabs.</div>` : html`
++      ${this.deviceTabsNote_(item) ? html`
++        <div class="muted">${this.deviceTabsNote_(item)}</div>` : html`
+         <ul>
+           ${item.tabs.slice(0, this.shownTabs_).map(tab => html`
+             <li><a href="${tab.url}" target="_blank">${tab.title || tab.url}</a>
+@@ -47,14 +47,43 @@ this.state_.on ? html`
+ </div>` : html`${!this.folder_ ? html`
+ <div class="row">
+   <div class="text">
+-    <div>Choose the folder your cloud drive's app keeps in sync, such as
+-      Proton Drive, Google Drive or OneDrive. Hydrogen puts an encrypted
+-      "Hydrogen Sync" folder inside; the drive never sees what's in it.</div>
++    <div>Sync goes through a cloud drive you already use. Hydrogen puts an
++      encrypted "Hydrogen Sync" folder at the top of it; the drive never sees
++      what's inside.</div>
+     ${this.state_.problem ? html`<div class="problem" role="alert">
+       ${this.state_.problem}</div>` : nothing}
+   </div>
+-  <cr-button class="action-button" @click="${this.onChooseFolderClick_}">
+-    Choose a folder…</cr-button>
++</div>
++${this.drives_ ? html`${this.drives_.length ? html`
++<div class="drives">
++  <h4>Recommended: your drive's own folder</h4>
++  <div role="list" aria-label="Cloud drives on this computer">
++    ${this.drives_.map((item, index) => html`
++    <div class="drive" role="listitem">
++      <span class="mark" data-service="${item.service}" aria-hidden="true">
++        ${item.name.charAt(0)}</span>
++      <div class="text">
++        <div>${item.name}</div>
++        <div class="muted path">${item.folder}</div>
++      </div>
++      <cr-button data-index="${index}" @click="${this.onDriveClick_}"
++          aria-label="Use ${item.name}">Use</cr-button>
++    </div>`)}
++  </div>
++</div>` : html`
++<div class="row muted">No cloud drive's app is on this computer yet.</div>`}`
++: nothing}
++${this.suggestions_().length ? html`
++<div class="row get">
++  <span class="muted">${this.drives_?.length ? 'Or get' : 'Get'}</span>
++  ${this.suggestions_().map(item => html`
++    <a href="${item.download}" target="_blank">${item.name}</a>`)}
++</div>` : nothing}
++<div class="row">
++  <div class="text muted">Pick the folder the drive's app made rather than
++    one it only backs up, such as Desktop or Documents.</div>
++  <cr-button @click="${this.onChooseFolderClick_}">
++    Choose another folder…</cr-button>
+ </div>` : html`
+ <div class="row">
+   <div class="text">
+--- a/chrome/browser/resources/settings/appearance_page/hydrogen_sync.ts
++++ b/chrome/browser/resources/settings/appearance_page/hydrogen_sync.ts
+@@ -31,8 +31,26 @@ export interface SyncDevice {
+   name: string;
+   at: number;
+   tabs: SyncTab[];
++  tabsShared: boolean;
+ }
+ 
++// A cloud drive's own folder on this computer.
++export interface SyncDrive {
++  service: string;
++  name: string;
++  folder: string;
++}
++
++// Offered for installing when not on this computer.
++const SUGGESTED_DRIVES = [
++  {name: 'Google Drive', service: 'google',
++   download: 'https://www.google.com/drive/download/'},
++  {name: 'Proton Drive', service: 'proton',
++   download: 'https://proton.me/drive/download'},
++  {name: 'OneDrive', service: 'onedrive',
++   download: 'https://www.microsoft.com/microsoft-365/onedrive/download'},
++];
++
+ export interface SyncState {
+   available: boolean;
+   on: boolean;
+@@ -43,6 +61,8 @@ export interface SyncState {
+   problem: string;
+   lastSync: number;
+   devices: SyncDevice[];
++  // What syncs: "bookmarks", "history", "open tabs".
++  syncs: string[];
+ }
+ 
+ const METHOD_NAMES: Record<SyncMethod, string> = {
+@@ -92,6 +112,7 @@ export class HydrogenSyncElement extends
+       confirm_: {type: String},
+       working_: {type: Boolean},
+       error_: {type: String},
++      drives_: {type: Array},
+     };
+   }
+ 
+@@ -105,6 +126,8 @@ export class HydrogenSyncElement extends
+   protected accessor confirm_: string = '';
+   protected accessor working_: boolean = false;
+   protected accessor error_: string = '';
++  // Null until the browser has looked for them.
++  protected accessor drives_: SyncDrive[]|null = null;
+ 
+   // The tabs shown per computer before "and N more".
+   protected readonly shownTabs_ = 8;
+@@ -118,6 +141,8 @@ export class HydrogenSyncElement extends
+         (state: SyncState) => this.state_ = state);
+     sendWithPromise<SyncState>('hydrogenSyncGetState')
+         .then((state: SyncState) => this.state_ = state);
++    sendWithPromise<SyncDrive[]>('hydrogenSyncGetDrives')
++        .then((drives: SyncDrive[]) => this.drives_ = drives);
+   }
+ 
+   override disconnectedCallback() {
+@@ -148,6 +173,41 @@ export class HydrogenSyncElement extends
+     return {password: 'Password', pin: 'PIN', key: 'Security key'}[method];
+   }
+ 
++  // "Syncing bookmarks, history and open tabs, encrypted with your PIN."
++  protected syncingText_(): string {
++    const syncs = this.state_?.syncs ?? [];
++    if (!syncs.length) {
++      return 'Nothing is chosen to sync. Choose what syncs below.';
++    }
++    const list = syncs.length === 1 ?
++        syncs[0] :
++        `${syncs.slice(0, -1).join(', ')} and ${syncs.at(-1)}`;
++    return `Syncing ${list}, encrypted with your ${
++        this.methodName_(this.state_!.method)}.`;
++  }
++
++  protected deviceTabsNote_(device: SyncDevice): string {
++    if (!device.tabsShared) {
++      return 'Its open tabs aren\'t synced.';
++    }
++    return device.tabs.length ? '' : 'No open tabs.';
++  }
++
++  // The drives not on this computer, offered for installing.
++  protected suggestions_() {
++    return SUGGESTED_DRIVES.filter(
++        item => !this.drives_?.some(drive => drive.service === item.service));
++  }
++
++  // The drive the folder picked is in, if Hydrogen knows it.
++  protected folderDrive_(): SyncDrive|undefined {
++    const folder = this.folder_.toLowerCase();
++    return this.drives_?.find(drive => {
++      const root = drive.folder.toLowerCase();
++      return folder === root || folder.startsWith(root.replace(/\\?$/, '\\'));
++    });
++  }
++
+   protected statusText_(): string {
+     if (this.state_?.busy) {
+       return 'Syncing…';
+@@ -162,9 +222,14 @@ export class HydrogenSyncElement extends
+   }
+ 
+   protected folderNote_(): string {
+-    return this.folderMethod_ ?
+-        `This folder already holds synced data, locked with a ${
+-            this.methodName_(this.folderMethod_)}.` :
++    if (this.folderMethod_) {
++      return `This folder already holds synced data, locked with a ${
++          this.methodName_(this.folderMethod_)}.`;
++    }
++    const drive = this.folderDrive_();
++    return (drive ? `In ${drive.name}. ` :
++                    'Hydrogen doesn\'t know this folder as a cloud drive\'s, ' +
++                 'so check that a drive\'s app syncs it. ') +
+         'Lock what syncs with something only you know or have.';
+   }
+ 
+@@ -220,10 +285,20 @@ export class HydrogenSyncElement extends
+     return '';
+   }
+ 
+-  protected async onChooseFolderClick_() {
++  protected onChooseFolderClick_() {
++    this.useFolder_(sendWithPromise('hydrogenSyncChooseFolder'));
++  }
++
++  protected onDriveClick_(e: Event) {
++    const index = Number((e.currentTarget as HTMLElement).dataset['index']);
++    this.useFolder_(
++        sendWithPromise('hydrogenSyncInspect', this.drives_![index].folder));
++  }
++
++  private async useFolder_(
++      found: Promise<{folder: string, method: SyncMethod|''}|null>) {
+     this.error_ = '';
+-    const chosen: {folder: string, method: SyncMethod|''}|null =
+-        await sendWithPromise('hydrogenSyncChooseFolder');
++    const chosen = await found;
+     if (!chosen) {
+       return;
+     }
+--- /dev/null
++++ b/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.css
+@@ -0,0 +1,133 @@
++/* Copyright 2026 The Hydrogen Authors
++ * You can use, redistribute, and/or modify this source code under
++ * the terms of the GPL-3.0 license that can be found in the LICENSE file. */
++
++/* #css_wrapper_metadata_start
++ * #type=style-lit
++ * #import=chrome://resources/cr_elements/cr_shared_style_lit.css.js
++ * #import=chrome://resources/cr_elements/md_select_lit.css.js
++ * #import=../settings_shared_lit.css.js
++ * #import=../settings_vars.css.js
++ * #include=cr-shared-style-lit settings-shared-lit md-select-lit
++ * #css_wrapper_metadata_end */
++
++/* One card after another, as Appearance's are. */
++settings-section + settings-section {
++  margin-top: var(--cr-section-vertical-margin, 24px);
++}
++
++cr-textarea {
++  margin-top: 8px;
++}
++
++/* Hydrogen: its text fields as the setup pages draw them. */
++.hydrogen-field {
++  background: color-mix(in srgb, var(--hydrogen-elevated) 8%, transparent);
++  border: 1px solid transparent;
++  border-radius: 10px;
++  box-sizing: border-box;
++  color: var(--hydrogen-text);
++  font: inherit;
++  outline: none;
++  padding: 8px 12px;
++  transition: border-color 120ms ease-out, background-color 120ms ease-out;
++}
++
++.hydrogen-field:hover {
++  background: color-mix(in srgb, var(--hydrogen-elevated) 12%, transparent);
++}
++
++.hydrogen-field:focus-visible {
++  border-color: var(--hydrogen-accent);
++}
++
++textarea.hydrogen-field {
++  width: 100%;
++}
++
++/* Your pictures, as a row of thumbnails. */
++#hydrogenPictures {
++  display: flex;
++  flex-wrap: wrap;
++  gap: 10px;
++  padding: 4px 0 12px;
++}
++
++.hydrogen-thumb {
++  position: relative;
++}
++
++.hydrogen-thumb img {
++  aspect-ratio: 16 / 10;
++  border-radius: 8px;
++  display: block;
++  object-fit: cover;
++  width: 112px;
++}
++
++.hydrogen-thumb cr-icon-button {
++  --cr-icon-button-size: 24px;
++  --cr-icon-button-icon-size: 16px;
++  background: var(--cr-card-background-color, white);
++  border-radius: 50%;
++  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
++  inset-inline-end: -8px;
++  margin: 0;
++  position: absolute;
++  top: -8px;
++}
++
++/* Daily answers: a card per question, its time and assistants above it. */
++#hydrogenQuestions {
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++  padding-bottom: 16px;
++}
++
++#hydrogenQuestions > cr-button {
++  align-self: flex-start;
++}
++
++.hydrogen-question {
++  border: 1px solid var(--cr-separator-color);
++  border-radius: 12px;
++  display: flex;
++  flex-direction: column;
++  gap: 8px;
++  padding: 10px 12px;
++}
++
++.hydrogen-question-top {
++  align-items: center;
++  display: flex;
++  flex-wrap: wrap;
++  gap: 8px;
++}
++
++.hydrogen-question-top input[type=time] {
++  width: 120px;
++}
++
++.hydrogen-pick {
++  align-items: center;
++  display: inline-flex;
++}
++
++.hydrogen-pick cr-icon-button {
++  --cr-icon-button-size: 28px;
++  margin-inline-start: 0;
++}
++
++.hydrogen-question-text {
++  width: 100%;
++}
++
++#hydrogenColors input[type=color] {
++  background: none;
++  block-size: 32px;
++  border: 0;
++  border-radius: 8px;
++  inline-size: 40px;
++  padding: 0;
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.html.ts
+@@ -0,0 +1,408 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++import {html} from '//resources/lit/v3_0/lit.rollup.js';
++
++import type {SettingsHydrogenPageElement} from './hydrogen_page.js';
++
++export function getHtml(this: SettingsHydrogenPageElement) {
++  // clang-format off
++  return html`<!--_html_template_start_-->
++<settings-section page-title="Colours"
++    class="cr-centered-card-container">
++    <hydrogen-explainer kind="colours"
++        heading="Colours that follow the page"
++        text="The window takes each site's colour, and every tab is shaded after its icon. The slider sets how strongly."
++        .amount="${this.hydrogenTintPref_?.value ?? 40}">
++    </hydrogen-explainer>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Colour the browser after the page
++        <div class="secondary">
++          The frame follows the page, and each tab is shaded after its icon
++        </div>
++      </div>
++      <settings-slider id="hydrogenTint"
++          pref-key="hydrogen.theme.tint_amount"
++          .ticks="${this.hydrogenTintTicks_}"
++          label-aria="Colour the browser after the page"
++          label-min="Off" label-max="Strong">
++      </settings-slider>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Frame colours
++      </div>
++      <settings-dropdown-menu id="hydrogenPalette" label="Frame colours"
++          pref-key="hydrogen.theme.palette"
++          .menuOptions="${this.hydrogenPaletteOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row" id="hydrogenColors"
++        ?hidden="${this.hydrogenPalettePref_?.value !== 3}">
++      <div class="flex cr-padded-text">Your colours</div>
++      ${['Top colour', 'Middle colour', 'Bottom colour'].map(
++          (label, index) => html`
++        <input type="color" aria-label="${label}" title="${label}"
++            data-index="${index}" .value="${this.hydrogenColor_(index)}"
++            @input="${this.onHydrogenColorInput_}">
++      `)}
++      <cr-button id="hydrogenFromImage"
++          @click="${this.onHydrogenFromImageClick_}">
++        From an image…
++      </cr-button>
++      <input type="file" id="hydrogenImage" accept="image/*" hidden
++          @change="${this.onHydrogenImageChange_}">
++    </div>
++</settings-section>
++<settings-section page-title="Command bar and assistants"
++    class="cr-centered-card-container">
++    <hydrogen-explainer kind="command" heading="Command bar"
++        text="Ctrl+T opens one box for search, open tabs, history and commands. Type &quot;claude, …&quot; to ask an assistant.">
++    </hydrogen-explainer>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Ctrl+T opens
++        <div class="secondary">
++          The New tab button and menu item always open the New Tab page
++        </div>
++      </div>
++      <settings-dropdown-menu id="hydrogenCtrlT" label="Ctrl+T opens"
++          pref-key="hydrogen.commandbar.ctrl_t_ntp"
++          .menuOptions="${this.hydrogenCtrlTOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Open questions to an assistant
++        <div class="secondary">
++          From the command bar (Ctrl+T). Alt+Enter uses the other place.
++        </div>
++      </div>
++      <settings-dropdown-menu id="hydrogenAiDestination"
++          label="Open questions to an assistant"
++          pref-key="hydrogen.ai.destination"
++          .menuOptions="${this.hydrogenAiDestinationOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <settings-toggle-button
++        pref-key="hydrogen.ai.auto_send"
++        label="Send questions to the assistant right away"
++        sub-label="Once its page opens with your question, Hydrogen presses Enter">
++    </settings-toggle-button>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Assistant offered first
++        <div class="secondary">On the New Tab page</div>
++      </div>
++      <settings-dropdown-menu id="hydrogenAiDefault"
++          label="Assistant offered first" pref-key="hydrogen.ai.default"
++          .menuOptions="${this.hydrogenAiDefaultOptions_}">
++      </settings-dropdown-menu>
++    </div>
++</settings-section>
++<settings-section page-title="New Tab page"
++    class="cr-centered-card-container">
++    <hydrogen-explainer id="hydrogenHomeScreen" kind="home"
++        heading="Home screen"
++        text="The New Tab page: a clock, the assistants, weather, a picture and daily answers.">
++    </hydrogen-explainer>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">Font</div>
++      <settings-dropdown-menu id="hydrogenHomeFont" label="Home screen font"
++          pref-key="hydrogen.home.font"
++          .menuOptions="${this.hydrogenFontOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">Clock</div>
++      <settings-dropdown-menu id="hydrogenHomeClock" label="Home screen clock"
++          pref-key="hydrogen.home.clock"
++          .menuOptions="${this.hydrogenClockOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text">
++        <label for="hydrogenHomeMessage">Message</label>
++        <div class="secondary">
++          Shown in place of the greeting. Leave empty for "Good morning".
++        </div>
++      </div>
++      <input id="hydrogenHomeMessage" class="hydrogen-field"
++          data-pref="hydrogen.home.message"
++          maxlength="80" style="width: 240px"
++          .value="${this.hydrogenHomeMessagePref_?.value ?? ''}"
++          @change="${this.onHydrogenTextChange_}">
++    </div>
++    <settings-toggle-button pref-key="hydrogen.home.shortcuts"
++        label="Shortcuts">
++    </settings-toggle-button>
++    <div class="list-frame"
++        ?hidden="${!this.hydrogenHomeShortcutsPref_?.value}">
++      <settings-toggle-button pref-key="ntp.custom_links_visible"
++          label="Your shortcuts"
++          sub-label="The sites you add, in the order you put them">
++      </settings-toggle-button>
++      <settings-toggle-button pref-key="hydrogen.home.suggested_shortcuts"
++          label="Suggested shortcuts"
++          sub-label="Sites you visit often, picked from your history">
++      </settings-toggle-button>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text">
++        <div>Arrangement</div>
++        <div class="secondary">
++          Move, resize and hide the parts of the home screen with the pencil
++          button in its top corner.
++        </div>
++      </div>
++      <cr-button id="hydrogenLayoutReset"
++          ?disabled="${!this.hydrogenHomeLayoutPref_?.value}"
++          @click="${this.onHydrogenLayoutResetClick_}">
++        Reset
++      </cr-button>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Daily answer cards
++      </div>
++      <settings-dropdown-menu id="hydrogenHomeCards" label="Daily answer cards"
++          pref-key="hydrogen.home.cards"
++          .menuOptions="${this.hydrogenCardsOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <settings-toggle-button pref-key="hydrogen.home.logos_mono"
++        label="Assistant logos in black and white"
++        sub-label="Under the search box and in the setup. Off shows their colours.">
++    </settings-toggle-button>
++    <settings-toggle-button pref-key="hydrogen.home.weather" label="Weather"
++        sub-label="From Open-Meteo, which is sent the place below">
++    </settings-toggle-button>
++    <div class="cr-row" ?hidden="${!this.hydrogenHomeWeatherPref_?.value}">
++      <div class="flex cr-padded-text">
++        <label for="hydrogenHomePlace">Place</label>
++      </div>
++      <input id="hydrogenHomePlace" class="hydrogen-field"
++          data-pref="hydrogen.home.weather_place"
++          placeholder="A town or city" style="width: 240px"
++          .value="${this.hydrogenHomePlacePref_?.value ?? ''}"
++          @change="${this.onHydrogenTextChange_}">
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">Background</div>
++      <settings-dropdown-menu id="hydrogenHomeBackground"
++          label="Home screen background"
++          pref-key="hydrogen.home.background"
++          .menuOptions="${this.hydrogenBackgroundOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="list-frame" ?hidden="${this.hydrogenBackground_() < 2}">
++      <div class="cr-row first" ?hidden="${this.hydrogenBackground_() !== 2}">
++        <div class="flex cr-padded-text">
++          <div>Your pictures</div>
++          <div class="secondary">
++            Up to ${this.hydrogenMaxPictures_}. With more than one, they take turns.
++          </div>
++        </div>
++        <cr-button id="hydrogenHomePicture"
++            ?disabled="${this.hydrogenPictures_().length >=
++                         this.hydrogenMaxPictures_}"
++            @click="${this.onHydrogenPictureClick_}">
++          Add pictures…
++        </cr-button>
++        <input type="file" id="hydrogenHomePictureFile" accept="image/*"
++            multiple hidden @change="${this.onHydrogenPictureChange_}">
++      </div>
++      <div id="hydrogenPictures" role="list" aria-label="Your pictures"
++          ?hidden="${this.hydrogenBackground_() !== 2 ||
++                     !this.hydrogenPictures_().length}">
++        ${this.hydrogenPictures_().map((url, index) => html`
++          <div class="hydrogen-thumb" role="listitem">
++            <img src="${url}" alt="Picture ${index + 1}">
++            <cr-icon-button iron-icon="cr:close" data-index="${index}"
++                title="Remove" aria-label="Remove picture ${index + 1}"
++                @click="${this.onHydrogenPictureRemoveClick_}">
++            </cr-icon-button>
++          </div>
++        `)}
++      </div>
++      <div class="cr-row first" ?hidden="${this.hydrogenBackground_() !== 3}">
++        <div class="flex cr-padded-text">
++          <label for="hydrogenBackgroundUrls">Picture addresses</label>
++          <div class="secondary">
++            One per line, starting with https://. An address that gives a
++            different picture each time it is opened gives a new background
++            each time too.
++          </div>
++        </div>
++      </div>
++      <div class="cr-row" ?hidden="${this.hydrogenBackground_() !== 3}">
++        <textarea id="hydrogenBackgroundUrls" class="hydrogen-field"
++            data-pref="hydrogen.home.background_urls" rows="3"
++            placeholder="https://example.com/picture.jpg"
++            .value="${this.hydrogenHomeUrlsPref_?.value ?? ''}"
++            @change="${this.onHydrogenTextChange_}"></textarea>
++      </div>
++      <div class="cr-row first" ?hidden="${this.hydrogenBackground_() !== 4}">
++        <div class="flex cr-padded-text">
++          <div>Folder</div>
++          <div class="secondary" id="hydrogenFolder">
++            ${this.hydrogenHomeFolderPref_?.value ||
++              'None chosen yet. Hydrogen shows the JPEG, PNG, WebP, GIF, BMP and AVIF pictures in it.'}
++          </div>
++        </div>
++        <cr-button id="hydrogenChooseFolder"
++            @click="${this.onHydrogenChooseFolderClick_}">
++          Choose folder…
++        </cr-button>
++      </div>
++      <div class="cr-row">
++        <div class="flex cr-padded-text" aria-hidden="true">
++          Change the picture
++        </div>
++        <settings-dropdown-menu id="hydrogenBackgroundInterval"
++            label="Change the picture"
++            pref-key="hydrogen.home.background_interval"
++            .menuOptions="${this.hydrogenIntervalOptions_}">
++        </settings-dropdown-menu>
++      </div>
++    </div>
++    <div class="cr-row">
++      <div class="flex cr-padded-text">
++        <div>Daily answers from assistants</div>
++        <div class="secondary">
++          At each time, or when Hydrogen next runs, the question is asked in
++          a background tab and the answer shows as a card on the home screen.
++          Pick more than one assistant to compare their answers.
++        </div>
++      </div>
++    </div>
++    <div id="hydrogenQuestions" class="list-frame">
++      ${this.hydrogenQuestions_.map((question, index) => html`
++        <div class="hydrogen-question">
++          <div class="hydrogen-question-top">
++            <input type="time" class="hydrogen-field" required
++                aria-label="Time of question ${index + 1}"
++                .value="${question.time}" data-index="${index}"
++                @change="${this.onHydrogenQuestionTimeChange_}">
++            ${question.assistants.map((keyword, slot) => html`
++              <span class="hydrogen-pick">
++                <select class="md-select"
++                    aria-label="Assistant ${slot + 1} for question ${index + 1}"
++                    data-index="${index}" data-slot="${slot}"
++                    @change="${this.onHydrogenQuestionAssistantChange_}">
++                  ${this.hydrogenAiDefaultOptions_.map(option => html`
++                    <option value="${option.value}"
++                        ?selected="${option.value === keyword}">
++                      ${option.name}
++                    </option>
++                  `)}
++                </select>
++                ${question.assistants.length > 1 ? html`
++                  <cr-icon-button iron-icon="cr:close" title="Don't ask"
++                      aria-label="Don't ask this assistant"
++                      data-index="${index}" data-slot="${slot}"
++                      @click="${this.onHydrogenQuestionDropAssistantClick_}">
++                  </cr-icon-button>
++                ` : ''}
++              </span>
++            `)}
++            <cr-button class="hydrogen-add-assistant" data-index="${index}"
++                ?hidden="${question.assistants.length >=
++                           this.hydrogenAiDefaultOptions_.length}"
++                @click="${this.onHydrogenQuestionAddAssistantClick_}">
++              Add assistant
++            </cr-button>
++            <span class="flex"></span>
++            <cr-icon-button iron-icon="cr:delete" title="Remove"
++                aria-label="Remove question ${index + 1}" data-index="${index}"
++                @click="${this.onHydrogenQuestionRemoveClick_}">
++            </cr-icon-button>
++          </div>
++          <input class="hydrogen-field hydrogen-question-text" maxlength="500"
++              aria-label="Question ${index + 1}"
++              placeholder="What to ask, such as: summarise today's tech news"
++              .value="${question.question}" data-index="${index}"
++              @change="${this.onHydrogenQuestionTextChange_}">
++        </div>
++      `)}
++      <cr-button id="hydrogenQuestionAdd"
++          @click="${this.onHydrogenQuestionAddClick_}">
++        Add a question
++      </cr-button>
++    </div>
++</settings-section>
++<settings-section page-title="Tabs"
++    class="cr-centered-card-container">
++    <hydrogen-explainer kind="group" heading="Grouping"
++        text="Tabs of one site come together in a group named after it. Your own rules below come first.">
++    </hydrogen-explainer>
++    <settings-toggle-button id="hydrogenAutoGroup"
++        pref-key="hydrogen.tabs.auto_group"
++        label="Group tabs by site"
++        sub-label="Once three tabs are from one site. Tabs you move or group yourself stay where you put them.">
++    </settings-toggle-button>
++    <div class="cr-row">
++      <div class="flex cr-padded-text">
++        <div class="secondary">
++          One group per line: its name, a colon, then sites or title words,
++          separated by commas. The first line that matches a tab wins, even for
++          a single tab.
++        </div>
++        <cr-textarea id="hydrogenGroupRules" label="Your grouping rules"
++            placeholder="Work: github.com/chromium, jira.example.com, title:stand-up"
++            rows="4" autogrow @input="${this.onGroupRulesInput_}"
++            @focusout="${this.onGroupRulesFocusout_}">
++        </cr-textarea>
++        <div class="secondary" role="status">${this.groupRulesProblem_}</div>
++      </div>
++    </div>
++    <hydrogen-explainer class="hr" kind="close" heading="Closing unused tabs"
++        text="A tab you haven't looked at for the time you choose closes by itself. Essentials, pinned tabs and tabs playing sound stay.">
++    </hydrogen-explainer>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Close tabs that haven't been used for
++        <div class="secondary">
++          Pinned tabs and tabs in use stay. Reopen with Ctrl+Shift+T.
++        </div>
++      </div>
++      <settings-dropdown-menu id="hydrogenAutoClose"
++          label="Close tabs that haven't been used for"
++          pref-key="hydrogen.tabs.auto_close_hours"
++          .menuOptions="${this.autoCloseOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <hydrogen-explainer class="hr" kind="spaces" heading="Workspaces"
++        text="Separate sets of tabs, each with its own Essentials. Switch with the dots beside New tab; right-click a dot to rename it. Your sign-ins are the same in all of them.">
++    </hydrogen-explainer>
++    <div class="cr-row">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Unload a workspace you left after
++        <div class="secondary">
++          Until then its tabs wait frozen, so switching back is instant. Tabs
++          playing sound keep playing.
++        </div>
++      </div>
++      <settings-dropdown-menu id="hydrogenWorkspaceUnload"
++          label="Unload a workspace you left after"
++          pref-key="hydrogen.workspace.unload_minutes"
++          .menuOptions="${this.workspaceUnloadOptions_}">
++      </settings-dropdown-menu>
++    </div>
++</settings-section>
++<settings-section page-title="Security key"
++    class="cr-centered-card-container">
++    <hydrogen-explainer kind="key" heading="Codes from your key"
++        text="The one-time codes on a YubiKey or a compatible key, from the key button in the toolbar. Click one and it fills in.">
++    </hydrogen-explainer>
++    <settings-toggle-button id="hydrogenKeyAutoOpen"
++        pref-key="hydrogen.key.auto_open"
++        label="Open when a code field is clicked"
++        sub-label="Only while a key is plugged in. Close it and it waits a while before opening by itself again.">
++    </settings-toggle-button>
++</settings-section>
++<!--_html_template_end_-->`;
++  // clang-format on
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.ts
+@@ -0,0 +1,558 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++/**
++ * @fileoverview
++ * 'settings-hydrogen-page' holds what Hydrogen adds to the browser, one card
++ * each: colours that follow the page, the command bar, the New Tab page, tabs
++ * (grouping, closing and workspaces) and security key codes. Sync has a page
++ * of its own, 'settings-hydrogen-sync-page'.
++ */
++import 'chrome://resources/cr_elements/cr_button/cr_button.js';
++import 'chrome://resources/cr_elements/cr_icon_button/cr_icon_button.js';
++import 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
++import 'chrome://resources/cr_elements/icons.html.js';
++import '../appearance_page/hydrogen_explainer.js';
++import '../controls/settings_dropdown_menu.js';
++import '../controls/settings_slider.js';
++import '../controls/settings_toggle_button.js';
++import '../settings_page/settings_section.js';
++
++import {PrefService} from '/shared/settings/prefs2/pref_service.js';
++import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
++import type {CrTextareaElement} from 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
++import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import type {DropdownMenuOptionList} from '../controls/settings_dropdown_menu.js';
++import {getSearchManager} from '../search_settings.js';
++import type {SettingsPlugin} from '../settings_main/settings_plugin.js';
++
++import {getCss} from './hydrogen_page.css.js';
++import {getHtml} from './hydrogen_page.html.js';
++
++type PrefObject<T> = chrome.settingsPrivate.PrefObject<T>;
++
++// Hydrogen: the user's own background pictures, stored one per line.
++const HYDROGEN_MAX_PICTURES = 12;
++
++// A daily question, as Settings edits it. Stored as the lines
++// hydrogen::ParseSummaryLine() reads: "08:00 claude+gemini, question".
++interface HydrogenQuestion {
++  time: string;
++  assistants: string[];
++  question: string;
++}
++
++function parseHydrogenQuestions(text: string): HydrogenQuestion[] {
++  return text.split('\n').filter(line => line.trim()).map(line => {
++    const found = line.match(/^\s*(\d{1,2}):(\d{2})\s+([^,]+?)\s*,\s*(.*)$/);
++    if (!found) {
++      return {time: '08:00', assistants: ['claude'], question: line.trim()};
++    }
++    return {
++      time: `${found[1].padStart(2, '0')}:${found[2]}`,
++      assistants: found[3].toLowerCase().split('+').filter(Boolean),
++      question: found[4].trim(),
++    };
++  });
++}
++
++function writeHydrogenQuestions(questions: HydrogenQuestion[]): string {
++  return questions.filter(question => question.question.trim())
++      .map(question => `${question.time} ${question.assistants.join('+')}, ${
++               question.question.trim().replace(/\s*\n\s*/g, ' ')}`)
++      .join('\n');
++}
++
++/**
++ * Three leading colours of a picture, ordered from its top to its bottom, or
++ * null for a grey one. Pixels are sorted into twelve hues; the hues with the
++ * most colourful pixels win.
++ */
++async function hydrogenImageColors(file: File): Promise<string[]|null> {
++  const side = 48;
++  const bitmap = await createImageBitmap(
++      file, {resizeWidth: side, resizeHeight: side});
++  const context = new OffscreenCanvas(side, side).getContext('2d')!;
++  context.drawImage(bitmap, 0, 0);
++  const data = context.getImageData(0, 0, side, side).data;
++  const hues = Array.from(
++      {length: 12}, () => ({weight: 0, r: 0, g: 0, b: 0, y: 0}));
++  for (let i = 0; i < data.length; i += 4) {
++    const [r, g, b, a] = [data[i], data[i + 1], data[i + 2], data[i + 3]];
++    const max = Math.max(r, g, b);
++    const range = max - Math.min(r, g, b);
++    if (a < 128 || range < 24) {
++      continue;
++    }
++    const sector = max === r ? (g - b) / range :
++        max === g           ? 2 + (b - r) / range :
++                              4 + (r - g) / range;
++    const hue = hues[Math.floor((sector * 2 + 12) % 12)];
++    hue.weight += range;
++    hue.r += r * range;
++    hue.g += g * range;
++    hue.b += b * range;
++    hue.y += (i / 4 / side) * range;
++  }
++  const best = hues.filter(hue => hue.weight > 0)
++                   .sort((a, b) => b.weight - a.weight)
++                   .slice(0, 3);
++  if (!best.length) {
++    return null;
++  }
++  const picked = [0, 1, 2].map(index => best[index % best.length])
++                     .sort((a, b) => a.y / a.weight - b.y / b.weight);
++  const hex = (sum: number, weight: number) =>
++      Math.round(sum / weight).toString(16).padStart(2, '0');
++  return picked.map(
++      hue => '#' + hex(hue.r, hue.weight) + hex(hue.g, hue.weight) +
++          hex(hue.b, hue.weight));
++}
++
++const SettingsHydrogenPageElementBase = PrefServiceObserverMixinLit(CrLitElement);
++
++export class SettingsHydrogenPageElement extends
++    SettingsHydrogenPageElementBase implements SettingsPlugin {
++  static get is() {
++    return 'settings-hydrogen-page';
++  }
++
++  static override get styles() {
++    return getCss();
++  }
++
++  override render() {
++    return getHtml.bind(this)();
++  }
++
++  static override get properties() {
++    return {
++      hydrogenTintTicks_: {type: Array},
++      hydrogenAiDefaultOptions_: {type: Array},
++      hydrogenFontOptions_: {type: Array},
++      hydrogenClockOptions_: {type: Array},
++      hydrogenCtrlTOptions_: {type: Array},
++      hydrogenBackgroundOptions_: {type: Array},
++      hydrogenCardsOptions_: {type: Array},
++      hydrogenIntervalOptions_: {type: Array},
++      hydrogenHomeShortcutsPref_: {type: Object},
++      hydrogenHomeLayoutPref_: {type: Object},
++      hydrogenHomeImagePref_: {type: Object},
++      hydrogenHomeUrlsPref_: {type: Object},
++      hydrogenHomeFolderPref_: {type: Object},
++      hydrogenQuestions_: {type: Array},
++      hydrogenHomeMessagePref_: {type: Object},
++      hydrogenHomeWeatherPref_: {type: Object},
++      hydrogenHomePlacePref_: {type: Object},
++      hydrogenHomeBackgroundPref_: {type: Object},
++      hydrogenHomeSummariesPref_: {type: Object},
++      hydrogenPaletteOptions_: {type: Array},
++      hydrogenPalettePref_: {type: Object},
++      hydrogenTintPref_: {type: Object},
++      hydrogenColorsPref_: {type: Object},
++      hydrogenAiDestinationOptions_: {type: Array},
++      autoCloseOptions_: {type: Array},
++      workspaceUnloadOptions_: {type: Array},
++      groupRulesProblem_: {type: String},
++    };
++  }
++
++  protected accessor hydrogenAiDefaultOptions_: DropdownMenuOptionList = [
++    {value: 'claude', name: 'Claude'},
++    {value: 'chatgpt', name: 'ChatGPT'},
++    {value: 'gemini', name: 'Gemini'},
++    {value: 'perplexity', name: 'Perplexity'},
++    {value: 'copilot', name: 'Copilot'},
++    {value: 'grok', name: 'Grok'},
++    {value: 'mistral', name: 'Le Chat'},
++    {value: 'deepseek', name: 'DeepSeek'},
++  ];
++
++  protected accessor hydrogenFontOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'System'},
++    {value: 1, name: 'Serif'},
++    {value: 2, name: 'Monospace'},
++    {value: 3, name: 'Light'},
++  ];
++
++  protected accessor hydrogenClockOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'As the language writes it'},
++    {value: 1, name: '12 hours (AM/PM)'},
++    {value: 2, name: '24 hours'},
++  ];
++  // A boolean pref; the dropdown reads it as a string.
++  protected accessor hydrogenCtrlTOptions_: DropdownMenuOptionList = [
++    {value: 'false', name: 'The command bar'},
++    {value: 'true', name: 'The New Tab page'},
++  ];
++
++  protected accessor hydrogenBackgroundOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'Hydrogen colours'},
++    {value: 1, name: 'Plain'},
++    {value: 2, name: 'Your pictures'},
++    {value: 3, name: 'Pictures from the web'},
++    {value: 4, name: 'A folder of pictures'},
++  ];
++
++  protected accessor hydrogenCardsOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'Stacked'},
++    {value: 1, name: 'Side by side'},
++  ];
++
++  protected accessor hydrogenIntervalOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'With each new tab'},
++    {value: 10, name: 'Every 10 minutes'},
++    {value: 60, name: 'Every hour'},
++    {value: 1440, name: 'Every day'},
++  ];
++
++  protected accessor hydrogenHomeShortcutsPref_: PrefObject<boolean>|
++      undefined = undefined;
++  protected accessor hydrogenHomeLayoutPref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeImagePref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeUrlsPref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeFolderPref_: PrefObject<string>|undefined =
++      undefined;
++  protected readonly hydrogenMaxPictures_ = HYDROGEN_MAX_PICTURES;
++  // The questions as edited; the pref holds those with a question.
++  protected accessor hydrogenQuestions_: HydrogenQuestion[] = [];
++  private hydrogenQuestionsWritten_: string|null = null;
++
++  protected accessor hydrogenHomeMessagePref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeWeatherPref_: PrefObject<boolean>|undefined =
++      undefined;
++  protected accessor hydrogenHomePlacePref_: PrefObject<string>|undefined =
++      undefined;
++  protected accessor hydrogenHomeBackgroundPref_: PrefObject<number>|
++      undefined = undefined;
++  protected accessor hydrogenHomeSummariesPref_: PrefObject<string>|undefined =
++      undefined;
++
++  // 0 to 100, in steps of 10.
++  protected accessor hydrogenTintTicks_: number[] =
++      Array.from({length: 11}, (_, i) => i * 10);
++
++  protected accessor hydrogenPaletteOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'Hydrogen'},
++    {value: 1, name: 'Windows accent colour'},
++    {value: 2, name: 'Wallpaper'},
++    {value: 3, name: 'Your colours'},
++  ];
++
++  protected accessor hydrogenPalettePref_: PrefObject<number>|undefined =
++      undefined;
++  protected accessor hydrogenTintPref_: PrefObject<number>|undefined =
++      undefined;
++  protected accessor hydrogenColorsPref_: PrefObject<string>|undefined =
++      undefined;
++
++  protected accessor hydrogenAiDestinationOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'In a new tab'},
++    {value: 1, name: 'Beside the page'},
++  ];
++
++  protected accessor autoCloseOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'Never'},
++    {value: 12, name: '12 hours'},
++    {value: 24, name: '24 hours'},
++    {value: 168, name: '7 days'},
++  ];
++
++  protected accessor workspaceUnloadOptions_: DropdownMenuOptionList = [
++    {value: 0, name: 'Right away'},
++    {value: 5, name: '5 minutes'},
++    {value: 15, name: '15 minutes'},
++    {value: 60, name: '1 hour'},
++    {value: -1, name: 'Never'},
++  ];
++
++  // Lines of the grouping rules that make no rule, named so that none is
++  // ignored unnoticed.
++  protected accessor groupRulesProblem_: string = '';
++  private groupRulesEdited_: boolean = false;
++  private saveOnLeave_ = () => this.saveGroupRules_();
++
++  override connectedCallback() {
++    super.connectedCallback();
++
++    this.mirrorPrefs({
++      'hydrogen.theme.colors': 'hydrogenColorsPref_',
++      'hydrogen.theme.palette': 'hydrogenPalettePref_',
++      'hydrogen.theme.tint_amount': 'hydrogenTintPref_',
++      'hydrogen.home.message': 'hydrogenHomeMessagePref_',
++      'hydrogen.home.weather': 'hydrogenHomeWeatherPref_',
++      'hydrogen.home.weather_place': 'hydrogenHomePlacePref_',
++      'hydrogen.home.background': 'hydrogenHomeBackgroundPref_',
++      'hydrogen.home.summaries': 'hydrogenHomeSummariesPref_',
++      'hydrogen.home.shortcuts': 'hydrogenHomeShortcutsPref_',
++      'hydrogen.home.layout': 'hydrogenHomeLayoutPref_',
++      'hydrogen.home.background_image': 'hydrogenHomeImagePref_',
++      'hydrogen.home.background_urls': 'hydrogenHomeUrlsPref_',
++      'hydrogen.home.background_folder': 'hydrogenHomeFolderPref_',
++    });
++
++    window.addEventListener('pagehide', this.saveOnLeave_);
++    chrome.settingsPrivate.getPref('hydrogen.tabs.group_rules')
++        .then(async pref => {
++          await this.updateComplete;
++          if (!this.groupRulesEdited_) {
++            this.groupRulesField_().value = pref.value;
++            this.onGroupRulesInput_();
++            this.groupRulesEdited_ = false;
++          }
++        });
++  }
++
++  override disconnectedCallback() {
++    super.disconnectedCallback();
++    window.removeEventListener('pagehide', this.saveOnLeave_);
++    this.saveGroupRules_();
++  }
++
++  override willUpdate(changedProperties: PropertyValues<this>) {
++    super.willUpdate(changedProperties);
++
++    const changedPrivateProperties =
++        changedProperties as Map<PropertyKey, unknown>;
++
++    // The daily questions, unless the change is our own.
++    if (changedPrivateProperties.has('hydrogenHomeSummariesPref_')) {
++      const text = this.hydrogenHomeSummariesPref_?.value ?? '';
++      if (text !== this.hydrogenQuestionsWritten_) {
++        this.hydrogenQuestionsWritten_ = text;
++        this.hydrogenQuestions_ = parseHydrogenQuestions(text);
++      }
++    }
++  }
++
++  protected hydrogenColor_(index: number): string {
++    return this.hydrogenColorsPref_?.value.split(',')[index] || '#000000';
++  }
++
++  protected onHydrogenColorInput_(e: Event) {
++    const input = e.target as HTMLInputElement;
++    const colors = [0, 1, 2].map(index => this.hydrogenColor_(index));
++    colors[Number(input.dataset['index'])] = input.value;
++    // Saved while the colour is being picked, so the frame follows along.
++    PrefService.getInstance().setPrefValue(
++        'hydrogen.theme.colors', colors.join(','));
++  }
++
++  protected onHydrogenFromImageClick_() {
++    this.shadowRoot.querySelector<HTMLInputElement>('#hydrogenImage')!.click();
++  }
++
++  protected async onHydrogenImageChange_(e: Event) {
++    const input = e.target as HTMLInputElement;
++    const file = input.files?.[0];
++    // So that choosing the same file again counts as a change.
++    const done = () => input.value = '';
++    if (!file) {
++      return;
++    }
++    const colors = await hydrogenImageColors(file).catch(() => null);
++    done();
++    if (colors) {
++      PrefService.getInstance().setPrefValue(
++          'hydrogen.theme.colors', colors.join(','));
++    }
++  }
++
++  // Hydrogen: the home screen's text fields, saved as they are left.
++  protected onHydrogenTextChange_(e: Event) {
++    const field = e.target as HTMLInputElement | HTMLTextAreaElement;
++    PrefService.getInstance().setPrefValue(
++        field.dataset['pref']!, field.value.trim());
++  }
++
++  protected onHydrogenPictureClick_() {
++    this.shadowRoot.querySelector<HTMLInputElement>(
++        '#hydrogenHomePictureFile')!.click();
++  }
++
++  protected hydrogenBackground_(): number {
++    return this.hydrogenHomeBackgroundPref_?.value ?? 0;
++  }
++
++  protected hydrogenPictures_(): string[] {
++    return (this.hydrogenHomeImagePref_?.value || '')
++        .split('\n')
++        .filter(url => url.startsWith('data:image/'));
++  }
++
++  // Each stored scaled to at most 1920 pixels wide, as a JPEG data: URL.
++  protected async onHydrogenPictureChange_(e: Event) {
++    const input = e.target as HTMLInputElement;
++    const files = Array.from(input.files || []);
++    input.value = '';
++    const pictures = this.hydrogenPictures_();
++    for (const file of files) {
++      if (pictures.length >= HYDROGEN_MAX_PICTURES) {
++        break;
++      }
++      const bitmap = await createImageBitmap(file).catch(() => null);
++      if (!bitmap) {
++        continue;
++      }
++      const scale = Math.min(1, 1920 / bitmap.width);
++      const canvas = document.createElement('canvas');
++      canvas.width = Math.round(bitmap.width * scale);
++      canvas.height = Math.round(bitmap.height * scale);
++      canvas.getContext('2d')!.drawImage(bitmap, 0, 0, canvas.width,
++                                         canvas.height);
++      pictures.push(canvas.toDataURL('image/jpeg', 0.85));
++    }
++    PrefService.getInstance().setPrefValue(
++        'hydrogen.home.background_image', pictures.join('\n'));
++  }
++
++  protected onHydrogenPictureRemoveClick_(e: Event) {
++    const index = Number((e.currentTarget as HTMLElement).dataset['index']);
++    const pictures = this.hydrogenPictures_();
++    pictures.splice(index, 1);
++    PrefService.getInstance().setPrefValue(
++        'hydrogen.home.background_image', pictures.join('\n'));
++  }
++
++  // The browser asks for the folder and stores it.
++  protected onHydrogenChooseFolderClick_() {
++    chrome.send('hydrogenChooseBackgroundFolder');
++  }
++
++  protected onHydrogenLayoutResetClick_() {
++    PrefService.getInstance().setPrefValue('hydrogen.home.layout', '');
++  }
++
++  // Daily questions: edited here, written to the pref as lines.
++  private hydrogenSaveQuestions_(questions: HydrogenQuestion[]) {
++    this.hydrogenQuestions_ = questions;
++    this.hydrogenQuestionsWritten_ = writeHydrogenQuestions(questions);
++    PrefService.getInstance().setPrefValue(
++        'hydrogen.home.summaries', this.hydrogenQuestionsWritten_);
++  }
++
++  private hydrogenQuestionAt_(e: Event): [HydrogenQuestion[], number, number] {
++    const target = e.currentTarget as HTMLElement;
++    return [
++      this.hydrogenQuestions_.map(
++          question => ({...question, assistants: [...question.assistants]})),
++      Number(target.dataset['index']),
++      Number(target.dataset['slot'] ?? 0),
++    ];
++  }
++
++  protected onHydrogenQuestionTimeChange_(e: Event) {
++    const value = (e.currentTarget as HTMLInputElement).value;
++    const [questions, index] = this.hydrogenQuestionAt_(e);
++    if (/^\d{2}:\d{2}$/.test(value)) {
++      questions[index].time = value;
++    }
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected onHydrogenQuestionAssistantChange_(e: Event) {
++    const value = (e.currentTarget as HTMLSelectElement).value;
++    const [questions, index, slot] = this.hydrogenQuestionAt_(e);
++    questions[index].assistants[slot] = value;
++    questions[index].assistants = [...new Set(questions[index].assistants)];
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected onHydrogenQuestionAddAssistantClick_(e: Event) {
++    const [questions, index] = this.hydrogenQuestionAt_(e);
++    const chosen = questions[index].assistants;
++    const next = this.hydrogenAiDefaultOptions_.find(
++        option => !chosen.includes(option.value as string));
++    if (next) {
++      chosen.push(next.value as string);
++      this.hydrogenSaveQuestions_(questions);
++    }
++  }
++
++  protected onHydrogenQuestionDropAssistantClick_(e: Event) {
++    const [questions, index, slot] = this.hydrogenQuestionAt_(e);
++    questions[index].assistants.splice(slot, 1);
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected onHydrogenQuestionTextChange_(e: Event) {
++    const [questions, index] = this.hydrogenQuestionAt_(e);
++    questions[index].question = (e.currentTarget as HTMLInputElement).value;
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected onHydrogenQuestionRemoveClick_(e: Event) {
++    const [questions, index] = this.hydrogenQuestionAt_(e);
++    questions.splice(index, 1);
++    this.hydrogenSaveQuestions_(questions);
++  }
++
++  protected async onHydrogenQuestionAddClick_() {
++    const first =
++        PrefService.getInstance().getPref<string>('hydrogen.ai.default').value ||
++        'claude';
++    this.hydrogenQuestions_ = [
++      ...this.hydrogenQuestions_,
++      {time: '08:00', assistants: [first], question: ''},
++    ];
++    await this.updateComplete;
++    const fields = this.shadowRoot.querySelectorAll<HTMLInputElement>(
++        '.hydrogen-question-text');
++    fields[fields.length - 1]?.focus();
++  }
++
++  private groupRulesField_(): CrTextareaElement {
++    return this.shadowRoot.querySelector<CrTextareaElement>(
++        '#hydrogenGroupRules')!;
++  }
++
++  protected onGroupRulesInput_() {
++    this.groupRulesEdited_ = true;
++    const ignored =
++        (this.groupRulesField_().value || '')
++            .split('\n')
++            .map((line, index) => ({line: line.trim(), number: index + 1}))
++            .filter(
++                ({line}) => line && !/^[^:]*[^:\s][^:]*:.*[^\s,*]/.test(line))
++            .map(({number}) => number);
++    this.groupRulesProblem_ = ignored.length ?
++        `Not a rule yet: line ${ignored.join(', ')}. ` +
++            'A rule needs a name, a colon and a site or title.' :
++        '';
++  }
++
++  // Saved on leaving the field, so that half a rule doesn't group tabs.
++  protected onGroupRulesFocusout_() {
++    this.saveGroupRules_();
++  }
++
++  private saveGroupRules_() {
++    if (this.groupRulesEdited_) {
++      this.groupRulesEdited_ = false;
++      chrome.settingsPrivate.setPref(
++          'hydrogen.tabs.group_rules', this.groupRulesField_().value || '');
++    }
++  }
++
++  // SettingsPlugin implementation
++  async searchContents(query: string) {
++    const searchRequest = await getSearchManager().search(query, this);
++    return searchRequest.getSearchResult();
++  }
++}
++
++declare global {
++  interface HTMLElementTagNameMap {
++    'settings-hydrogen-page': SettingsHydrogenPageElement;
++  }
++}
++
++customElements.define(
++    SettingsHydrogenPageElement.is, SettingsHydrogenPageElement);
+--- /dev/null
++++ b/chrome/browser/resources/settings/hydrogen_page/sync_page.css
+@@ -0,0 +1,14 @@
++/* Copyright 2026 The Hydrogen Authors
++ * You can use, redistribute, and/or modify this source code under
++ * the terms of the GPL-3.0 license that can be found in the LICENSE file. */
++
++/* #css_wrapper_metadata_start
++ * #type=style-lit
++ * #import=chrome://resources/cr_elements/cr_shared_style_lit.css.js
++ * #import=../settings_shared_lit.css.js
++ * #include=cr-shared-style-lit settings-shared-lit
++ * #css_wrapper_metadata_end */
++
++settings-section + settings-section {
++  margin-top: var(--cr-section-vertical-margin, 24px);
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/hydrogen_page/sync_page.html.ts
+@@ -0,0 +1,34 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++import {html} from '//resources/lit/v3_0/lit.rollup.js';
++
++import type {SettingsHydrogenSyncPageElement} from './sync_page.js';
++
++export function getHtml(this: SettingsHydrogenSyncPageElement) {
++  // clang-format off
++  return html`<!--_html_template_start_-->
++<settings-section page-title="Sync" class="cr-centered-card-container">
++  <hydrogen-explainer kind="sync" heading="Your browser on all your computers"
++      text="Bookmarks, history and open tabs, through the cloud drive you already use. Encrypted here; the drive only stores what it can't read.">
++  </hydrogen-explainer>
++  <hydrogen-sync></hydrogen-sync>
++</settings-section>
++<settings-section page-title="What syncs" class="cr-centered-card-container">
++  <settings-toggle-button id="syncBookmarks" pref-key="hydrogen.sync.bookmarks"
++      label="Bookmarks"
++      sub-label="The bookmarks bar and other bookmarks. One deleted on a computer goes everywhere.">
++  </settings-toggle-button>
++  <settings-toggle-button class="hr" id="syncHistory"
++      pref-key="hydrogen.sync.history" label="History"
++      sub-label="Pages visited in the last 30 days">
++  </settings-toggle-button>
++  <settings-toggle-button class="hr" id="syncTabs" pref-key="hydrogen.sync.tabs"
++      label="Open tabs"
++      sub-label="Listed here under your other computers, and theirs under this one">
++  </settings-toggle-button>
++</settings-section>
++<!--_html_template_end_-->`;
++  // clang-format on
++}
+--- /dev/null
++++ b/chrome/browser/resources/settings/hydrogen_page/sync_page.ts
+@@ -0,0 +1,51 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++/**
++ * @fileoverview
++ * 'settings-hydrogen-sync-page' is Sync's own page: turning folder sync on
++ * through a cloud drive (hydrogen-sync), and what it syncs.
++ */
++import '../appearance_page/hydrogen_explainer.js';
++import '../appearance_page/hydrogen_sync.js';
++import '../controls/settings_toggle_button.js';
++import '../settings_page/settings_section.js';
++
++import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
++
++import {getSearchManager} from '../search_settings.js';
++import type {SettingsPlugin} from '../settings_main/settings_plugin.js';
++
++import {getCss} from './sync_page.css.js';
++import {getHtml} from './sync_page.html.js';
++
++export class SettingsHydrogenSyncPageElement extends CrLitElement implements
++    SettingsPlugin {
++  static get is() {
++    return 'settings-hydrogen-sync-page';
++  }
++
++  static override get styles() {
++    return getCss();
++  }
++
++  override render() {
++    return getHtml.bind(this)();
++  }
++
++  // SettingsPlugin implementation
++  async searchContents(query: string) {
++    const searchRequest = await getSearchManager().search(query, this);
++    return searchRequest.getSearchResult();
++  }
++}
++
++declare global {
++  interface HTMLElementTagNameMap {
++    'settings-hydrogen-sync-page': SettingsHydrogenSyncPageElement;
++  }
++}
++
++customElements.define(
++    SettingsHydrogenSyncPageElement.is, SettingsHydrogenSyncPageElement);
+--- a/chrome/browser/resources/settings/settings_main/settings_main.html
++++ b/chrome/browser/resources/settings/settings_main/settings_main.html
+@@ -65,6 +65,18 @@ ${this.showResetProfileBanner_ ? html`
+     </div>
+   ` : ''}
+ 
++  <div slot="view" id="hydrogen">
++    ${this.renderPlugin_(this.routes_.HYDROGEN) ? html`
++      <settings-hydrogen-page></settings-hydrogen-page>
++    ` : ''}
++  </div>
++
++  <div slot="view" id="hydrogenSync">
++    ${this.renderPlugin_(this.routes_.HYDROGEN_SYNC) ? html`
++      <settings-hydrogen-sync-page></settings-hydrogen-sync-page>
++    ` : ''}
++  </div>
++
+   <div slot="view" id="search">
+     ${this.renderPlugin_(this.routes_.SEARCH) ? html`
+       <settings-search-page-index ?in-search-mode="${this.inSearchMode_}">
+--- a/chrome/browser/resources/settings/settings_main/settings_main.ts
++++ b/chrome/browser/resources/settings/settings_main/settings_main.ts
+@@ -12,6 +12,8 @@ import 'chrome://resources/cr_elements/i
+ import '../about_page/about_page.js';
+ import '../ai_page/ai_page_index.js';
+ import '../appearance_page/appearance_page_index.js';
++import '../hydrogen_page/hydrogen_page.js';
++import '../hydrogen_page/sync_page.js';
+ import '../autofill_page/autofill_page_index.js';
+ import '../on_startup_page/on_startup_page.js';
+ import '../people_page/people_page_index.js';
+--- a/chrome/browser/resources/settings/settings_menu/settings_menu.html
++++ b/chrome/browser/resources/settings/settings_menu/settings_menu.html
+@@ -22,6 +22,18 @@
+           <span class="menu-label">$i18n{appearanceBehaviorPageTitle}</span>
+           <cr-ripple></cr-ripple>
+         </a>
++        <a role="menuitem" id="hydrogen" href="/hydrogen"
++            class="cr-nav-menu-item">
++          <cr-icon icon="settings20:button-magic"></cr-icon>
++          <span class="menu-label">Hydrogen</span>
++          <cr-ripple></cr-ripple>
++        </a>
++        <a role="menuitem" id="hydrogenSync" href="/sync"
++            class="cr-nav-menu-item">
++          <cr-icon icon="settings:cloud-filled"></cr-icon>
++          <span class="menu-label">Sync</span>
++          <cr-ripple></cr-ripple>
++        </a>
+         <a role="menuitem" id="privacy" href="/privacy"
+             ?hidden="${this.shouldHideMenuItem_(this.pageVisibility_?.privacy)}"
+             class="cr-nav-menu-item">
+--- a/chrome/browser/ui/webui/settings/hydrogen_sync_handler.cc
++++ b/chrome/browser/ui/webui/settings/hydrogen_sync_handler.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/thread_pool.h"
+ #include "chrome/browser/hydrogen/folder_sync.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -38,6 +39,14 @@ void HydrogenSyncHandler::RegisterMessag
+       base::BindRepeating(&HydrogenSyncHandler::HandleChooseFolder,
+                           base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
++      "hydrogenSyncGetDrives",
++      base::BindRepeating(&HydrogenSyncHandler::HandleGetDrives,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
++      "hydrogenSyncInspect",
++      base::BindRepeating(&HydrogenSyncHandler::HandleInspect,
++                          base::Unretained(this)));
++  web_ui()->RegisterMessageCallback(
+       "hydrogenSyncTurnOn",
+       base::BindRepeating(&HydrogenSyncHandler::HandleTurnOn,
+                           base::Unretained(this)));
+@@ -74,6 +83,17 @@ base::DictValue HydrogenSyncHandler::Get
+   state.Set("on", sync->IsOn());
+   state.Set("folder", sync->folder().AsUTF8Unsafe());
+   state.Set("method", sync->method());
++  base::ListValue syncs;
++  PrefService* const prefs = profile_->GetPrefs();
++  for (const auto& [pref, name] :
++       {std::pair{hydrogen::kSyncBookmarksPref, "bookmarks"},
++        std::pair{hydrogen::kSyncHistoryPref, "history"},
++        std::pair{hydrogen::kSyncTabsPref, "open tabs"}}) {
++    if (prefs->GetBoolean(pref)) {
++      syncs.Append(name);
++    }
++  }
++  state.Set("syncs", std::move(syncs));
+   state.Set("deviceName",
+             profile_->GetPrefs()->GetString(hydrogen::kSyncDeviceNamePref));
+   state.Set("busy", sync->busy());
+@@ -94,7 +114,8 @@ base::DictValue HydrogenSyncHandler::Get
+                        .Set("at", device.at.is_null()
+                                       ? 0.0
+                                       : device.at.InMillisecondsFSinceUnixEpoch())
+-                       .Set("tabs", std::move(tabs)));
++                       .Set("tabs", std::move(tabs))
++                       .Set("tabsShared", device.tabs_shared));
+   }
+   state.Set("devices", std::move(devices));
+   return state;
+@@ -133,27 +154,64 @@ void HydrogenSyncHandler::HandleChooseFo
+ void HydrogenSyncHandler::FileSelected(const ui::SelectedFileInfo& file,
+                                        int index) {
+   dialog_ = nullptr;
++  ResolveFolder(std::move(folder_callback_), file.path());
++  folder_callback_ = base::Value();
++}
++
++void HydrogenSyncHandler::HandleGetDrives(const base::ListValue& args) {
++  AllowJavascript();
++  base::ThreadPool::PostTaskAndReplyWithResult(
++      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++      base::BindOnce(&hydrogen::FolderSync::FindDrives),
++      base::BindOnce(
++          [](base::WeakPtr<HydrogenSyncHandler> handler, base::Value callback,
++             std::vector<hydrogen::FolderSync::Drive> drives) {
++            if (!handler || !handler->IsJavascriptAllowed()) {
++              return;
++            }
++            base::ListValue list;
++            for (const hydrogen::FolderSync::Drive& drive : drives) {
++              list.Append(base::DictValue()
++                              .Set("service", drive.service)
++                              .Set("name", drive.name)
++                              .Set("folder", drive.folder.AsUTF8Unsafe()));
++            }
++            handler->ResolveJavascriptCallback(callback, list);
++          },
++          weak_factory_.GetWeakPtr(), args[0].Clone()));
++}
++
++void HydrogenSyncHandler::HandleInspect(const base::ListValue& args) {
++  AllowJavascript();
++  const std::string* const folder =
++      args.size() == 2 ? args[1].GetIfString() : nullptr;
++  if (!folder) {
++    ResolveJavascriptCallback(args[0], base::Value());
++    return;
++  }
++  ResolveFolder(args[0].Clone(), base::FilePath::FromUTF8Unsafe(*folder));
++}
++
++void HydrogenSyncHandler::ResolveFolder(base::Value callback,
++                                        const base::FilePath& folder) {
+   hydrogen::FolderSync* const sync = hydrogen::FolderSync::Get(profile_);
+   if (!sync) {
+-    FileSelectionCanceled();
++    ResolveJavascriptCallback(callback, base::Value());
+     return;
+   }
+   sync->InspectFolder(
+-      file.path(),
++      folder,
+       base::BindOnce(
+-          [](base::WeakPtr<HydrogenSyncHandler> handler, base::FilePath folder,
+-             std::string method) {
+-            if (!handler || !handler->IsJavascriptAllowed()) {
+-              return;
++          [](base::WeakPtr<HydrogenSyncHandler> handler, base::Value callback,
++             base::FilePath folder, std::string method) {
++            if (handler && handler->IsJavascriptAllowed()) {
++              handler->ResolveJavascriptCallback(
++                  callback, base::DictValue()
++                                .Set("folder", folder.AsUTF8Unsafe())
++                                .Set("method", method));
+             }
+-            handler->ResolveJavascriptCallback(
+-                handler->folder_callback_,
+-                base::DictValue()
+-                    .Set("folder", folder.AsUTF8Unsafe())
+-                    .Set("method", method));
+-            handler->folder_callback_ = base::Value();
+           },
+-          weak_factory_.GetWeakPtr(), file.path()));
++          weak_factory_.GetWeakPtr(), std::move(callback), folder));
+ }
+ 
+ void HydrogenSyncHandler::FileSelectionCanceled() {
+--- a/chrome/browser/ui/webui/settings/hydrogen_sync_handler.h
++++ b/chrome/browser/ui/webui/settings/hydrogen_sync_handler.h
+@@ -8,6 +8,7 @@
+ #include <string>
+ 
+ #include "base/callback_list.h"
++#include "base/files/file_path.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/values.h"
+@@ -36,6 +37,8 @@ class HydrogenSyncHandler : public Setti
+  private:
+   void HandleGetState(const base::ListValue& args);
+   void HandleChooseFolder(const base::ListValue& args);
++  void HandleGetDrives(const base::ListValue& args);
++  void HandleInspect(const base::ListValue& args);
+   void HandleTurnOn(const base::ListValue& args);
+   void HandleTurnOff(const base::ListValue& args);
+   void HandleSyncNow(const base::ListValue& args);
+@@ -45,6 +48,8 @@ class HydrogenSyncHandler : public Setti
+   void FileSelectionCanceled() override;
+ 
+   base::DictValue GetState() const;
++  // Resolves `callback` with the folder and how it is locked, if it is.
++  void ResolveFolder(base::Value callback, const base::FilePath& folder);
+   void SendState();
+ 
+   raw_ptr<Profile> profile_;
