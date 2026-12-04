@@ -1,0 +1,2608 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -208,21 +208,26 @@ source_set("key_panel") {
+     ":prefs",
+     "//base",
+     "//base:i18n",
++    "//cc/paint",
+     "//chrome/app/vector_icons",
+     "//chrome/browser/profiles:profile",
+     "//chrome/browser/ui/browser_window",
+     "//chrome/browser/ui/side_panel",
+     "//chrome/browser/ui/side_panel:side_panel_views_dependent",
+     "//chrome/browser/ui/tabs:tab_strip",
+-    "//chrome/browser/ui/views/controls",
+     "//components/prefs",
++    "//components/vector_icons",
+     "//content/public/browser",
+     "//content/public/common",
+     "//crypto",
+     "//third_party/boringssl",
+     "//ui/base",
+     "//ui/color",
++    "//ui/compositor",
++    "//ui/events",
+     "//ui/gfx",
++    "//ui/gfx/geometry:geometry_skia",
++    "//ui/native_theme",
+     "//ui/views",
+   ]
+ }
+--- a/chrome/browser/hydrogen/color_math_test.cc
++++ b/chrome/browser/hydrogen/color_math_test.cc
+@@ -208,6 +208,36 @@ int main() {
+   CHECK_TRUE(!IsSignInHost("okta.com.evil.test"));
+   CHECK_TRUE(!IsSignInHost("mail.google.com"));
+ 
++  // OATH protocol and site matching.
++  {
++    using namespace hydrogen::oath;
++    CHECK_TRUE(FormatCode({6, 0x00, 0x0E, 0x28, 0x3E}) == "927806");
++    CHECK_TRUE(FormatCode({5, 0x00, 0x00, 0x30, 0x39}) == "12345");
++    CHECK_TRUE(FormatCode({8, 0x05, 0xF5, 0xE0, 0xFF}) == "99999999");
++    CHECK_TRUE(FormatCode({4, 0x00, 0x00, 0x00, 0x01}).empty());
++    CHECK_TRUE(!ParseTlvs({0x71, 0x80, 0x01}));
++    const Name n1 = ParseName("60/GitHub:octocat", true);
++    CHECK_TRUE(n1.period == 60 && n1.issuer == "GitHub" &&
++               n1.account == "octocat");
++    const Name n2 = ParseName("Vercel:nils@example.com", true);
++    CHECK_TRUE(n2.period == 30 && n2.issuer == "Vercel" &&
++               n2.account == "nils@example.com");
++    const Name n3 = ParseName("solo-account", true);
++    CHECK_TRUE(n3.issuer.empty() && n3.account == "solo-account");
++
++    CHECK_TRUE(MatchesHost("GitHub", "octocat", "github.com"));
++    CHECK_TRUE(MatchesHost("GitHub", "octocat", "gist.github.com"));
++    CHECK_TRUE(MatchesHost("Microsoft", "me@x.com", "login.microsoftonline.com"));
++    CHECK_TRUE(MatchesHost("Proton Mail", "me@proton.me", "account.proton.me"));
++    CHECK_TRUE(MatchesHost("Vercel", "me@x.com", "www.vercel.com"));
++    CHECK_TRUE(MatchesHost("Google", "me@gmail.com", "accounts.google.co.uk"));
++    CHECK_TRUE(MatchesHost("", "example.com", "example.com"));
++    CHECK_TRUE(!MatchesHost("GitHub", "octocat", "gitlab.com"));
++    CHECK_TRUE(!MatchesHost("GitHub", "octocat", "accounts.google.com"));
++    CHECK_TRUE(!MatchesHost("AWS", "admin", "example.com"));
++    CHECK_TRUE(!MatchesHost("", "", "github.com"));
++  }
++
+   std::printf(failures ? "%d checks failed\n" : "color_math: all checks pass\n",
+               failures);
+   return failures ? 1 : 0;
+--- a/chrome/browser/hydrogen/key_panel.cc
++++ b/chrome/browser/hydrogen/key_panel.cc
+@@ -4,9 +4,14 @@
+ 
+ #include "chrome/browser/hydrogen/key_panel.h"
+ 
++#include <algorithm>
++#include <cmath>
++#include <limits>
+ #include <map>
+ #include <memory>
++#include <optional>
+ #include <string>
++#include <string_view>
+ #include <utility>
+ #include <vector>
+ 
+@@ -14,12 +19,17 @@
+ #include "base/i18n/case_conversion.h"
+ #include "base/json/json_writer.h"
+ #include "base/no_destructor.h"
++#include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "base/timer/timer.h"
+ #include "base/values.h"
++#include "cc/paint/paint_flags.h"
++#include "cc/paint/paint_shader.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/hydrogen/oath.h"
+ #include "chrome/browser/hydrogen/oath_key.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -29,38 +39,93 @@
+ #include "chrome/browser/ui/side_panel/side_panel_registry.h"
+ #include "chrome/browser/ui/side_panel/side_panel_ui.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+-#include "chrome/browser/ui/views/controls/hover_button.h"
++#include "chrome/common/chrome_isolated_world_ids.h"
+ #include "components/prefs/pref_service.h"
++#include "components/vector_icons/vector_icons.h"
+ #include "content/public/browser/focused_node_details.h"
++#include "content/public/browser/page.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/web_contents.h"
+-#include "chrome/common/chrome_isolated_world_ids.h"
++#include "third_party/skia/include/core/SkTileMode.h"
++#include "ui/accessibility/ax_enums.mojom.h"
+ #include "ui/base/clipboard/scoped_clipboard_writer.h"
+ #include "ui/base/metadata/metadata_header_macros.h"
+ #include "ui/base/metadata/metadata_impl_macros.h"
++#include "ui/base/models/image_model.h"
+ #include "ui/color/color_id.h"
++#include "ui/color/color_provider.h"
++#include "ui/compositor/layer.h"
++#include "ui/compositor/layer_animator.h"
++#include "ui/events/event.h"
++#include "ui/events/event_constants.h"
++#include "ui/events/keycodes/keyboard_codes.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/canvas.h"
++#include "ui/gfx/color_utils.h"
+ #include "ui/gfx/font_list.h"
++#include "ui/gfx/geometry/insets.h"
++#include "ui/gfx/geometry/rect_f.h"
++#include "ui/gfx/geometry/rounded_corners_f.h"
++#include "ui/gfx/geometry/skia_conversions.h"
++#include "ui/gfx/geometry/transform_util.h"
++#include "ui/native_theme/native_theme.h"
+ #include "ui/views/accessibility/view_accessibility.h"
++#include "ui/views/animation/animation_builder.h"
+ #include "ui/views/background.h"
+-#include "ui/views/controls/button/md_text_button.h"
++#include "ui/views/border.h"
++#include "ui/views/controls/button/button.h"
++#include "ui/views/controls/focus_ring.h"
++#include "ui/views/controls/image_view.h"
+ #include "ui/views/controls/label.h"
+-#include "ui/views/controls/progress_bar.h"
+ #include "ui/views/controls/scroll_view.h"
++#include "ui/views/controls/scrollbar/overlay_scroll_bar.h"
+ #include "ui/views/controls/textfield/textfield.h"
+ #include "ui/views/controls/textfield/textfield_controller.h"
+ #include "ui/views/layout/box_layout.h"
+ #include "ui/views/layout/box_layout_view.h"
++#include "ui/views/layout/fill_layout.h"
++#include "ui/views/layout/flex_layout.h"
++#include "ui/views/layout/flex_layout_types.h"
+ #include "ui/views/view.h"
++#include "ui/views/view_class_properties.h"
++#include "url/gurl.h"
+ 
+ namespace hydrogen {
+ 
+ namespace {
+ 
+-// Is the focused field one for a one-time code? Run in the page's focused
+-// frame. "PIN" fields count: sites ask for authenticator codes under that
+-// name too.
++// Subzero Cherenkov design tokens, matching frame_surface.cc and settings.html.
++constexpr SkColor kDarkSurface = SkColorSetRGB(0x10, 0x13, 0x1C);
++constexpr SkColor kLightSurface = SkColorSetRGB(0xF1, 0xF5, 0xF9);
++constexpr SkColor kArcCyan = SkColorSetRGB(0x06, 0xB6, 0xD4);
++constexpr SkColor kAbyssalNavy = SkColorSetRGB(0x1E, 0x3A, 0x8A);
++constexpr SkColor kGlacialIce = SkColorSetRGB(0xE0, 0xF2, 0xFE);
++constexpr SkColor kDarkPrimaryText = SkColorSetRGB(0xF8, 0xFA, 0xFC);
++constexpr SkColor kDarkSecondaryText = SkColorSetRGB(0x94, 0xA3, 0xB8);
++constexpr SkColor kLightPrimaryText = SkColorSetRGB(0x0F, 0x17, 0x2A);
++constexpr SkColor kLightSecondaryText = SkColorSetRGB(0x47, 0x55, 0x69);
++constexpr SkColor kDarkWarning = SkColorSetRGB(0xF5, 0x9E, 0x0B);
++constexpr SkColor kLightWarning = SkColorSetRGB(0xD9, 0x77, 0x06);
++constexpr SkColor kDarkError = SkColorSetRGB(0xF8, 0x71, 0x71);
++constexpr SkColor kLightError = SkColorSetRGB(0xDC, 0x26, 0x26);
++constexpr SkColor kDarkElevated = SkColorSetRGB(0xB8, 0xC4, 0xE0);
++constexpr SkColor kLightElevated = SkColorSetRGB(0x1E, 0x2A, 0x4A);
++
++constexpr int kCardRadius = 14;
++constexpr int kFieldRadius = 10;
++constexpr int kMonogramSize = 34;
++constexpr int kMonogramRadius = 10;
++constexpr int kCardHeight = 60;
++constexpr size_t kFilterThreshold = 4;
++constexpr double kWarningSeconds = 5.0;
++
++// Is the focused field one for a one-time code? Walks open shadow roots too.
+ constexpr char kCodeFieldScript[] = R"JS((() => {
+-  const e = document.activeElement;
++  let e = document.activeElement;
++  while (e && e.shadowRoot && e.shadowRoot.activeElement) {
++    e = e.shadowRoot.activeElement;
++  }
+   if (!(e instanceof HTMLInputElement) || e.disabled || e.readOnly) {
+     return false;
+   }
+@@ -83,24 +148,29 @@ constexpr char kCodeFieldScript[] = R"JS
+                      (e.maxLength >= 6 && e.maxLength <= 8));
+ })())JS";
+ 
+-// Fills a code into the focused field, or into a row of one-character fields
+-// starting there, as a person typing would: the value through the element's
+-// own setter, then input and change events, which frameworks listen for.
++// Fills a code into the focused field (including inside Shadow DOM), or into a
++// row of one-character fields starting there, dispatching input/change events.
+ constexpr char kFillScript[] = R"JS(((code) => {
+-  const e = document.activeElement;
+-  if (!(e instanceof HTMLInputElement)) {
++  let e = document.activeElement;
++  while (e && e.shadowRoot && e.shadowRoot.activeElement) {
++    e = e.shadowRoot.activeElement;
++  }
++  if (!(e instanceof HTMLInputElement) || e.disabled || e.readOnly) {
+     return false;
+   }
+   const set = (input, value) => {
+     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')
+         .set.call(input, value);
+-    input.dispatchEvent(new Event('input', {bubbles: true}));
+-    input.dispatchEvent(new Event('change', {bubbles: true}));
++    input.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
++    input.dispatchEvent(new Event('change', {bubbles: true, composed: true}));
+   };
+   if (e.maxLength === 1) {
+-    const scope = e.form || e.closest('div, fieldset, section') || document;
++    const root = e.getRootNode();
++    const scope = e.form || e.closest('div, fieldset, section') ||
++        (root && root.querySelectorAll ? root : document);
+     const boxes = [...scope.querySelectorAll('input')].filter(
+-        i => i.maxLength === 1 && !i.disabled && i.type !== 'hidden');
++        i => i.maxLength === 1 && !i.disabled && !i.readOnly &&
++             i.type !== 'hidden');
+     const start = boxes.indexOf(e);
+     if (start >= 0 && boxes.length - start >= code.length) {
+       [...code].forEach((digit, i) => set(boxes[start + i], digit));
+@@ -112,6 +182,57 @@ constexpr char kFillScript[] = R"JS(((co
+   return true;
+ }))JS";
+ 
++bool Moves() {
++  return gfx::Animation::ShouldRenderRichAnimation() &&
++         !gfx::Animation::PrefersReducedMotion();
++}
++
++bool HighContrast() {
++  return ui::NativeTheme::GetInstanceForNativeUi()->forced_colors() !=
++         ui::ColorProviderKey::ForcedColors::kNone;
++}
++
++bool IsDarkTheme(const views::View& view) {
++  const ui::ColorProvider* const cp = view.GetColorProvider();
++  return cp ? color_utils::IsDark(cp->GetColor(ui::kColorFrameActive)) : true;
++}
++
++SkColor AccentColor(const views::View& view) {
++  if (HighContrast()) {
++    return view.GetColorProvider()->GetColor(ui::kColorSysPrimary);
++  }
++  return IsDarkTheme(view) ? kArcCyan : kAbyssalNavy;
++}
++
++SkColor PrimaryTextColor(const views::View& view) {
++  if (HighContrast()) {
++    return view.GetColorProvider()->GetColor(ui::kColorLabelForeground);
++  }
++  return IsDarkTheme(view) ? kDarkPrimaryText : kLightPrimaryText;
++}
++
++SkColor SecondaryTextColor(const views::View& view) {
++  if (HighContrast()) {
++    return view.GetColorProvider()->GetColor(
++        ui::kColorLabelForegroundSecondary);
++  }
++  return IsDarkTheme(view) ? kDarkSecondaryText : kLightSecondaryText;
++}
++
++SkColor WarningColor(const views::View& view) {
++  if (HighContrast()) {
++    return view.GetColorProvider()->GetColor(ui::kColorLabelForeground);
++  }
++  return IsDarkTheme(view) ? kDarkWarning : kLightWarning;
++}
++
++SkColor ErrorColor(const views::View& view) {
++  if (HighContrast()) {
++    return view.GetColorProvider()->GetColor(ui::kColorAlertHighSeverity);
++  }
++  return IsDarkTheme(view) ? kDarkError : kLightError;
++}
++
+ // Smart card calls block; one at a time, off the UI thread.
+ scoped_refptr<base::SequencedTaskRunner> KeyTaskRunner() {
+   static base::NoDestructor<scoped_refptr<base::SequencedTaskRunner>> runner(
+@@ -120,11 +241,10 @@ scoped_refptr<base::SequencedTaskRunner>
+   return *runner;
+ }
+ 
+-// The keys that unlock keys with a password, by the key's id, for as long as
+-// the browser runs. Never written to disk.
+-std::map<std::vector<uint8_t>, std::vector<uint8_t>>& AccessKeys() {
+-  static base::NoDestructor<std::map<std::vector<uint8_t>, std::vector<uint8_t>>>
+-      keys;
++// The keys that unlock password-protected security keys, keyed by the key's id,
++// kept in memory for the lifetime of the browser process. Never written to disk.
++OathAccessKeyMap& AccessKeys() {
++  static base::NoDestructor<OathAccessKeyMap> keys;
+   return *keys;
+ }
+ 
+@@ -133,135 +253,1184 @@ std::vector<uint8_t> AccessKeyFor(const
+   return it == AccessKeys().end() ? std::vector<uint8_t>() : it->second;
+ }
+ 
++double NowSecondsDouble() {
++  return (base::Time::Now() - base::Time::UnixEpoch()).InSecondsF();
++}
++
+ int64_t NowSeconds() {
+   return (base::Time::Now() - base::Time::UnixEpoch()).InSeconds();
+ }
+ 
+-// "123456" as "123 456", easier to read and copy by eye.
++// "123456" as "123 456", easier to scan at a glance.
+ std::u16string Grouped(const std::string& code) {
+   std::u16string text = base::UTF8ToUTF16(code);
+   if (text.size() == 6 || text.size() == 8) {
+-    text.insert(text.size() / 2, u" ");
++    text.insert(text.size() / 2, u"\u2009");
+   }
+   return text;
+ }
+ 
+-// A short name for the reader: "Yubico YubiKey OTP+FIDO+CCID 0" is
+-// "YubiKey".
++// A short, calm name for the reader: "Yubico YubiKey OTP+FIDO+CCID 0" -> "YubiKey".
+ std::u16string KeyName(const std::string& reader) {
+   if (reader.find("YubiKey") != std::string::npos) {
+     return u"YubiKey";
+   }
+   std::string name = reader;
+   if (name.size() > 2 && name[name.size() - 2] == ' ' &&
+-      isdigit(name.back())) {
++      isdigit(static_cast<unsigned char>(name.back()))) {
+     name.resize(name.size() - 2);
+   }
+-  return base::UTF8ToUTF16(name);
++  return name.empty() ? u"Security key" : base::UTF8ToUTF16(name);
+ }
+ 
+-// A round badge with the issuer's first letter.
+-std::unique_ptr<views::View> Monogram(const std::string& issuer) {
+-  const std::u16string name = base::UTF8ToUTF16(issuer);
+-  auto label = std::make_unique<views::Label>(
+-      name.empty() ? u"#" : base::i18n::ToUpper(name.substr(0, 1)));
+-  label->SetFontList(gfx::FontList().DeriveWithSizeDelta(1).DeriveWithWeight(
+-      gfx::Font::Weight::SEMIBOLD));
+-  label->SetEnabledColor(SK_ColorWHITE);
+-  // Subzero Cherenkov: navy, cyan, a deep teal and a slate.
+-  constexpr SkColor kColors[] = {SkColorSetRGB(0x1E, 0x3A, 0x8A),
+-                                 SkColorSetRGB(0x06, 0x86, 0xA4),
+-                                 SkColorSetRGB(0x0F, 0x5E, 0x6E),
+-                                 SkColorSetRGB(0x47, 0x55, 0x69)};
+-  size_t hash = 0;
+-  for (char c : issuer) {
+-    hash = hash * 31 + static_cast<unsigned char>(c);
+-  }
+-  label->SetBackground(views::CreateRoundedRectBackground(
+-      kColors[hash % std::size(kColors)], 14));
+-  label->SetPreferredSize(gfx::Size(28, 28));
+-  label->SetHorizontalAlignment(gfx::ALIGN_CENTER);
+-  return label;
++void PaintAmbientWash(gfx::Canvas* canvas,
++                      const gfx::Rect& bounds,
++                      const gfx::PointF& center,
++                      float radius,
++                      SkColor color,
++                      float alpha) {
++  const SkColor4f colors[] = {
++      SkColor4f::FromColor(
++          SkColorSetA(color, static_cast<SkAlpha>(std::round(alpha * 255.0f)))),
++      SkColor4f::FromColor(SkColorSetA(color, 0))};
++  cc::PaintFlags flags;
++  flags.setShader(cc::PaintShader::MakeRadialGradient(
++      SkPoint::Make(center.x(), center.y()), radius, colors, nullptr, 2,
++      SkTileMode::kClamp));
++  canvas->DrawRect(bounds, flags);
+ }
+ 
++// A subtle live status indicator dot beside the key name.
++class StatusDot : public views::View {
++  METADATA_HEADER(StatusDot, views::View)
++
++ public:
++  enum class State { kConnected, kLocked, kDisconnected, kError };
++
++  StatusDot() { SetPreferredSize(gfx::Size(10, 10)); }
++
++  void SetState(State state) {
++    if (state_ == state) {
++      return;
++    }
++    state_ = state;
++    SchedulePaint();
++  }
++
++ private:
++  void OnPaint(gfx::Canvas* canvas) override {
++    if (!GetColorProvider()) {
++      return;
++    }
++    SkColor color = SecondaryTextColor(*this);
++    bool glow = false;
++    switch (state_) {
++      case State::kConnected:
++        color = AccentColor(*this);
++        glow = !HighContrast();
++        break;
++      case State::kLocked:
++        color = WarningColor(*this);
++        glow = !HighContrast();
++        break;
++      case State::kError:
++        color = ErrorColor(*this);
++        break;
++      case State::kDisconnected:
++        color = SkColorSetA(SecondaryTextColor(*this), 0x80);
++        break;
++    }
++    const gfx::PointF center(width() / 2.0f, height() / 2.0f);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    if (glow) {
++      flags.setColor(SkColorSetA(color, 0x40));
++      canvas->DrawCircle(center, 5.0f, flags);
++    }
++    flags.setColor(color);
++    canvas->DrawCircle(center, 3.0f, flags);
++  }
++
++  State state_ = State::kDisconnected;
++};
++
++BEGIN_METADATA(StatusDot)
++END_METADATA
++
++// Smooth pill progress bar in Hydrogen's accent color (shifting calmly to amber
++// in the final 5 seconds before TOTP rollover).
++class CountdownBar : public views::View {
++  METADATA_HEADER(CountdownBar, views::View)
++
++ public:
++  CountdownBar() {
++    SetPreferredSize(gfx::Size(0, 3));
++    GetViewAccessibility().SetRole(ax::mojom::Role::kProgressIndicator);
++    GetViewAccessibility().SetName(u"Time until codes refresh");
++  }
++
++  void SetRemaining(double seconds, double period) {
++    fraction_ = std::clamp(seconds / std::max(1.0, period), 0.0, 1.0);
++    warning_ = seconds <= kWarningSeconds;
++    SchedulePaint();
++  }
++
++ private:
++  void OnPaint(gfx::Canvas* canvas) override {
++    if (!GetColorProvider() || width() <= 0 || height() <= 0) {
++      return;
++    }
++    const float radius = height() / 2.0f;
++    const gfx::RectF track(GetLocalBounds());
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    if (HighContrast()) {
++      flags.setColor(GetColorProvider()->GetColor(ui::kColorSeparator));
++    } else {
++      flags.setColor(IsDarkTheme(*this) ? SkColorSetA(SK_ColorWHITE, 0x1A)
++                                        : SkColorSetA(kLightPrimaryText, 0x16));
++    }
++    canvas->DrawRoundRect(track, radius, flags);
++
++    const float fill_width = static_cast<float>(width() * fraction_);
++    if (fill_width >= 1.0f) {
++      flags.setColor(warning_ ? WarningColor(*this) : AccentColor(*this));
++      canvas->DrawRoundRect(
++          gfx::RectF(0.0f, 0.0f, fill_width, static_cast<float>(height())),
++          radius, flags);
++    }
++  }
++
++  double fraction_ = 1.0;
++  bool warning_ = false;
++};
++
++BEGIN_METADATA(CountdownBar)
++END_METADATA
++
++// Rounded squircle monogram badge with subtle top-to-bottom depth.
++class MonogramBadge : public views::View {
++  METADATA_HEADER(MonogramBadge, views::View)
++
++ public:
++  explicit MonogramBadge(const std::string& title) {
++    SetCanProcessEventsWithinSubtree(false);
++    SetPreferredSize(gfx::Size(kMonogramSize, kMonogramSize));
++
++    const std::u16string wide = base::UTF8ToUTF16(title);
++    letter_ = wide.empty() ? u"#" : base::i18n::ToUpper(wide.substr(0, 1));
++
++    // Subzero Cherenkov palette pairs (top -> bottom) for subtle depth.
++    constexpr std::pair<SkColor, SkColor> kPalettes[] = {
++        {SkColorSetRGB(0x25, 0x4B, 0xA8), SkColorSetRGB(0x16, 0x2D, 0x6E)},
++        {SkColorSetRGB(0x08, 0x9C, 0xB8), SkColorSetRGB(0x05, 0x6F, 0x87)},
++        {SkColorSetRGB(0x13, 0x76, 0x88), SkColorSetRGB(0x0C, 0x4D, 0x5B)},
++        {SkColorSetRGB(0x4F, 0x63, 0x82), SkColorSetRGB(0x33, 0x41, 0x55)},
++        {SkColorSetRGB(0x34, 0x5C, 0x9E), SkColorSetRGB(0x1E, 0x3A, 0x6E)},
++    };
++    size_t hash = 0;
++    for (unsigned char c : title) {
++      hash = hash * 31 + c;
++    }
++    palette_ = kPalettes[hash % std::size(kPalettes)];
++
++    SetLayoutManager(std::make_unique<views::FillLayout>());
++    auto* const label = AddChildView(std::make_unique<views::Label>(letter_));
++    label->SetFontList(gfx::FontList().DeriveWithSizeDelta(2).DeriveWithWeight(
++        gfx::Font::Weight::SEMIBOLD));
++    label->SetEnabledColor(SK_ColorWHITE);
++    label->SetSubpixelRenderingEnabled(false);
++    label->SetAutoColorReadabilityEnabled(false);
++    label->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++  }
++
++ private:
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const gfx::RectF rect(GetLocalBounds());
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    if (HighContrast()) {
++      flags.setColor(GetColorProvider()->GetColor(ui::kColorSysPrimary));
++    } else {
++      const SkPoint points[2] = {SkPoint::Make(0, 0),
++                                 SkPoint::Make(0, rect.height())};
++      const SkColor4f colors[2] = {SkColor4f::FromColor(palette_.first),
++                                   SkColor4f::FromColor(palette_.second)};
++      flags.setShader(cc::PaintShader::MakeLinearGradient(
++          points, colors, nullptr, 2, SkTileMode::kClamp));
++    }
++    canvas->DrawRoundRect(rect, kMonogramRadius, flags);
++
++    if (!HighContrast()) {
++      // Subtle top catch-light edge.
++      cc::PaintFlags stroke;
++      stroke.setAntiAlias(true);
++      stroke.setStyle(cc::PaintFlags::kStroke_Style);
++      stroke.setStrokeWidth(1.0f);
++      stroke.setColor(SkColorSetA(SK_ColorWHITE, 0x26));
++      gfx::RectF inset = rect;
++      inset.Inset(0.5f);
++      canvas->DrawRoundRect(inset, kMonogramRadius - 0.5f, stroke);
++    }
++  }
++
++  std::u16string letter_;
++  std::pair<SkColor, SkColor> palette_;
++};
++
++BEGIN_METADATA(MonogramBadge)
++END_METADATA
++
++// Calm icon medallion for disconnected, empty, locked, and error states.
++class KeyMedallion : public views::View {
++  METADATA_HEADER(KeyMedallion, views::View)
++
++ public:
++  explicit KeyMedallion(bool error = false) : error_(error) {
++    SetPreferredSize(gfx::Size(52, 52));
++    SetLayoutManager(std::make_unique<views::FillLayout>());
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    icon_->SetImageSize(gfx::Size(24, 24));
++  }
++
++  void SetError(bool error) {
++    if (error_ == error) {
++      return;
++    }
++    error_ = error;
++    UpdateIcon();
++    SchedulePaint();
++  }
++
++ private:
++  void OnThemeChanged() override {
++    views::View::OnThemeChanged();
++    UpdateIcon();
++    SchedulePaint();
++  }
++
++  void UpdateIcon() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const SkColor tint = error_ ? ErrorColor(*this) : AccentColor(*this);
++    icon_->SetImage(ui::ImageModel::FromVectorIcon(kKeyOldIcon, tint, 24));
++  }
++
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const gfx::RectF rect(GetLocalBounds());
++    const SkColor base = error_ ? ErrorColor(*this) : AccentColor(*this);
++    cc::PaintFlags fill;
++    fill.setAntiAlias(true);
++    if (HighContrast()) {
++      fill.setColor(GetColorProvider()->GetColor(ui::kColorDialogBackground));
++    } else {
++      fill.setColor(SkColorSetA(base, IsDarkTheme(*this) ? 0x22 : 0x16));
++    }
++    canvas->DrawRoundRect(rect, 16.0f, fill);
++
++    cc::PaintFlags stroke;
++    stroke.setAntiAlias(true);
++    stroke.setStyle(cc::PaintFlags::kStroke_Style);
++    stroke.setStrokeWidth(1.0f);
++    stroke.setColor(HighContrast()
++                        ? GetColorProvider()->GetColor(ui::kColorSeparator)
++                        : SkColorSetA(base, IsDarkTheme(*this) ? 0x44 : 0x30));
++    gfx::RectF inset = rect;
++    inset.Inset(0.5f);
++    canvas->DrawRoundRect(inset, 15.5f, stroke);
++  }
++
++  raw_ptr<views::ImageView> icon_ = nullptr;
++  bool error_ = false;
++};
++
++BEGIN_METADATA(KeyMedallion)
++END_METADATA
++
++// A borderless textfield that notifies its container on focus changes so the
++// surrounding pill can light up its accent hairline immediately.
++class PillTextfield : public views::Textfield {
++  METADATA_HEADER(PillTextfield, views::Textfield)
++
++ public:
++  explicit PillTextfield(base::RepeatingClosure on_focus_changed)
++      : on_focus_changed_(std::move(on_focus_changed)) {
++    SetBorder(nullptr);
++    SetBackgroundEnabled(false);
++    RemoveHoverEffect();
++    views::FocusRing::Remove(this);
++    SetTextColorId(ui::kColorLabelForeground);
++    SetPlaceholderTextColorId(ui::kColorLabelForegroundSecondary);
++  }
++
++  void OnFocus() override {
++    views::Textfield::OnFocus();
++    if (on_focus_changed_) {
++      on_focus_changed_.Run();
++    }
++  }
++
++  void OnBlur() override {
++    views::Textfield::OnBlur();
++    if (on_focus_changed_) {
++      on_focus_changed_.Run();
++    }
++  }
++
++ private:
++  base::RepeatingClosure on_focus_changed_;
++};
++
++BEGIN_METADATA(PillTextfield)
++END_METADATA
++
++// A prominent rounded button in Hydrogen's Subzero Cherenkov accent (Arc Cyan
++// in dark mode, Abyssal Navy in light mode), with instant pointer-down feedback.
++class AccentButton : public views::Button {
++  METADATA_HEADER(AccentButton, views::Button)
++
++ public:
++  AccentButton(PressedCallback callback, const std::u16string& text)
++      : views::Button(std::move(callback)) {
++    SetLayoutManager(std::make_unique<views::FillLayout>());
++    SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(9, 16)));
++    label_ = AddChildView(std::make_unique<views::Label>(text));
++    label_->SetFontList(gfx::FontList().DeriveWithWeight(
++        gfx::Font::Weight::SEMIBOLD));
++    label_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    label_->SetSubpixelRenderingEnabled(false);
++    label_->SetAutoColorReadabilityEnabled(false);
++    GetViewAccessibility().SetName(text);
++  }
++
++ private:
++  void UpdateAppearance() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const bool dark = IsDarkTheme(*this);
++    const bool hovered = GetState() == STATE_HOVERED;
++    const bool pressed = GetState() == STATE_PRESSED;
++    if (HighContrast()) {
++      SetBackground(views::CreateRoundedRectBackground(
++          ui::kColorSysPrimary, kFieldRadius));
++      label_->SetEnabledColor(
++          GetColorProvider()->GetColor(ui::kColorSysOnPrimary));
++    } else {
++      SkColor fill = dark ? kArcCyan : kAbyssalNavy;
++      if (pressed) {
++        fill = dark ? SkColorSetRGB(0x05, 0x99, 0xB2)
++                    : SkColorSetRGB(0x16, 0x2B, 0x6B);
++      } else if (hovered) {
++        fill = dark ? SkColorSetRGB(0x22, 0xC6, 0xE2)
++                    : SkColorSetRGB(0x26, 0x47, 0xA3);
++      }
++      SetBackground(views::CreateRoundedRectBackground(fill, kFieldRadius));
++      label_->SetEnabledColor(dark ? SkColorSetRGB(0x04, 0x16, 0x1B)
++                                   : SK_ColorWHITE);
++    }
++    SchedulePaint();
++  }
++
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    UpdateAppearance();
++  }
++
++  void OnThemeChanged() override {
++    views::Button::OnThemeChanged();
++    UpdateAppearance();
++  }
++
++  raw_ptr<views::Label> label_ = nullptr;
++};
++
++BEGIN_METADATA(AccentButton)
++END_METADATA
++
++// A rounded translucent search input matching Hydrogen's command bar & settings.
++class SearchPill : public views::BoxLayoutView {
++  METADATA_HEADER(SearchPill, views::BoxLayoutView)
++
++ public:
++  explicit SearchPill(views::TextfieldController* controller) {
++    SetOrientation(views::BoxLayout::Orientation::kHorizontal);
++    SetInsideBorderInsets(gfx::Insets::VH(2, 10));
++    SetBetweenChildSpacing(8);
++    SetCrossAxisAlignment(views::BoxLayout::CrossAxisAlignment::kCenter);
++    SetMinimumCrossAxisSize(34);
++
++    icon_ = AddChildView(std::make_unique<views::ImageView>());
++    field_ = AddChildView(std::make_unique<PillTextfield>(base::BindRepeating(
++        &SearchPill::RefreshAppearance, base::Unretained(this))));
++    field_->set_controller(controller);
++    field_->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
++    field_->SetPreferredSize(gfx::Size(0, 28));
++    field_->SetPlaceholderText(u"Filter codes…");
++    field_->GetViewAccessibility().SetName(u"Filter security key codes");
++    SetFlexForView(field_, 1, /*use_min_size=*/true);
++  }
++
++  views::Textfield* field() { return field_; }
++
++  void RefreshAppearance() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const bool focused = field_->HasFocus();
++    icon_->SetImage(ui::ImageModel::FromVectorIcon(
++        vector_icons::kSearchIcon,
++        focused ? AccentColor(*this) : SecondaryTextColor(*this), 15));
++    if (HighContrast()) {
++      SetBackground(views::CreateRoundedRectBackground(
++          ui::kColorDialogBackground, kFieldRadius));
++      SetBorder(views::CreateRoundedRectBorder(
++          1, kFieldRadius, gfx::Insets(),
++          focused ? ui::kColorSysPrimary : ui::kColorSeparator));
++    } else {
++      const bool dark = IsDarkTheme(*this);
++      const SkColor fill =
++          dark ? SkColorSetA(kDarkElevated, focused ? 0x1C : 0x12)
++               : SkColorSetA(SK_ColorWHITE, focused ? 0xE6 : 0xB8);
++      const SkColor edge =
++          focused ? SkColorSetA(AccentColor(*this), 0xB0)
++                  : (dark ? SkColorSetA(SK_ColorWHITE, 0x16)
++                          : SkColorSetA(kLightPrimaryText, 0x18));
++      SetBackground(views::CreateRoundedRectBackground(fill, kFieldRadius));
++      SetBorder(views::CreateRoundedRectBorder(1, kFieldRadius, gfx::Insets(),
++                                               edge));
++    }
++    SchedulePaint();
++  }
++
++ private:
++  void OnThemeChanged() override {
++    views::BoxLayoutView::OnThemeChanged();
++    RefreshAppearance();
++  }
++
++  raw_ptr<views::ImageView> icon_ = nullptr;
++  raw_ptr<views::Textfield> field_ = nullptr;
++};
++
++BEGIN_METADATA(SearchPill)
++END_METADATA
++
++// An individual credential row card: squircle monogram, elided issuer/account,
++// and crisp right-aligned tabular code or pill badge. Never steals focus on
++// hover or mouse click so the page's focused 2FA field stays intact.
++class CredentialCard : public views::Button {
++  METADATA_HEADER(CredentialCard, views::Button)
++
++ public:
++  enum class Feedback { kNone, kWaitingTouch, kTouchTimeout, kFilled, kCopied };
++
++  CredentialCard(const OathCredential& credential,
++                 bool matched_site,
++                 base::RepeatingCallback<void(bool copy_only)> on_activate)
++      : views::Button(base::BindRepeating(&CredentialCard::HandlePress,
++                                          base::Unretained(this))),
++        credential_(credential),
++        matched_site_(matched_site),
++        on_activate_(std::move(on_activate)) {
++    // Accessible via keyboard without stealing focus from the web page on mouse
++    // hover or click.
++    SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
++    SetRequestFocusOnPress(false);
++    SetTriggerableEventFlags(ui::EF_LEFT_MOUSE_BUTTON |
++                             ui::EF_RIGHT_MOUSE_BUTTON);
++
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++    layer()->SetRoundedCornerRadius(gfx::RoundedCornersF(kCardRadius));
++    layer()->SetIsFastRoundedCorner(true);
++
++    auto* const layout =
++        SetLayoutManager(std::make_unique<views::FlexLayout>());
++    layout->SetOrientation(views::LayoutOrientation::kHorizontal)
++        .SetCrossAxisAlignment(views::LayoutAlignment::kCenter)
++        .SetInteriorMargin(gfx::Insets::VH(10, 12))
++        .SetDefault(views::kMarginsKey, gfx::Insets::TLBR(0, 10, 0, 0));
++
++    const std::string display_title =
++        credential.issuer.empty() ? credential.account : credential.issuer;
++    auto* const monogram =
++        AddChildView(std::make_unique<MonogramBadge>(display_title));
++    monogram->SetProperty(views::kMarginsKey, gfx::Insets());
++    monogram->SetProperty(
++        views::kFlexBehaviorKey,
++        views::FlexSpecification(views::MinimumFlexSizeRule::kPreferred,
++                                 views::MaximumFlexSizeRule::kPreferred));
++
++    auto* const text_col =
++        AddChildView(std::make_unique<views::BoxLayoutView>());
++    text_col->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    text_col->SetMainAxisAlignment(views::BoxLayout::MainAxisAlignment::kCenter);
++    text_col->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kStretch);
++    text_col->SetBetweenChildSpacing(2);
++    text_col->SetCanProcessEventsWithinSubtree(false);
++    // ScaleToZero guarantees long issuer/account names elide cleanly and never
++    // crowd or push the right-aligned code/pill off the card.
++    text_col->SetProperty(
++        views::kFlexBehaviorKey,
++        views::FlexSpecification(views::LayoutOrientation::kHorizontal,
++                                 views::MinimumFlexSizeRule::kScaleToZero,
++                                 views::MaximumFlexSizeRule::kUnbounded)
++            .WithWeight(1));
++
++    title_label_ = text_col->AddChildView(
++        std::make_unique<views::Label>(base::UTF8ToUTF16(display_title)));
++    title_label_->SetFontList(
++        gfx::FontList().DeriveWithSizeDelta(1).DeriveWithWeight(
++            gfx::Font::Weight::SEMIBOLD));
++    title_label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    title_label_->SetElideBehavior(gfx::ELIDE_TAIL);
++    title_label_->SetSubpixelRenderingEnabled(false);
++    title_label_->SetAutoColorReadabilityEnabled(false);
++
++    if (!credential.issuer.empty() && !credential.account.empty()) {
++      subtitle_label_ = text_col->AddChildView(std::make_unique<views::Label>(
++          base::UTF8ToUTF16(credential.account)));
++      subtitle_label_->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
++      subtitle_label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++      subtitle_label_->SetElideBehavior(gfx::ELIDE_TAIL);
++      subtitle_label_->SetSubpixelRenderingEnabled(false);
++      subtitle_label_->SetAutoColorReadabilityEnabled(false);
++    }
++
++    badge_container_ = AddChildView(std::make_unique<views::BoxLayoutView>());
++    badge_container_->SetCanProcessEventsWithinSubtree(false);
++    badge_container_->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    badge_container_->SetMainAxisAlignment(
++        views::BoxLayout::MainAxisAlignment::kEnd);
++    badge_container_->SetProperty(
++        views::kFlexBehaviorKey,
++        views::FlexSpecification(views::MinimumFlexSizeRule::kPreferred,
++                                 views::MaximumFlexSizeRule::kPreferred));
++
++    code_label_ =
++        badge_container_->AddChildView(std::make_unique<views::Label>());
++    code_label_->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
++    code_label_->SetSubpixelRenderingEnabled(false);
++    code_label_->SetAutoColorReadabilityEnabled(false);
++
++    SetTooltipText(u"Click to fill or copy · Right-click to copy");
++    UpdateCodeDisplay();
++    UpdateAccessibleName();
++  }
++
++  const OathCredential& credential() const { return credential_; }
++
++  void SetCode(const std::string& code) {
++    if (credential_.code == code) {
++      return;
++    }
++    credential_.code = code;
++    if (feedback_ == Feedback::kWaitingTouch ||
++        feedback_ == Feedback::kTouchTimeout) {
++      feedback_ = Feedback::kNone;
++    }
++    UpdateCodeDisplay();
++    UpdateAccessibleName();
++  }
++
++  void SetWarning(bool warning) {
++    if (warning_ == warning) {
++      return;
++    }
++    warning_ = warning;
++    UpdateColors();
++  }
++
++  void SetFeedback(Feedback feedback) {
++    feedback_ = feedback;
++    feedback_timer_.Stop();
++    UpdateCodeDisplay();
++    UpdateAccessibleName();
++    if (feedback_ == Feedback::kFilled || feedback_ == Feedback::kCopied ||
++        feedback_ == Feedback::kTouchTimeout) {
++      feedback_timer_.Start(FROM_HERE, base::Milliseconds(1700),
++                            base::BindOnce(&CredentialCard::ClearFeedback,
++                                           base::Unretained(this)));
++    }
++  }
++
++  gfx::Size CalculatePreferredSize(
++      const views::SizeBounds& available_size) const override {
++    const int w =
++        available_size.width().is_bounded() ? available_size.width().value() : 280;
++    return gfx::Size(w, kCardHeight);
++  }
++
++ private:
++  void HandlePress(const ui::Event& event) {
++    const bool right_click =
++        event.IsMouseEvent() && event.AsMouseEvent()->IsRightMouseButton();
++    on_activate_.Run(right_click);
++  }
++
++  void ClearFeedback() {
++    feedback_ = Feedback::kNone;
++    UpdateCodeDisplay();
++    UpdateAccessibleName();
++  }
++
++  void UpdateCodeDisplay() {
++    const bool has_code = !credential_.code.empty();
++    bool pill = false;
++    std::u16string text;
++    switch (feedback_) {
++      case Feedback::kFilled:
++        text = u"Filled";
++        pill = true;
++        break;
++      case Feedback::kCopied:
++        text = u"Copied";
++        pill = true;
++        break;
++      case Feedback::kWaitingTouch:
++        text = credential_.hotp ? u"Reading…" : u"Touch key…";
++        pill = true;
++        break;
++      case Feedback::kTouchTimeout:
++        text = u"Try again";
++        pill = true;
++        break;
++      case Feedback::kNone:
++        if (has_code) {
++          text = Grouped(credential_.code);
++          pill = false;
++        } else {
++          text = credential_.hotp ? u"Get code" : u"Touch key";
++          pill = true;
++        }
++        break;
++    }
++
++    code_label_->SetText(text);
++    if (pill) {
++      code_label_->SetFontList(
++          gfx::FontList().DeriveWithSizeDelta(-1).DeriveWithWeight(
++              gfx::Font::Weight::MEDIUM));
++      badge_container_->SetInsideBorderInsets(gfx::Insets::VH(4, 9));
++    } else {
++      code_label_->SetFontList(
++          gfx::FontList().DeriveWithSizeDelta(6).DeriveWithWeight(
++              gfx::Font::Weight::SEMIBOLD));
++      badge_container_->SetInsideBorderInsets(gfx::Insets());
++    }
++    pill_ = pill;
++    UpdateColors();
++    InvalidateLayout();
++  }
++
++  void UpdateAccessibleName() {
++    const std::u16string title = base::UTF8ToUTF16(
++        credential_.issuer.empty() ? credential_.account : credential_.issuer);
++    std::u16string detail;
++    if (!credential_.issuer.empty() && !credential_.account.empty()) {
++      detail = u" (" + base::UTF8ToUTF16(credential_.account) + u")";
++    }
++    const std::u16string state =
++        credential_.code.empty()
++            ? std::u16string(code_label_->GetText())
++            : base::UTF8ToUTF16(credential_.code);
++    GetViewAccessibility().SetName(title + detail + u", " + state);
++  }
++
++  void UpdateColors() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const bool dark = IsDarkTheme(*this);
++    const bool hc = HighContrast();
++    const bool hovered = GetState() == STATE_HOVERED;
++    const bool pressed = GetState() == STATE_PRESSED;
++    const SkColor accent = AccentColor(*this);
++
++    title_label_->SetEnabledColor(PrimaryTextColor(*this));
++    if (subtitle_label_) {
++      subtitle_label_->SetEnabledColor(SecondaryTextColor(*this));
++    }
++
++    if (pill_) {
++      const bool positive = feedback_ == Feedback::kFilled ||
++                            feedback_ == Feedback::kCopied ||
++                            feedback_ == Feedback::kWaitingTouch;
++      const bool warn = feedback_ == Feedback::kTouchTimeout;
++      if (hc) {
++        badge_container_->SetBackground(views::CreateRoundedRectBackground(
++            ui::kColorDialogBackground, 7));
++        badge_container_->SetBorder(
++            views::CreateRoundedRectBorder(1, 7, gfx::Insets(),
++                                           ui::kColorSeparator));
++        code_label_->SetEnabledColor(PrimaryTextColor(*this));
++      } else if (positive) {
++        badge_container_->SetBackground(views::CreateRoundedRectBackground(
++            SkColorSetA(accent, dark ? 0x33 : 0x1E), 7));
++        badge_container_->SetBorder(views::CreateRoundedRectBorder(
++            1, 7, gfx::Insets(), SkColorSetA(accent, dark ? 0x66 : 0x44)));
++        code_label_->SetEnabledColor(dark ? kGlacialIce : kAbyssalNavy);
++      } else if (warn) {
++        const SkColor err = WarningColor(*this);
++        badge_container_->SetBackground(views::CreateRoundedRectBackground(
++            SkColorSetA(err, dark ? 0x2B : 0x1A), 7));
++        badge_container_->SetBorder(views::CreateRoundedRectBorder(
++            1, 7, gfx::Insets(), SkColorSetA(err, 0x55)));
++        code_label_->SetEnabledColor(err);
++      } else {
++        badge_container_->SetBackground(views::CreateRoundedRectBackground(
++            dark ? SkColorSetA(kDarkElevated, hovered ? 0x26 : 0x1A)
++                 : SkColorSetA(kLightElevated, hovered ? 0x18 : 0x10),
++            7));
++        badge_container_->SetBorder(nullptr);
++        code_label_->SetEnabledColor(hovered ? PrimaryTextColor(*this)
++                                             : SecondaryTextColor(*this));
++      }
++    } else {
++      badge_container_->SetBackground(nullptr);
++      badge_container_->SetBorder(nullptr);
++      if (warning_ && !credential_.hotp) {
++        code_label_->SetEnabledColor(WarningColor(*this));
++      } else if (hovered || pressed) {
++        code_label_->SetEnabledColor(accent);
++      } else {
++        code_label_->SetEnabledColor(PrimaryTextColor(*this));
++      }
++    }
++
++    if (hc) {
++      SetBackground(views::CreateRoundedRectBackground(
++          hovered || pressed ? ui::kColorMenuItemBackgroundSelected
++                             : ui::kColorDialogBackground,
++          kCardRadius));
++      SetBorder(views::CreateRoundedRectBorder(
++          1, kCardRadius, gfx::Insets(),
++          matched_site_ ? ui::kColorSysPrimary : ui::kColorSeparator));
++    } else {
++      SkColor bg;
++      SkColor border;
++      if (pressed) {
++        bg = SkColorSetA(accent, dark ? 0x2E : 0x1C);
++        border = SkColorSetA(accent, dark ? 0x80 : 0x55);
++      } else if (hovered) {
++        bg = matched_site_
++                 ? SkColorSetA(accent, dark ? 0x22 : 0x14)
++                 : (dark ? SkColorSetA(kDarkElevated, 0x1E)
++                         : SkColorSetA(SK_ColorWHITE, 0xF5));
++        border = matched_site_
++                     ? SkColorSetA(accent, dark ? 0x66 : 0x48)
++                     : (dark ? SkColorSetA(SK_ColorWHITE, 0x22)
++                             : SkColorSetA(kLightPrimaryText, 0x1C));
++      } else if (matched_site_) {
++        bg = SkColorSetA(accent, dark ? 0x17 : 0x0D);
++        border = SkColorSetA(accent, dark ? 0x4D : 0x36);
++      } else {
++        bg = dark ? SkColorSetA(kDarkElevated, 0x10)
++                  : SkColorSetA(SK_ColorWHITE, 0xC8);
++        border = dark ? SkColorSetA(SK_ColorWHITE, 0x12)
++                      : SkColorSetA(kLightPrimaryText, 0x12);
++      }
++      SetBackground(views::CreateRoundedRectBackground(bg, kCardRadius));
++      SetBorder(views::CreateRoundedRectBorder(1, kCardRadius, gfx::Insets(),
++                                               border));
++    }
++    SchedulePaint();
++  }
++
++  void StateChanged(ButtonState old_state) override {
++    views::Button::StateChanged(old_state);
++    UpdateColors();
++    // Instant tactile press response (Apple Design §1), skipped with reduced
++    // motion. Always interruptible from the live layer transform.
++    if (!Moves() || !layer() || width() <= 0 || height() <= 0) {
++      return;
++    }
++    const bool pressed = GetState() == STATE_PRESSED;
++    const gfx::Transform target =
++        pressed ? gfx::GetScaleTransform(gfx::Point(width() / 2, height() / 2),
++                                         0.982f)
++                : gfx::Transform();
++    views::AnimationBuilder()
++        .SetPreemptionStrategy(
++            ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
++        .Once()
++        .SetDuration(pressed ? base::Milliseconds(80)
++                             : base::Milliseconds(160))
++        .SetTransform(layer(), target,
++                      pressed ? gfx::Tween::EASE_OUT
++                              : gfx::Tween::FAST_OUT_SLOW_IN);
++  }
++
++  void OnThemeChanged() override {
++    views::Button::OnThemeChanged();
++    UpdateColors();
++  }
++
++  OathCredential credential_;
++  const bool matched_site_;
++  base::RepeatingCallback<void(bool)> on_activate_;
++  raw_ptr<views::Label> title_label_ = nullptr;
++  raw_ptr<views::Label> subtitle_label_ = nullptr;
++  raw_ptr<views::BoxLayoutView> badge_container_ = nullptr;
++  raw_ptr<views::Label> code_label_ = nullptr;
++  bool pill_ = false;
++  bool warning_ = false;
++  Feedback feedback_ = Feedback::kNone;
++  base::OneShotTimer feedback_timer_;
++};
++
++BEGIN_METADATA(CredentialCard)
++END_METADATA
++
+ class KeyPanelView : public views::View, public views::TextfieldController {
+   METADATA_HEADER(KeyPanelView, views::View)
+ 
+  public:
+   explicit KeyPanelView(base::WeakPtr<KeyPanelController> controller)
+       : controller_(std::move(controller)) {
+-    SetLayoutManager(std::make_unique<views::BoxLayout>(
+-                         views::BoxLayout::Orientation::kVertical,
+-                         gfx::Insets::VH(16, 16), 12))
+-        ->set_cross_axis_alignment(
+-            views::BoxLayout::CrossAxisAlignment::kStretch);
+-    SetBackground(views::CreateSolidBackground(ui::kColorSysBaseContainer));
+-
+-    status_ = AddChildView(std::make_unique<views::Label>());
+-    status_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
+-    status_->SetTextStyle(views::style::STYLE_SECONDARY);
+-    status_->SetMultiLine(true);
+-
+-    progress_ = AddChildView(std::make_unique<views::ProgressBar>());
+-    progress_->SetPreferredSize(gfx::Size(0, 3));
+-    progress_->SetPreferredCornerRadii(gfx::RoundedCornersF(1.5f));
+-    progress_->GetViewAccessibility().SetName(u"Time until the codes change");
+-
+-    // The password form, for keys that have one.
+-    unlock_ = AddChildView(std::make_unique<views::BoxLayoutView>());
+-    unlock_->SetOrientation(views::BoxLayout::Orientation::kVertical);
+-    unlock_->SetBetweenChildSpacing(8);
+-    unlock_->SetCrossAxisAlignment(
++    // Painting to a layer lets SidePanel's ContentParentView clip us to the
++    // rounded frame corners automatically.
++    SetPaintToLayer();
++    layer()->SetFillsBoundsOpaquely(false);
++
++    auto* const root = SetLayoutManager(std::make_unique<views::FlexLayout>());
++    root->SetOrientation(views::LayoutOrientation::kVertical)
++        .SetCrossAxisAlignment(views::LayoutAlignment::kStretch)
++        .SetInteriorMargin(gfx::Insets::VH(14, 14))
++        .SetDefault(views::kMarginsKey, gfx::Insets::TLBR(10, 0, 0, 0))
++        .SetCollapseMargins(true);
++
++    // Header: status dot + key title + code count on the left, live seconds on
++    // the right.
++    auto* const header = AddChildView(std::make_unique<views::BoxLayoutView>());
++    header->SetProperty(views::kMarginsKey, gfx::Insets());
++    header->SetOrientation(views::BoxLayout::Orientation::kHorizontal);
++    header->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    header->SetBetweenChildSpacing(8);
++
++    status_dot_ = header->AddChildView(std::make_unique<StatusDot>());
++
++    device_label_ =
++        header->AddChildView(std::make_unique<views::Label>(u"Security key"));
++    device_label_->SetFontList(
++        gfx::FontList().DeriveWithSizeDelta(2).DeriveWithWeight(
++            gfx::Font::Weight::SEMIBOLD));
++    device_label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    device_label_->SetElideBehavior(gfx::ELIDE_TAIL);
++    device_label_->SetSubpixelRenderingEnabled(false);
++    device_label_->SetAutoColorReadabilityEnabled(false);
++
++    count_label_ = header->AddChildView(std::make_unique<views::Label>());
++    count_label_->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
++    count_label_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    count_label_->SetSubpixelRenderingEnabled(false);
++    count_label_->SetAutoColorReadabilityEnabled(false);
++    header->SetFlexForView(count_label_, 1, /*use_min_size=*/true);
++
++    seconds_label_ = header->AddChildView(std::make_unique<views::Label>());
++    seconds_label_->SetFontList(
++        gfx::FontList().DeriveWithSizeDelta(-1).DeriveWithWeight(
++            gfx::Font::Weight::MEDIUM));
++    seconds_label_->SetHorizontalAlignment(gfx::ALIGN_RIGHT);
++    seconds_label_->SetSubpixelRenderingEnabled(false);
++    seconds_label_->SetAutoColorReadabilityEnabled(false);
++    seconds_label_->SetVisible(false);
++
++    // Smooth accent countdown bar directly under the header.
++    countdown_bar_ = AddChildView(std::make_unique<CountdownBar>());
++    countdown_bar_->SetVisible(false);
++
++    // Filter pill (shown when there are enough credentials to filter).
++    search_pill_ = AddChildView(std::make_unique<SearchPill>(this));
++    search_pill_->SetVisible(false);
++
++    // Password unlock card, shown only when a key requires an OATH password.
++    unlock_card_ = AddChildView(std::make_unique<views::BoxLayoutView>());
++    unlock_card_->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    unlock_card_->SetInsideBorderInsets(gfx::Insets::VH(18, 16));
++    unlock_card_->SetBetweenChildSpacing(10);
++    unlock_card_->SetCrossAxisAlignment(
+         views::BoxLayout::CrossAxisAlignment::kStretch);
+-    password_ = unlock_->AddChildView(std::make_unique<views::Textfield>());
++
++    auto* const unlock_icon_row =
++        unlock_card_->AddChildView(std::make_unique<views::BoxLayoutView>());
++    unlock_icon_row->SetMainAxisAlignment(
++        views::BoxLayout::MainAxisAlignment::kCenter);
++    unlock_medallion_ =
++        unlock_icon_row->AddChildView(std::make_unique<KeyMedallion>());
++
++    unlock_title_ =
++        unlock_card_->AddChildView(std::make_unique<views::Label>());
++    unlock_title_->SetFontList(
++        gfx::FontList().DeriveWithSizeDelta(2).DeriveWithWeight(
++            gfx::Font::Weight::SEMIBOLD));
++    unlock_title_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    unlock_title_->SetSubpixelRenderingEnabled(false);
++    unlock_title_->SetAutoColorReadabilityEnabled(false);
++
++    unlock_subtitle_ =
++        unlock_card_->AddChildView(std::make_unique<views::Label>());
++    unlock_subtitle_->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
++    unlock_subtitle_->SetMultiLine(true);
++    unlock_subtitle_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    unlock_subtitle_->SetSubpixelRenderingEnabled(false);
++    unlock_subtitle_->SetAutoColorReadabilityEnabled(false);
++
++    password_wrap_ =
++        unlock_card_->AddChildView(std::make_unique<views::BoxLayoutView>());
++    password_wrap_->SetInsideBorderInsets(gfx::Insets::VH(4, 10));
++    password_wrap_->SetMinimumCrossAxisSize(36);
++    password_wrap_->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++    password_ = password_wrap_->AddChildView(std::make_unique<PillTextfield>(
++        base::BindRepeating(&KeyPanelView::ApplyTheme,
++                            base::Unretained(this))));
+     password_->SetTextInputType(ui::TEXT_INPUT_TYPE_PASSWORD);
+-    password_->SetPlaceholderText(u"The key's password");
+-    password_->GetViewAccessibility().SetName(u"The security key's password");
++    password_->SetPlaceholderText(u"Key password");
++    password_->GetViewAccessibility().SetName(u"Security key password");
+     password_->set_controller(this);
+-    auto* unlock_button =
+-        unlock_->AddChildView(std::make_unique<views::MdTextButton>(
++    password_wrap_->SetFlexForView(password_, 1, /*use_min_size=*/true);
++
++    unlock_button_ =
++        unlock_card_->AddChildView(std::make_unique<AccentButton>(
+             base::BindRepeating(&KeyPanelView::Unlock, base::Unretained(this)),
+             u"Unlock"));
+-    unlock_button->SetStyle(ui::ButtonStyle::kProminent);
+-    unlock_->SetVisible(false);
++    unlock_card_->SetVisible(false);
+ 
+-    auto* scroll = AddChildView(std::make_unique<views::ScrollView>());
+-    scroll->SetHorizontalScrollBarMode(
++    // Calm state card for disconnected, loading, empty, and error states.
++    state_card_ = AddChildView(std::make_unique<views::BoxLayoutView>());
++    state_card_->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    state_card_->SetInsideBorderInsets(gfx::Insets::VH(24, 18));
++    state_card_->SetBetweenChildSpacing(10);
++    state_card_->SetCrossAxisAlignment(
++        views::BoxLayout::CrossAxisAlignment::kCenter);
++
++    state_medallion_ =
++        state_card_->AddChildView(std::make_unique<KeyMedallion>());
++
++    state_title_ = state_card_->AddChildView(
++        std::make_unique<views::Label>(u"Checking for security key…"));
++    state_title_->SetFontList(
++        gfx::FontList().DeriveWithSizeDelta(2).DeriveWithWeight(
++            gfx::Font::Weight::SEMIBOLD));
++    state_title_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    state_title_->SetMultiLine(true);
++    state_title_->SetSubpixelRenderingEnabled(false);
++    state_title_->SetAutoColorReadabilityEnabled(false);
++
++    state_body_ = state_card_->AddChildView(std::make_unique<views::Label>());
++    state_body_->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
++    state_body_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    state_body_->SetMultiLine(true);
++    state_body_->SetSubpixelRenderingEnabled(false);
++    state_body_->SetAutoColorReadabilityEnabled(false);
++
++    retry_button_ =
++        state_card_->AddChildView(std::make_unique<AccentButton>(
++            base::BindRepeating(&KeyPanelView::Read, base::Unretained(this)),
++            u"Try again"));
++    retry_button_->SetVisible(false);
++
++    // Scrollable list of credential cards. ClipHeightTo bounds the ScrollView
++    // so ScrollView::Layout always sizes `list_` to the viewport width and
++    // computes its height cleanly — preventing 0-width collapses and overlaps.
++    scroll_ = AddChildView(std::make_unique<views::ScrollView>());
++    scroll_->ClipHeightTo(0, std::numeric_limits<int>::max());
++    scroll_->SetHorizontalScrollBarMode(
+         views::ScrollView::ScrollBarMode::kDisabled);
+-    scroll->SetBackgroundColor(std::nullopt);
+-    list_ = scroll->SetContents(std::make_unique<views::BoxLayoutView>());
++    scroll_->SetVerticalScrollBar(std::make_unique<views::OverlayScrollBar>(
++        views::ScrollBar::Orientation::kVertical));
++    scroll_->SetBackgroundColor(std::nullopt);
++    scroll_->SetDrawOverflowIndicator(false);
++    scroll_->SetOverflowGradientMask(
++        views::ScrollView::GradientDirection::kVertical);
++
++    list_ = scroll_->SetContents(std::make_unique<views::BoxLayoutView>());
+     list_->SetOrientation(views::BoxLayout::Orientation::kVertical);
++    list_->SetInsideBorderInsets(gfx::Insets::TLBR(2, 0, 8, 0));
++    list_->SetBetweenChildSpacing(8);
+     list_->SetCrossAxisAlignment(
+         views::BoxLayout::CrossAxisAlignment::kStretch);
+-    static_cast<views::BoxLayout*>(GetLayoutManager())
+-        ->SetFlexForView(scroll, 1);
++    scroll_->SetProperty(
++        views::kFlexBehaviorKey,
++        views::FlexSpecification(views::LayoutOrientation::kVertical,
++                                 views::MinimumFlexSizeRule::kScaleToZero,
++                                 views::MaximumFlexSizeRule::kUnbounded)
++            .WithWeight(1));
++    scroll_->SetVisible(false);
+ 
++    // Quiet footer caption.
+     hint_ = AddChildView(std::make_unique<views::Label>(
+-        u"Click a code to fill it into the page. Codes that need a touch "
+-        u"show once you touch the key."));
+-    hint_->SetTextStyle(views::style::STYLE_SECONDARY);
+-    hint_->SetMultiLine(true);
+-    hint_->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++        u"Click a code to fill · Right-click to copy"));
++    hint_->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
++    hint_->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++    hint_->SetSubpixelRenderingEnabled(false);
++    hint_->SetAutoColorReadabilityEnabled(false);
++    hint_->SetVisible(false);
++
++    if (controller_) {
++      active_host_ = controller_->ActiveHost();
++      controller_->SetHostChangedCallback(base::BindRepeating(
++          &KeyPanelView::OnActiveHostChanged, weak_factory_.GetWeakPtr()));
++    }
+ 
+-    status_->SetText(u"Looking for a security key…");
+     Read();
+-    tick_.Start(FROM_HERE, base::Seconds(1),
++    tick_.Start(FROM_HERE,
++                Moves() ? base::Milliseconds(100) : base::Seconds(1),
+                 base::BindRepeating(&KeyPanelView::Tick,
+                                     base::Unretained(this)));
+   }
+ 
++  ~KeyPanelView() override {
++    if (controller_) {
++      controller_->SetHostChangedCallback(base::RepeatingClosure());
++    }
++  }
++
+  private:
++  void OnPaintBackground(gfx::Canvas* canvas) override {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const gfx::Rect bounds = GetLocalBounds();
++    if (HighContrast()) {
++      canvas->FillRect(bounds,
++                       GetColorProvider()->GetColor(ui::kColorDialogBackground));
++      return;
++    }
++    const bool dark = IsDarkTheme(*this);
++    canvas->FillRect(bounds, dark ? kDarkSurface : kLightSurface);
++    const float radius = std::clamp(bounds.width() * 0.9f, 180.0f, 340.0f);
++    PaintAmbientWash(canvas, bounds, {bounds.width() * 0.16f, 24.0f}, radius,
++                     kArcCyan, dark ? 0.13f : 0.09f);
++    PaintAmbientWash(canvas, bounds,
++                     {bounds.width() * 0.88f, bounds.height() * 0.32f},
++                     radius * 0.85f, kAbyssalNavy, dark ? 0.11f : 0.07f);
++  }
++
++  void OnThemeChanged() override {
++    views::View::OnThemeChanged();
++    ApplyTheme();
++  }
++
++  void ApplyTheme() {
++    if (!GetColorProvider()) {
++      return;
++    }
++    const bool dark = IsDarkTheme(*this);
++    const bool hc = HighContrast();
++
++    device_label_->SetEnabledColor(PrimaryTextColor(*this));
++    count_label_->SetEnabledColor(SecondaryTextColor(*this));
++    hint_->SetEnabledColor(SecondaryTextColor(*this));
++
++    state_title_->SetEnabledColor(PrimaryTextColor(*this));
++    state_body_->SetEnabledColor(SecondaryTextColor(*this));
++    unlock_title_->SetEnabledColor(PrimaryTextColor(*this));
++    unlock_subtitle_->SetEnabledColor(
++        wrong_password_ ? ErrorColor(*this) : SecondaryTextColor(*this));
++
++    auto style_card = [&](views::View* card) {
++      if (hc) {
++        card->SetBackground(views::CreateRoundedRectBackground(
++            ui::kColorDialogBackground, kCardRadius + 2));
++        card->SetBorder(views::CreateRoundedRectBorder(
++            1, kCardRadius + 2, gfx::Insets(), ui::kColorSeparator));
++      } else {
++        card->SetBackground(views::CreateRoundedRectBackground(
++            dark ? SkColorSetA(kDarkElevated, 0x0F)
++                 : SkColorSetA(SK_ColorWHITE, 0xCC),
++            kCardRadius + 2));
++        card->SetBorder(views::CreateRoundedRectBorder(
++            1, kCardRadius + 2, gfx::Insets(),
++            dark ? SkColorSetA(SK_ColorWHITE, 0x14)
++                 : SkColorSetA(kLightPrimaryText, 0x12)));
++      }
++    };
++    style_card(state_card_);
++    style_card(unlock_card_);
++
++    if (hc) {
++      password_wrap_->SetBackground(views::CreateRoundedRectBackground(
++          ui::kColorDialogBackground, kFieldRadius));
++      password_wrap_->SetBorder(views::CreateRoundedRectBorder(
++          1, kFieldRadius, gfx::Insets(), ui::kColorSeparator));
++    } else {
++      const bool pw_focused = password_->HasFocus();
++      password_wrap_->SetBackground(views::CreateRoundedRectBackground(
++          dark ? SkColorSetA(kDarkElevated, pw_focused ? 0x1E : 0x16)
++               : SkColorSetA(kLightElevated, pw_focused ? 0x12 : 0x0C),
++          kFieldRadius));
++      password_wrap_->SetBorder(views::CreateRoundedRectBorder(
++          1, kFieldRadius, gfx::Insets(),
++          wrong_password_
++              ? SkColorSetA(ErrorColor(*this), 0xB0)
++              : (pw_focused ? SkColorSetA(AccentColor(*this), 0xB0)
++                            : (dark ? SkColorSetA(SK_ColorWHITE, 0x1A)
++                                    : SkColorSetA(kLightPrimaryText, 0x18)))));
++    }
++
++    search_pill_->RefreshAppearance();
++    for (views::Label* label : section_labels_) {
++      label->SetEnabledColor(SecondaryTextColor(*this));
++    }
++    UpdateCountdownVisuals();
++    SchedulePaint();
++  }
++
+   // views::TextfieldController:
++  void ContentsChanged(views::Textfield* sender,
++                       const std::u16string& new_contents) override {
++    if (sender == search_pill_->field()) {
++      filter_ = base::UTF16ToUTF8(base::i18n::ToLower(new_contents));
++      RebuildCards();
++    }
++  }
++
+   bool HandleKeyEvent(views::Textfield* sender,
+                       const ui::KeyEvent& event) override {
+-    if (event.type() == ui::EventType::kKeyPressed &&
+-        event.key_code() == ui::VKEY_RETURN) {
++    if (event.type() != ui::EventType::kKeyPressed) {
++      return false;
++    }
++    if (sender == password_ && event.key_code() == ui::VKEY_RETURN) {
+       Unlock();
+       return true;
+     }
++    if (sender == search_pill_->field() &&
++        event.key_code() == ui::VKEY_ESCAPE && !filter_.empty()) {
++      search_pill_->field()->SetText(std::u16string());
++      filter_.clear();
++      RebuildCards();
++      return true;
++    }
+     return false;
+   }
+ 
++  void OnActiveHostChanged() {
++    if (!controller_) {
++      return;
++    }
++    const std::string next = controller_->ActiveHost();
++    if (next == active_host_) {
++      return;
++    }
++    active_host_ = next;
++    if (status_ == OathReading::Status::kOk && !credentials_.empty()) {
++      RebuildCards();
++    }
++  }
++
+   void Unlock() {
+     const std::string password = base::UTF16ToUTF8(password_->GetText());
+     if (password.empty() || salt_.empty()) {
+@@ -269,175 +1438,402 @@ class KeyPanelView : public views::View,
+     }
+     AccessKeys()[salt_] = DeriveOathAccessKey(password, salt_);
+     password_->SetText(std::u16string());
+-    status_->SetText(u"Unlocking…");
++    wrong_password_ = false;
++    unlock_subtitle_->SetText(u"Unlocking…");
++    ApplyTheme();
+     Read();
+   }
+ 
+   void Read() {
+-    if (reading_) {
++    if (reading_ || !calculating_name_.empty()) {
+       return;
+     }
+     reading_ = true;
+     KeyTaskRunner()->PostTaskAndReplyWithResult(
+         FROM_HERE,
+-        base::BindOnce(&ReadOathKey, AccessKeyFor(salt_), NowSeconds()),
++        base::BindOnce(&ReadOathKey, AccessKeys(), NowSeconds()),
+         base::BindOnce(&KeyPanelView::OnRead, weak_factory_.GetWeakPtr()));
+   }
+ 
+   void OnRead(OathReading reading) {
+     reading_ = false;
++    const int64_t now = NowSeconds();
++    read_time_ = now;
+     salt_ = reading.salt;
+-    read_step_ = NowSeconds() / 30;
+-    unlock_->SetVisible(false);
+-    progress_->SetVisible(false);
+-    list_->RemoveAllChildViews();
+-    rows_.clear();
++    status_ = reading.status;
++
++    if (reading.status == OathReading::Status::kOk &&
++        SameCredentialNames(reading.credentials)) {
++      // Non-destructive rollover: update TOTP codes in place without losing
++      // scroll position, search text, or HOTP / still-valid touch codes.
++      for (size_t i = 0; i < reading.credentials.size(); ++i) {
++        OathCredential& cur = credentials_[i];
++        const OathCredential& fresh = reading.credentials[i];
++        if (!fresh.touch && !fresh.hotp) {
++          cur.code = fresh.code;
++        } else if (fresh.touch && !cur.code.empty()) {
++          const auto step_it = revealed_steps_.find(cur.name);
++          if (step_it == revealed_steps_.end() ||
++              now / cur.period != step_it->second) {
++            cur.code.clear();
++            revealed_steps_.erase(cur.name);
++          }
++        }
++        auto card_it = cards_.find(cur.name);
++        if (card_it != cards_.end()) {
++          card_it->second->SetCode(cur.code);
++        }
++      }
++      UpdateCountdownVisuals();
++      return;
++    }
++
++    credentials_ = std::move(reading.credentials);
++    revealed_steps_.clear();
++    wrong_password_ = false;
++
++    const std::u16string key_name = KeyName(reading.reader);
++    unlock_card_->SetVisible(false);
++    state_card_->SetVisible(false);
++    retry_button_->SetVisible(false);
++    scroll_->SetVisible(false);
++    search_pill_->SetVisible(false);
++    countdown_bar_->SetVisible(false);
++    seconds_label_->SetVisible(false);
++    hint_->SetVisible(false);
++    count_label_->SetText(std::u16string());
++
+     using Status = OathReading::Status;
+     switch (reading.status) {
+       case Status::kNoKey:
+-        status_->SetText(u"Plug in a security key with one-time codes.");
++        status_dot_->SetState(StatusDot::State::kDisconnected);
++        device_label_->SetText(u"Security key");
++        state_medallion_->SetError(false);
++        state_title_->SetText(u"No security key detected");
++        state_body_->SetText(
++            u"Plug in your YubiKey or compatible key to view one-time codes.");
++        state_card_->SetVisible(true);
+         break;
+       case Status::kError:
+-        status_->SetText(
+-            u"The key didn't answer as expected. Unplug it and try again.");
++        status_dot_->SetState(StatusDot::State::kError);
++        device_label_->SetText(key_name);
++        state_medallion_->SetError(true);
++        state_title_->SetText(u"Couldn't read security key");
++        state_body_->SetText(
++            u"Unplug the key, plug it back in, and try again.");
++        retry_button_->SetVisible(true);
++        state_card_->SetVisible(true);
+         break;
+       case Status::kWrongPassword:
+         AccessKeys().erase(salt_);
++        wrong_password_ = true;
+         [[fallthrough]];
+       case Status::kNeedsPassword:
+-        status_->SetText(reading.status == Status::kWrongPassword
+-                             ? u"That password didn't unlock the key."
+-                             : KeyName(reading.reader) +
+-                                   u" has a password for its codes.");
+-        unlock_->SetVisible(true);
++        status_dot_->SetState(StatusDot::State::kLocked);
++        device_label_->SetText(key_name);
++        unlock_medallion_->SetError(wrong_password_);
++        unlock_title_->SetText(u"Unlock " + key_name);
++        unlock_subtitle_->SetText(
++            wrong_password_
++                ? u"Incorrect password. Try again."
++                : u"Enter your OATH password to view codes for this session.");
++        unlock_card_->SetVisible(true);
+         password_->RequestFocus();
+         break;
+       case Status::kOk:
+-        status_->SetText(reading.credentials.empty()
+-                             ? KeyName(reading.reader) +
+-                                   u" has no one-time codes yet."
+-                             : KeyName(reading.reader));
+-        progress_->SetVisible(!reading.credentials.empty());
+-        for (const OathCredential& credential : reading.credentials) {
+-          AddRow(credential);
++        status_dot_->SetState(StatusDot::State::kConnected);
++        device_label_->SetText(key_name);
++        if (credentials_.empty()) {
++          state_medallion_->SetError(false);
++          state_title_->SetText(key_name + u" connected");
++          state_body_->SetText(
++              u"No one-time codes are stored on this key yet.");
++          state_card_->SetVisible(true);
++        } else {
++          count_label_->SetText(
++              credentials_.size() == 1
++                  ? u"· 1 code"
++                  : u"· " + base::NumberToString16(credentials_.size()) +
++                        u" codes");
++          countdown_bar_->SetVisible(true);
++          seconds_label_->SetVisible(true);
++          search_pill_->SetVisible(credentials_.size() >= kFilterThreshold);
++          scroll_->SetVisible(true);
++          hint_->SetVisible(true);
++          RebuildCards();
+         }
+         break;
+     }
++
+     has_key_ = reading.status != Status::kNoKey;
+-    hint_->SetVisible(!rows_.empty());
+-    Tick();
++    ApplyTheme();
++    UpdateCountdownVisuals();
+     InvalidateLayout();
+   }
+ 
+-  void AddRow(const OathCredential& credential) {
+-    auto code = std::make_unique<views::Label>(
+-        credential.code.empty() ? std::u16string(credential.hotp
+-                                                     ? u"Get code"
+-                                                     : u"Touch to show")
+-                                : Grouped(credential.code));
+-    const bool shown = !credential.code.empty();
+-    code->SetFontList(
+-        shown ? gfx::FontList().DeriveWithSizeDelta(7).DeriveWithWeight(
+-                    gfx::Font::Weight::SEMIBOLD)
+-              : gfx::FontList());
+-    if (!shown) {
+-      code->SetTextStyle(views::style::STYLE_SECONDARY);
++  bool SameCredentialNames(const std::vector<OathCredential>& next) const {
++    if (next.size() != credentials_.size() || credentials_.empty()) {
++      return false;
+     }
+-    views::Label* const code_label = code.get();
+-    const std::string title =
+-        credential.issuer.empty() ? credential.account : credential.issuer;
+-    auto* row = list_->AddChildView(std::make_unique<HoverButton>(
+-        base::BindRepeating(&KeyPanelView::OnRowPressed,
+-                            base::Unretained(this), rows_.size()),
+-        Monogram(title), base::UTF8ToUTF16(title),
+-        credential.issuer.empty() ? std::u16string()
+-                                  : base::UTF8ToUTF16(credential.account),
+-        std::move(code)));
+-    row->GetViewAccessibility().SetName(
+-        base::UTF8ToUTF16(title) + u", " +
+-        (shown ? base::UTF8ToUTF16(credential.code)
+-               : std::u16string(code_label->GetText())));
+-    rows_.push_back({credential, code_label});
+-  }
+-
+-  void OnRowPressed(size_t index) {
+-    if (index >= rows_.size()) {
+-      return;
+-    }
+-    Row& row = rows_[index];
+-    if (!row.credential.code.empty()) {
+-      FillRow(index);
++    for (size_t i = 0; i < next.size(); ++i) {
++      if (next[i].name != credentials_[i].name ||
++          next[i].touch != credentials_[i].touch ||
++          next[i].hotp != credentials_[i].hotp ||
++          next[i].period != credentials_[i].period) {
++        return false;
++      }
++    }
++    return true;
++  }
++
++  void AddSectionLabel(const std::u16string& text, bool top_space) {
++    auto* const label =
++        list_->AddChildView(std::make_unique<views::Label>(text));
++    label->SetFontList(gfx::FontList().DeriveWithSizeDelta(-2).DeriveWithWeight(
++        gfx::Font::Weight::SEMIBOLD));
++    label->SetHorizontalAlignment(gfx::ALIGN_LEFT);
++    label->SetSubpixelRenderingEnabled(false);
++    label->SetAutoColorReadabilityEnabled(false);
++    label->SetBorder(views::CreateEmptyBorder(
++        gfx::Insets::TLBR(top_space ? 6 : 0, 4, 0, 4)));
++    if (GetColorProvider()) {
++      label->SetEnabledColor(SecondaryTextColor(*this));
++    }
++    section_labels_.push_back(label);
++  }
++
++  void RebuildCards() {
++    cards_.clear();
++    section_labels_.clear();
++    list_->RemoveAllChildViews();
++
++    std::vector<const OathCredential*> matched;
++    std::vector<const OathCredential*> others;
++    for (const OathCredential& cred : credentials_) {
++      if (!filter_.empty()) {
++        const std::string hay = base::UTF16ToUTF8(base::i18n::ToLower(
++            base::UTF8ToUTF16(cred.issuer + " " + cred.account)));
++        if (hay.find(filter_) == std::string::npos) {
++          continue;
++        }
++      }
++      if (filter_.empty() &&
++          oath::MatchesHost(cred.issuer, cred.account, active_host_)) {
++        matched.push_back(&cred);
++      } else {
++        others.push_back(&cred);
++      }
++    }
++
++    if (matched.empty() && others.empty()) {
++      auto* const empty = list_->AddChildView(
++          std::make_unique<views::Label>(u"No matching codes."));
++      empty->SetFontList(gfx::FontList().DeriveWithSizeDelta(-1));
++      empty->SetHorizontalAlignment(gfx::ALIGN_CENTER);
++      empty->SetBorder(views::CreateEmptyBorder(gfx::Insets::VH(24, 8)));
++      empty->SetSubpixelRenderingEnabled(false);
++      empty->SetAutoColorReadabilityEnabled(false);
++      if (GetColorProvider()) {
++        empty->SetEnabledColor(SecondaryTextColor(*this));
++      }
++      section_labels_.push_back(empty);
++    } else {
++      auto add_card = [&](const OathCredential& cred, bool is_match) {
++        auto* const card = list_->AddChildView(std::make_unique<CredentialCard>(
++            cred, is_match,
++            base::BindRepeating(&KeyPanelView::OnCardActivated,
++                                base::Unretained(this), cred.name)));
++        cards_[cred.name] = card;
++      };
++      if (!matched.empty()) {
++        AddSectionLabel(u"FOR THIS SITE", /*top_space=*/false);
++        for (const OathCredential* cred : matched) {
++          add_card(*cred, /*is_match=*/true);
++        }
++        if (!others.empty()) {
++          AddSectionLabel(u"ALL CODES", /*top_space=*/true);
++        }
++      }
++      for (const OathCredential* cred : others) {
++        add_card(*cred, /*is_match=*/false);
++      }
++    }
++
++    UpdateCountdownVisuals();
++    list_->InvalidateLayout();
++    scroll_->InvalidateLayout();
++    InvalidateLayout();
++  }
++
++  OathCredential* FindCredential(const std::string& name) {
++    for (OathCredential& cred : credentials_) {
++      if (cred.name == name) {
++        return &cred;
++      }
++    }
++    return nullptr;
++  }
++
++  void OnCardActivated(const std::string& name, bool copy_only) {
++    OathCredential* const cred = FindCredential(name);
++    if (!cred) {
++      return;
++    }
++    if (!cred->code.empty()) {
++      DeliverCode(name, cred->code, copy_only);
++      return;
++    }
++    // Guard against concurrent blocking smart-card touch calculations.
++    if (!calculating_name_.empty()) {
+       return;
+     }
+-    row.code->SetText(row.credential.hotp ? u"…" : u"Touch your key…");
++    calculating_name_ = name;
++    if (auto it = cards_.find(name); it != cards_.end()) {
++      it->second->SetFeedback(CredentialCard::Feedback::kWaitingTouch);
++    }
+     KeyTaskRunner()->PostTaskAndReplyWithResult(
+         FROM_HERE,
+-        base::BindOnce(&CalculateOathCode, row.credential, AccessKeyFor(salt_),
++        base::BindOnce(&CalculateOathCode, *cred, AccessKeyFor(salt_),
+                        NowSeconds()),
+         base::BindOnce(&KeyPanelView::OnCalculated, weak_factory_.GetWeakPtr(),
+-                       index, row.credential.name));
++                       name, copy_only));
+   }
+ 
+-  void OnCalculated(size_t index, const std::string& name, std::string code) {
+-    if (index >= rows_.size() || rows_[index].credential.name != name) {
++  void OnCalculated(const std::string& name, bool copy_only, std::string code) {
++    calculating_name_.clear();
++    OathCredential* const cred = FindCredential(name);
++    auto card_it = cards_.find(name);
++    if (!cred) {
+       return;
+     }
+-    Row& row = rows_[index];
+     if (code.empty()) {
+-      row.code->SetText(u"Not touched, try again");
++      if (card_it != cards_.end()) {
++        card_it->second->SetFeedback(CredentialCard::Feedback::kTouchTimeout);
++      }
+       return;
+     }
+-    row.credential.code = code;
+-    row.code->SetText(Grouped(code));
+-    row.code->SetFontList(gfx::FontList().DeriveWithSizeDelta(7).DeriveWithWeight(
+-        gfx::Font::Weight::SEMIBOLD));
+-    row.code->SetTextStyle(views::style::STYLE_PRIMARY);
+-    FillRow(index);
++    cred->code = code;
++    if (!cred->hotp) {
++      revealed_steps_[name] = NowSeconds() / cred->period;
++    }
++    if (card_it != cards_.end()) {
++      card_it->second->SetCode(code);
++    }
++    DeliverCode(name, code, copy_only);
+   }
+ 
+-  void FillRow(size_t index) {
++  void DeliverCode(const std::string& name,
++                   const std::string& code,
++                   bool copy_only) {
+     if (!controller_) {
+       return;
+     }
++    if (copy_only) {
++      controller_->Copy(code);
++      if (auto it = cards_.find(name); it != cards_.end()) {
++        it->second->SetFeedback(CredentialCard::Feedback::kCopied);
++      }
++      return;
++    }
+     controller_->Fill(
+-        rows_[index].credential.code,
+-        base::BindOnce(&KeyPanelView::OnFilled, weak_factory_.GetWeakPtr()));
++        code, base::BindOnce(&KeyPanelView::OnFilled,
++                             weak_factory_.GetWeakPtr(), name));
+   }
+ 
+-  void OnFilled(bool filled) {
+-    // The status is the feedback; the page shows the code itself.
+-    status_->SetText(filled ? u"Filled in." : u"Copied. Paste it where needed.");
++  void OnFilled(const std::string& name, bool filled) {
++    if (auto it = cards_.find(name); it != cards_.end()) {
++      it->second->SetFeedback(filled ? CredentialCard::Feedback::kFilled
++                                     : CredentialCard::Feedback::kCopied);
++    }
++  }
++
++  void UpdateCountdownVisuals() {
++    if (!countdown_bar_->GetVisible()) {
++      return;
++    }
++    const double now = NowSecondsDouble();
++    const double remaining = 30.0 - std::fmod(now, 30.0);
++    countdown_bar_->SetRemaining(remaining, 30.0);
++    const int whole = std::max(1, static_cast<int>(std::ceil(remaining)));
++    seconds_label_->SetText(base::NumberToString16(whole) + u"s");
++    const bool warning = remaining <= kWarningSeconds;
++    if (GetColorProvider()) {
++      seconds_label_->SetEnabledColor(warning ? WarningColor(*this)
++                                              : SecondaryTextColor(*this));
++    }
++    for (auto& [name, card] : cards_) {
++      card->SetWarning(warning);
++    }
++  }
++
++  bool PeriodRolledOver(int64_t now) const {
++    if (now / 30 != read_time_ / 30) {
++      return true;
++    }
++    for (const OathCredential& cred : credentials_) {
++      if (!cred.hotp && cred.period > 0 &&
++          now / cred.period != read_time_ / cred.period) {
++        return true;
++      }
++    }
++    return false;
+   }
+ 
+   void Tick() {
+-    const int64_t now = NowSeconds();
+-    progress_->SetValue(1.0 - static_cast<double>(now % 30) / 30.0);
+-    // New codes each period; looking for a key every few seconds meanwhile.
+-    if (unlock_->GetVisible()) {
++    UpdateCountdownVisuals();
++    if (unlock_card_->GetVisible() || !calculating_name_.empty()) {
+       return;
+     }
+-    if ((has_key_ && now / 30 != read_step_) || (!has_key_ && now % 3 == 0)) {
++    const int64_t now = NowSeconds();
++    if (has_key_ && status_ == OathReading::Status::kOk &&
++        PeriodRolledOver(now)) {
++      Read();
++    } else if (!has_key_ && now != last_poll_second_ && now % 3 == 0) {
++      last_poll_second_ = now;
+       Read();
+     }
+   }
+ 
+-  struct Row {
+-    OathCredential credential;
+-    raw_ptr<views::Label> code;
+-  };
+-
+   base::WeakPtr<KeyPanelController> controller_;
+-  raw_ptr<views::Label> status_ = nullptr;
+-  raw_ptr<views::ProgressBar> progress_ = nullptr;
+-  raw_ptr<views::BoxLayoutView> unlock_ = nullptr;
++  raw_ptr<StatusDot> status_dot_ = nullptr;
++  raw_ptr<views::Label> device_label_ = nullptr;
++  raw_ptr<views::Label> count_label_ = nullptr;
++  raw_ptr<views::Label> seconds_label_ = nullptr;
++  raw_ptr<CountdownBar> countdown_bar_ = nullptr;
++  raw_ptr<SearchPill> search_pill_ = nullptr;
++
++  raw_ptr<views::BoxLayoutView> unlock_card_ = nullptr;
++  raw_ptr<KeyMedallion> unlock_medallion_ = nullptr;
++  raw_ptr<views::Label> unlock_title_ = nullptr;
++  raw_ptr<views::Label> unlock_subtitle_ = nullptr;
++  raw_ptr<views::BoxLayoutView> password_wrap_ = nullptr;
+   raw_ptr<views::Textfield> password_ = nullptr;
++  raw_ptr<AccentButton> unlock_button_ = nullptr;
++
++  raw_ptr<views::BoxLayoutView> state_card_ = nullptr;
++  raw_ptr<KeyMedallion> state_medallion_ = nullptr;
++  raw_ptr<views::Label> state_title_ = nullptr;
++  raw_ptr<views::Label> state_body_ = nullptr;
++  raw_ptr<AccentButton> retry_button_ = nullptr;
++
++  raw_ptr<views::ScrollView> scroll_ = nullptr;
+   raw_ptr<views::BoxLayoutView> list_ = nullptr;
+   raw_ptr<views::Label> hint_ = nullptr;
+-  std::vector<Row> rows_;
++
++  std::vector<OathCredential> credentials_;
++  std::map<std::string, raw_ptr<CredentialCard>> cards_;
++  std::map<std::string, int64_t> revealed_steps_;
++  std::vector<raw_ptr<views::Label>> section_labels_;
+   std::vector<uint8_t> salt_;
+-  int64_t read_step_ = 0;
++  std::string active_host_;
++  std::string filter_;
++  std::string calculating_name_;
++  OathReading::Status status_ = OathReading::Status::kNoKey;
++  int64_t read_time_ = 0;
++  int64_t last_poll_second_ = 0;
+   bool reading_ = false;
+   bool has_key_ = false;
++  bool wrong_password_ = false;
+   base::RepeatingTimer tick_;
+   base::WeakPtrFactory<KeyPanelView> weak_factory_{this};
+ };
+@@ -466,15 +1862,41 @@ KeyPanelController::KeyPanelController(B
+ 
+ KeyPanelController::~KeyPanelController() = default;
+ 
++std::string KeyPanelController::ActiveHost() const {
++  content::WebContents* const contents =
++      browser_->GetTabStripModel()->GetActiveWebContents();
++  if (!contents) {
++    return {};
++  }
++  const GURL& url = contents->GetLastCommittedURL();
++  return url.SchemeIsHTTPOrHTTPS() ? std::string(url.host()) : std::string();
++}
++
++void KeyPanelController::SetHostChangedCallback(
++    base::RepeatingClosure callback) {
++  host_changed_callback_ = std::move(callback);
++}
++
++void KeyPanelController::NotifyHostChanged() {
++  if (host_changed_callback_) {
++    host_changed_callback_.Run();
++  }
++}
++
+ void KeyPanelController::OnTabStripModelChanged(
+     TabStripModel* tab_strip_model,
+     const TabStripModelChange& change,
+     const TabStripSelectionChange& selection) {
+   if (selection.active_tab_changed()) {
+     Observe(selection.new_contents);
++    NotifyHostChanged();
+   }
+ }
+ 
++void KeyPanelController::PrimaryPageChanged(content::Page& page) {
++  NotifyHostChanged();
++}
++
+ void KeyPanelController::OnFocusChangedInPage(
+     const content::FocusedNodeDetails& details) {
+   if (details.editable_level == content::EditableLevel::kNotEditable ||
+@@ -529,15 +1951,20 @@ void KeyPanelController::OnKeyChecked(bo
+   side_panel->Show(SidePanelEntry::Id::kSecurityKey);
+ }
+ 
++void KeyPanelController::Copy(const std::string& code) {
++  ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
++      .WriteText(base::UTF8ToUTF16(code));
++}
++
+ void KeyPanelController::Fill(const std::string& code,
+                               base::OnceCallback<void(bool)> done) {
+   content::WebContents* const contents =
+       browser_->GetTabStripModel()->GetActiveWebContents();
+   content::RenderFrameHost* const frame =
+       contents ? contents->GetFocusedFrame() : nullptr;
+-  auto copy = [](const std::string& code) {
++  auto copy = [](const std::string& text) {
+     ui::ScopedClipboardWriter(ui::ClipboardBuffer::kCopyPaste)
+-        .WriteText(base::UTF8ToUTF16(code));
++        .WriteText(base::UTF8ToUTF16(text));
+   };
+   if (!frame) {
+     copy(code);
+--- a/chrome/browser/hydrogen/key_panel.h
++++ b/chrome/browser/hydrogen/key_panel.h
+@@ -11,10 +11,11 @@
+ #define CHROME_BROWSER_HYDROGEN_KEY_PANEL_H_
+ 
+ #include <memory>
++#include <string>
+ 
++#include "base/functional/callback.h"
+ #include "base/memory/raw_ref.h"
+ #include "base/memory/weak_ptr.h"
+-#include "base/scoped_observation.h"
+ #include "base/time/time.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "content/public/browser/web_contents_observer.h"
+@@ -36,6 +37,15 @@ class KeyPanelController : public TabStr
+   // copies it if there is none. Calls `done` with whether it filled.
+   void Fill(const std::string& code, base::OnceCallback<void(bool)> done);
+ 
++  // Copies `code` straight to the clipboard without touching the page.
++  void Copy(const std::string& code);
++
++  // The showing tab's host (e.g. "github.com"), or empty for internal pages.
++  std::string ActiveHost() const;
++
++  // Called when the showing tab or its page changes while the panel is open.
++  void SetHostChangedCallback(base::RepeatingClosure callback);
++
+  private:
+   // TabStripModelObserver:
+   void OnTabStripModelChanged(TabStripModel* tab_strip_model,
+@@ -43,9 +53,11 @@ class KeyPanelController : public TabStr
+                               const TabStripSelectionChange& selection) override;
+ 
+   // content::WebContentsObserver:
++  void PrimaryPageChanged(content::Page& page) override;
+   void OnFocusChangedInPage(
+       const content::FocusedNodeDetails& details) override;
+ 
++  void NotifyHostChanged();
+   void OnCodeField(bool is_code_field);
+   void OnKeyChecked(bool present);
+ 
+@@ -55,6 +67,7 @@ class KeyPanelController : public TabStr
+   // When the user last closed a panel that opened by itself; it then waits a
+   // while before doing so again.
+   base::TimeTicks dismissed_at_;
++  base::RepeatingClosure host_changed_callback_;
+   base::WeakPtrFactory<KeyPanelController> weak_factory_{this};
+ };
+ 
+--- a/chrome/browser/hydrogen/oath.h
++++ b/chrome/browser/hydrogen/oath.h
+@@ -32,7 +32,7 @@ inline constexpr uint8_t kTagAlgorithm =
+ inline constexpr uint8_t kTagTouch = 0x7C;
+ 
+ // The application's id, for SELECT.
+-inline const Bytes kAid = {0xA0, 0x00, 0x00, 0x05, 0x27, 0x21, 0x01};
++inline constexpr uint8_t kAid[] = {0xA0, 0x00, 0x00, 0x05, 0x27, 0x21, 0x01};
+ 
+ struct Tlv {
+   uint8_t tag;
+@@ -59,7 +59,7 @@ inline std::optional<std::vector<Tlv>> P
+       for (size_t i = 0; i < bytes; ++i) {
+         length = (length << 8) | data[at++];
+       }
+-    } else if (length > 0x82) {
++    } else if (length >= 0x80) {
+       return std::nullopt;
+     }
+     if (length > data.size() - at) {
+@@ -91,7 +91,7 @@ inline Bytes Apdu(uint8_t ins, uint8_t p
+ }
+ 
+ inline Bytes SelectApdu() {
+-  return Apdu(0xA4, 0x04, 0x00, kAid);
++  return Apdu(0xA4, 0x04, 0x00, Bytes(std::begin(kAid), std::end(kAid)));
+ }
+ 
+ // The challenge of a TOTP code: the number of `period`s since 1970, as eight
+@@ -136,7 +136,7 @@ inline Bytes SendRemainingApdu() {
+ // A code from a truncated response: its first byte is the number of digits,
+ // the next four a number whose low 31 bits give the code. Empty if malformed.
+ inline std::string FormatCode(const Bytes& truncated) {
+-  if (truncated.size() != 5 || truncated[0] < 6 || truncated[0] > 10) {
++  if (truncated.size() != 5 || truncated[0] < 5 || truncated[0] > 10) {
+     return {};
+   }
+   uint64_t value = ((uint64_t{truncated[1]} << 24) | (truncated[2] << 16) |
+@@ -259,6 +259,123 @@ inline std::optional<Selected> ParseSele
+   return selected;
+ }
+ 
++// Lowercase ASCII letters and digits only, for loose issuer/host comparison.
++inline std::string CompactToken(const std::string& input) {
++  std::string out;
++  out.reserve(input.size());
++  for (unsigned char c : input) {
++    if (c >= 'A' && c <= 'Z') {
++      out.push_back(static_cast<char>(c - 'A' + 'a'));
++    } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
++      out.push_back(static_cast<char>(c));
++    }
++  }
++  return out;
++}
++
++// Whether an OATH credential's issuer (or account when there is no issuer)
++// matches the active tab's host (e.g. "GitHub" on "github.com", "Microsoft" on
++// "login.microsoftonline.com", "Proton" on "account.proton.me").
++inline bool MatchesHost(const std::string& issuer,
++                        const std::string& account,
++                        const std::string& host) {
++  if (host.empty()) {
++    return false;
++  }
++  const std::string& subject = issuer.empty() ? account : issuer;
++  const std::string full_token = CompactToken(subject);
++  if (full_token.size() < 2) {
++    return false;
++  }
++  // First word of the issuer, e.g. "Proton" from "Proton Mail".
++  std::string first_word;
++  for (unsigned char c : subject) {
++    if (c == ' ' || c == '-' || c == '_' || c == '/' || c == ':' || c == '@' ||
++        c == '.') {
++      break;
++    }
++    if (c >= 'A' && c <= 'Z') {
++      first_word.push_back(static_cast<char>(c - 'A' + 'a'));
++    } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) {
++      first_word.push_back(static_cast<char>(c));
++    }
++  }
++
++  // Lowercase host and split on '.'.
++  std::vector<std::string> labels;
++  std::string lower_host;
++  lower_host.reserve(host.size());
++  std::string current;
++  for (unsigned char c : host) {
++    char lc = (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a')
++                                     : static_cast<char>(c);
++    lower_host.push_back(lc);
++    if (lc == '.') {
++      if (!current.empty()) {
++        labels.push_back(current);
++        current.clear();
++      }
++    } else {
++      current.push_back(lc);
++    }
++  }
++  if (!current.empty()) {
++    labels.push_back(current);
++  }
++  if (labels.empty()) {
++    return false;
++  }
++
++  // Exact host match (e.g. credential named "example.com" or "localhost").
++  if (lower_host == subject || CompactToken(lower_host) == full_token) {
++    return true;
++  }
++
++  // Drop trailing TLD (and second-level country TLD like .co.uk) plus generic
++  // auth/web subdomains so we only compare meaningful brand labels.
++  size_t end = labels.size();
++  if (end >= 2) {
++    --end;
++    if (end >= 2 && (labels[end - 1] == "co" || labels[end - 1] == "com" ||
++                     labels[end - 1] == "org" || labels[end - 1] == "gov" ||
++                     labels[end - 1] == "ac" || labels[end - 1] == "edu")) {
++      --end;
++    }
++  }
++  auto is_generic = [](const std::string& label) {
++    return label == "www" || label == "login" || label == "signin" ||
++           label == "auth" || label == "accounts" || label == "account" ||
++           label == "sso" || label == "id" || label == "my" || label == "app" ||
++           label == "portal" || label == "console" || label == "dash" ||
++           label == "dashboard" || label == "mail" || label == "m";
++  };
++
++  for (size_t i = 0; i < end; ++i) {
++    const std::string& label = labels[i];
++    if (is_generic(label)) {
++      continue;
++    }
++    const std::string compact_label = CompactToken(label);
++    if (compact_label.size() < 3) {
++      continue;
++    }
++    if (compact_label == full_token ||
++        (first_word.size() >= 3 && compact_label == first_word)) {
++      return true;
++    }
++    if (compact_label.size() >= 4 && full_token.size() >= 4 &&
++        (compact_label.rfind(full_token, 0) == 0 ||
++         full_token.rfind(compact_label, 0) == 0)) {
++      return true;
++    }
++    if (compact_label.size() >= 4 && first_word.size() >= 4 &&
++        compact_label.rfind(first_word, 0) == 0) {
++      return true;
++    }
++  }
++  return false;
++}
++
+ }  // namespace hydrogen::oath
+ 
+ #endif  // CHROME_BROWSER_HYDROGEN_OATH_H_
+--- a/chrome/browser/hydrogen/oath_key.cc
++++ b/chrome/browser/hydrogen/oath_key.cc
+@@ -8,10 +8,15 @@
+ 
+ #include <winscard.h>
+ 
++#include <algorithm>
++#include <cctype>
+ #include <optional>
++#include <string_view>
+ #include <utility>
+ 
++#include "base/command_line.h"
+ #include "base/containers/span.h"
++#include "base/strings/stringprintf.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "chrome/browser/hydrogen/oath.h"
+ #include "crypto/random.h"
+@@ -99,7 +104,7 @@ class Card {
+     Bytes answer;
+     Bytes command = apdu;
+     while (true) {
+-      BYTE buffer[258 + 2];
++      BYTE buffer[512];
+       DWORD length = sizeof(buffer);
+       const SCARD_IO_REQUEST* const pci =
+           protocol_ == SCARD_PROTOCOL_T0 ? SCARD_PCI_T0 : SCARD_PCI_T1;
+@@ -198,6 +203,102 @@ std::string Calculate(Card& card,
+   return oath::FormatCode((*records)[0].value);
+ }
+ 
++std::string LowerAscii(std::string_view text) {
++  std::string out;
++  out.reserve(text.size());
++  for (unsigned char c : text) {
++    out.push_back(static_cast<char>(std::tolower(c)));
++  }
++  return out;
++}
++
++void SortCredentials(std::vector<OathCredential>& credentials) {
++  std::stable_sort(
++      credentials.begin(), credentials.end(),
++      [](const OathCredential& a, const OathCredential& b) {
++        const std::string a_title =
++            LowerAscii(a.issuer.empty() ? a.account : a.issuer);
++        const std::string b_title =
++            LowerAscii(b.issuer.empty() ? b.account : b.issuer);
++        if (a_title != b_title) {
++          return a_title < b_title;
++        }
++        const std::string a_account = LowerAscii(a.account);
++        const std::string b_account = LowerAscii(b.account);
++        if (a_account != b_account) {
++          return a_account < b_account;
++        }
++        return a.name < b.name;
++      });
++}
++
++// Test-only mock key, active only when --hydrogen-mock-oath=<mode> is passed.
++// Modes: "demo", "locked" (password: "secret"), "empty", "error", "none".
++std::optional<std::string> MockOathMode() {
++  const base::CommandLine* const cmd = base::CommandLine::ForCurrentProcess();
++  if (!cmd || !cmd->HasSwitch("hydrogen-mock-oath")) {
++    return std::nullopt;
++  }
++  return cmd->GetSwitchValueASCII("hydrogen-mock-oath");
++}
++
++std::string MockCodeFor(const std::string& name, int64_t step, int digits) {
++  uint64_t hash = 14695981039346656037ull ^ static_cast<uint64_t>(step);
++  for (unsigned char c : name) {
++    hash ^= c;
++    hash *= 1099511628211ull;
++  }
++  uint64_t mod = 1;
++  for (int i = 0; i < digits; ++i) {
++    mod *= 10;
++  }
++  return base::StringPrintf("%0*llu", digits, hash % mod);
++}
++
++std::vector<OathCredential> MockCredentials(int64_t unix_seconds) {
++  struct Spec {
++    const char* name;
++    bool touch;
++    bool hotp;
++    int digits;
++  };
++  constexpr Spec kSpecs[] = {
++      {"Vercel:nils@hydrogen.dev", false, false, 6},
++      {"GitHub:realCmdData", false, false, 6},
++      {"Google:nils.lohr@gmail.com", false, false, 6},
++      {"Cloudflare:ops@hydrogen.dev", false, false, 6},
++      {"AWS:prod-administrator@company-enterprise-sso.example.com", true, false,
++       6},
++      {"Proton Mail:nils@proton.me", false, false, 6},
++      {"Stripe:billing@hydrogen.dev", false, true, 6},
++      {"DigitalOcean:infra@hydrogen.dev", false, false, 6},
++      {"60/Tailscale:nils@tailscale.dev", false, false, 6},
++      {"Linear:nils@hydrogen.dev", true, false, 6},
++  };
++  std::vector<OathCredential> list;
++  list.reserve(std::size(kSpecs));
++  for (const Spec& spec : kSpecs) {
++    OathCredential cred;
++    const oath::Name parsed = oath::ParseName(spec.name, !spec.hotp);
++    cred.name = spec.name;
++    cred.issuer = parsed.issuer;
++    cred.account = parsed.account;
++    cred.period = parsed.period;
++    cred.touch = spec.touch;
++    cred.hotp = spec.hotp;
++    if (!cred.touch && !cred.hotp) {
++      cred.code = MockCodeFor(cred.name, unix_seconds / cred.period, spec.digits);
++    }
++    list.push_back(std::move(cred));
++  }
++  SortCredentials(list);
++  return list;
++}
++
++std::vector<uint8_t> MockSalt() {
++  return {0x48, 0x59, 0x44, 0x52, 0x4F, 0x47, 0x45, 0x4E};
++}
++
+ }  // namespace
+ 
+ std::vector<uint8_t> DeriveOathAccessKey(const std::string& password,
+@@ -211,8 +312,40 @@ std::vector<uint8_t> DeriveOathAccessKey
+   return key;
+ }
+ 
+-OathReading ReadOathKey(const std::vector<uint8_t>& access_key,
++OathReading ReadOathKey(const OathAccessKeyMap& access_keys,
+                         int64_t unix_seconds) {
++  if (const std::optional<std::string> mock = MockOathMode()) {
++    OathReading reading;
++    if (*mock == "none") {
++      reading.status = OathReading::Status::kNoKey;
++      return reading;
++    }
++    reading.reader = "Yubico YubiKey 5C NFC 0";
++    reading.salt = MockSalt();
++    if (*mock == "error") {
++      reading.status = OathReading::Status::kError;
++      return reading;
++    }
++    if (*mock == "empty") {
++      reading.status = OathReading::Status::kOk;
++      return reading;
++    }
++    if (*mock == "locked") {
++      const auto it = access_keys.find(reading.salt);
++      if (it == access_keys.end() || it->second.empty()) {
++        reading.status = OathReading::Status::kNeedsPassword;
++        return reading;
++      }
++      if (it->second != DeriveOathAccessKey("secret", reading.salt)) {
++        reading.status = OathReading::Status::kWrongPassword;
++        return reading;
++      }
++    }
++    reading.credentials = MockCredentials(unix_seconds);
++    reading.status = OathReading::Status::kOk;
++    return reading;
++  }
++
+   OathReading reading;
+   Card card;
+   const std::optional<oath::Selected> selected = card.Open();
+@@ -221,11 +354,19 @@ OathReading ReadOathKey(const std::vecto
+   }
+   reading.reader = card.reader();
+   reading.salt = selected->salt;
++  const auto key_it = access_keys.find(selected->salt);
++  const Bytes access_key =
++      key_it == access_keys.end() ? Bytes() : key_it->second;
+   if (!Unlock(card, *selected, access_key, reading.status)) {
+     return reading;
+   }
+   const std::optional<Bytes> answer = card.Send(
+       oath::CalculateAllApdu(oath::TimeChallenge(unix_seconds, 30)));
++  if (!answer && card.status() == kAuthRequired) {
++    reading.status = access_key.empty() ? OathReading::Status::kNeedsPassword
++                                        : OathReading::Status::kWrongPassword;
++    return reading;
++  }
+   const std::optional<std::vector<oath::Entry>> entries =
+       answer ? oath::ParseCalculateAll(*answer) : std::nullopt;
+   if (!entries) {
+@@ -249,6 +390,7 @@ OathReading ReadOathKey(const std::vecto
+             : Calculate(card, entry.name, name.period, unix_seconds);
+     reading.credentials.push_back(std::move(credential));
+   }
++  SortCredentials(reading.credentials);
+   reading.status = OathReading::Status::kOk;
+   return reading;
+ }
+@@ -256,6 +398,14 @@ OathReading ReadOathKey(const std::vecto
+ std::string CalculateOathCode(const OathCredential& credential,
+                               const std::vector<uint8_t>& access_key,
+                               int64_t unix_seconds) {
++  if (const std::optional<std::string> mock = MockOathMode()) {
++    if (*mock == "none" || *mock == "error") {
++      return {};
++    }
++    return MockCodeFor(credential.name,
++                       credential.hotp ? 1 : unix_seconds / credential.period,
++                       6);
++  }
+   Card card;
+   const std::optional<oath::Selected> selected = card.Open();
+   OathReading::Status status;
+@@ -267,6 +417,9 @@ std::string CalculateOathCode(const Oath
+ }
+ 
+ bool IsOathKeyPresent() {
++  if (const std::optional<std::string> mock = MockOathMode()) {
++    return *mock != "none" && *mock != "error";
++  }
+   Card card;
+   return card.Open().has_value();
+ }
+--- a/chrome/browser/hydrogen/oath_key.h
++++ b/chrome/browser/hydrogen/oath_key.h
+@@ -11,11 +11,14 @@
+ 
+ #include <stdint.h>
+ 
++#include <map>
+ #include <string>
+ #include <vector>
+ 
+ namespace hydrogen {
+ 
++using OathAccessKeyMap = std::map<std::vector<uint8_t>, std::vector<uint8_t>>;
++
+ struct OathCredential {
+   // The name as the key keeps it, which identifies it.
+   std::string name;
+@@ -53,9 +56,9 @@ std::vector<uint8_t> DeriveOathAccessKey
+                                          const std::vector<uint8_t>& salt);
+ 
+ // Reads all credentials, with the codes the key computes without a touch for
+-// the period that `unix_seconds` is in. `access_key` unlocks a key with a
+-// password; empty for none.
+-OathReading ReadOathKey(const std::vector<uint8_t>& access_key,
++// the period that `unix_seconds` is in. `access_keys` maps a key's salt to its
++// derived access key so previously unlocked keys open on the first round-trip.
++OathReading ReadOathKey(const OathAccessKeyMap& access_keys,
+                         int64_t unix_seconds);
+ 
+ // Computes the code of one credential, waiting for the touch it may need.

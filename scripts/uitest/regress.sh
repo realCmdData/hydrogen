@@ -83,6 +83,9 @@ SYNC="$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uites
 mkdir -p "$SYNC"
 start r29 '{}' "http://shop.test:8765/links.html"; timeout 90 node foldersync.mjs "$(port r29)" "$PID" "$(cygpath -w "$SYNC")" first || status=1; stop
 start r30 '{}' about:blank; timeout 90 node foldersync.mjs "$(port r30)" "$PID" "$(cygpath -w "$SYNC")" second || status=1; stop
+echo "== security key panel"
+start r31 '{}' --hydrogen-mock-oath=demo "http://github.test:8765/idle"; timeout 90 node keypanel.mjs "$(port r31)" "$PID" demo || status=1; stop
+start r32 '{}' --hydrogen-mock-oath=locked about:blank; timeout 90 node keypanel.mjs "$(port r32)" "$PID" locked || status=1; stop
 echo "== command bar motion"
 for m in moves fades reopen; do
   M=--ui-slow-animations; [ $m = fades ] && M="$M --force-prefers-reduced-motion"
