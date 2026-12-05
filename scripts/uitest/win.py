@@ -15,9 +15,14 @@
   python win.py pkeytype <pid> <combo> <text>   -> a shortcut, then typing at once, 30 ms a key
   python win.py stop <pid>
   python win.py signins                       -> fails if a profile tried the Windows account
+
+With HYDROGEN_LOWEND=1 in the environment, `start` runs the browser as on a low-end PC:
+two logical processors sharing half of one core (a Windows job object's hard CPU cap,
+which the browser's child processes inherit), no GPU, and Chromium's low-end device mode.
 """
 import ctypes
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -69,6 +74,36 @@ def windows(pid):
 
     u.EnumWindows(cb, 0)
     return sorted(found, key=lambda w: -(w[1][2] - w[1][0]) * (w[1][3] - w[1][1]))
+
+
+def low_end(process):
+    """Puts a just-created, still suspended process in a job that throttles its CPU."""
+    k = ctypes.windll.kernel32
+    k.CreateJobObjectW.restype = wintypes.HANDLE
+    job = k.CreateJobObjectW(None, None)
+
+    class BASIC(ctypes.Structure):
+        _fields_ = [('PerProcessUserTimeLimit', ctypes.c_int64), ('PerJobUserTimeLimit', ctypes.c_int64),
+                    ('LimitFlags', wintypes.DWORD), ('MinimumWorkingSetSize', ctypes.c_size_t),
+                    ('MaximumWorkingSetSize', ctypes.c_size_t), ('ActiveProcessLimit', wintypes.DWORD),
+                    ('Affinity', ctypes.c_size_t), ('PriorityClass', wintypes.DWORD),
+                    ('SchedulingClass', wintypes.DWORD)]
+
+    class RATE(ctypes.Structure):
+        _fields_ = [('ControlFlags', wintypes.DWORD), ('CpuRate', wintypes.DWORD)]
+
+    # JOB_OBJECT_LIMIT_AFFINITY: the first two logical processors.
+    basic = BASIC(LimitFlags=0x10, Affinity=0b11)
+    # ENABLE | HARD_CAP; CpuRate is in 1/100 % of the whole machine: half of one processor.
+    rate = RATE(ControlFlags=0x1 | 0x4, CpuRate=max(1, round(10000 * 0.5 / os.cpu_count())))
+    handle = wintypes.HANDLE(int(process._handle))
+    if not (job and k.SetInformationJobObject(wintypes.HANDLE(job), 2, ctypes.byref(basic), ctypes.sizeof(basic))
+            and k.SetInformationJobObject(wintypes.HANDLE(job), 15, ctypes.byref(rate), ctypes.sizeof(rate))
+            and k.AssignProcessToJobObject(wintypes.HANDLE(job), handle)):
+        process.kill()
+        sys.exit(f'could not throttle the browser (error {k.GetLastError()})')
+    ctypes.windll.ntdll.NtResumeProcess(handle)
+    return job
 
 
 def front(hwnd):
@@ -167,13 +202,19 @@ def main():
             (profile / 'First Run').write_text('')
             (profile / 'Local State').write_text(json.dumps(NO_PASSWORD_CHECK))
         port = 9300 + (sum(map(ord, name)) % 500)
+        lowend = os.environ.get('HYDROGEN_LOWEND') == '1'
+        extra = ['--disable-gpu', '--enable-low-end-device-mode'] if lowend else []
+        # DETACHED_PROCESS, and CREATE_SUSPENDED until it is in the throttling job.
         p = subprocess.Popen([CHROME, f'--user-data-dir={profile}',
                               f'--remote-debugging-port={port}', '--no-default-browser-check', '--test-type',
                               '--disable-features=CalculateNativeWinOcclusion',
-                              '--window-position=80,60', '--window-size=1500,950', *urls],
-                             creationflags=0x00000008, stdout=subprocess.DEVNULL,
+                              '--window-position=80,60', '--window-size=1500,950', *extra, *urls],
+                             creationflags=0x00000008 | (0x4 if lowend else 0), stdout=subprocess.DEVNULL,
                              stderr=subprocess.DEVNULL)
-        for _ in range(60):
+        if lowend:
+            # The job closes with this script; the processes in it stay throttled.
+            low_end(p)
+        for _ in range(60 * (4 if lowend else 1)):
             time.sleep(1)
             if windows(p.pid):
                 break

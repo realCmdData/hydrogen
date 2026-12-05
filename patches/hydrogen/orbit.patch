@@ -1,0 +1,665 @@
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -48,6 +48,7 @@
+ #include "components/tabs/public/split_tab_data.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "components/vector_icons/vector_icons.h"
++#include "content/public/browser/gpu_data_manager.h"
+ #include "content/public/browser/navigation_controller.h"
+ #include "content/public/browser/web_contents.h"
+ #include "ui/aura/window.h"
+@@ -416,7 +417,13 @@ class CommandBar::Panel : public views::
+     const bool dark = IsDarkTheme(*this);
+     const SkColor surface = dark ? SkColorSetRGB(0x17, 0x1D, 0x2A)
+                                  : SkColorSetRGB(0xF8, 0xFA, 0xFC);
+-    layer()->SetBackgroundBlur(glass ? 30 : 0);
++    // Without GPU compositing a blur is drawn by the CPU on every frame, for
++    // little to see through a surface this opaque.
++    layer()->SetBackgroundBlur(
++        glass && content::GpuDataManager::GetInstance()->GpuAccessAllowed(
++                     nullptr)
++            ? 30
++            : 0);
+     SetBackground(views::CreateRoundedRectBackground(
+         SkColorSetA(surface, glass ? 0xE6 : 0xFF), kRadius));
+     // A bright edge, as light catches glass.
+--- a/chrome/browser/hydrogen/frame_surface.cc
++++ b/chrome/browser/hydrogen/frame_surface.cc
+@@ -9,6 +9,7 @@
+ 
+ #include "base/command_line.h"
+ #include "base/numerics/safe_conversions.h"
++#include "base/system/sys_info.h"
+ #include "build/build_config.h"
+ #include "cc/paint/paint_flags.h"
+ #include "cc/paint/paint_shader.h"
+@@ -131,7 +132,9 @@ bool SurfacesEnabled(const BrowserView&
+ bool GlassAllowed() {
+ #if BUILDFLAG(IS_WIN)
+   // The switch is for tests: Chromium has none that reaches this setting.
++  // Low-end devices are spared the window backdrop and blurs.
+   if (!features::ShouldRemoveRedirectionBitmap() ||
++      base::SysInfo::IsLowEndDevice() ||
+       base::CommandLine::ForCurrentProcess()->HasSwitch(
+           "force-prefers-reduced-transparency")) {
+     return false;
+--- a/chrome/browser/hydrogen/key_panel.cc
++++ b/chrome/browser/hydrogen/key_panel.cc
+@@ -1286,11 +1286,18 @@ class KeyPanelView : public views::View,
+     }
+ 
+     Read();
++  }
++
++  // views::View: the countdown and the key polling run only while the panel
++  // shows. Chromium keeps a panel that another one replaced, off screen.
++  void AddedToWidget() override {
+     tick_.Start(FROM_HERE,
+                 Moves() ? base::Milliseconds(100) : base::Seconds(1),
+                 base::BindRepeating(&KeyPanelView::Tick,
+                                     base::Unretained(this)));
++    Tick();
+   }
++  void RemovedFromWidget() override { tick_.Stop(); }
+ 
+   ~KeyPanelView() override {
+     if (controller_) {
+--- a/chrome/browser/hydrogen/tab_housekeeper.cc
++++ b/chrome/browser/hydrogen/tab_housekeeper.cc
+@@ -135,7 +135,10 @@ void TabHousekeeper::OnTabStripModelChan
+ 
+ void TabHousekeeper::OnTabChangedAt(tabs::TabInterface* tab,
+                                     TabChangeType change_type) {
+-  ScheduleGrouping();
++  // Loading progress alone changes no site.
++  if (change_type != TabChangeType::kLoadingOnly) {
++    ScheduleGrouping();
++  }
+ }
+ 
+ void TabHousekeeper::TabGroupedStateChanged(
+--- a/chrome/browser/hydrogen/tint_controller.cc
++++ b/chrome/browser/hydrogen/tint_controller.cc
+@@ -129,8 +129,10 @@ void TintController::OnTabStripModelChan
+ 
+ void TintController::OnTabChangedAt(tabs::TabInterface* tab,
+                                     TabChangeType change_type) {
+-  // Among other things, the favicon may have arrived.
+-  if (tab->GetContents() == web_contents()) {
++  // Among other things, the favicon may have arrived; loading progress alone
++  // changes no colour, and comes often.
++  if (change_type != TabChangeType::kLoadingOnly &&
++      tab->GetContents() == web_contents()) {
+     Update();
+   }
+ }
+--- a/chrome/browser/hydrogen/workspace_switcher.cc
++++ b/chrome/browser/hydrogen/workspace_switcher.cc
+@@ -2,11 +2,13 @@
+ // You can use, redistribute, and/or modify this source code under
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+-// The row of workspaces at the bottom of the sidebar: a dot for each, a wider
+-// one for the showing one, and a button for a new one. A dot's menu renames
+-// or removes its workspace.
++// The row of workspaces at the very bottom of the sidebar: each workspace's
++// emoji, the showing one on a pill that slides to the next one switched to,
++// and a button for a new one. A workspace's menu renames it, changes its
++// emoji or removes it.
+ 
+ #include <memory>
++#include <optional>
+ #include <string>
+ #include <utility>
+ 
+@@ -17,6 +19,12 @@
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "cc/paint/paint_flags.h"
++#include "third_party/skia/include/core/SkColor.h"
++#include "ui/gfx/animation/animation.h"
++#include "ui/gfx/animation/animation_delegate.h"
++#include "ui/gfx/animation/slide_animation.h"
++#include "ui/gfx/animation/tween.h"
++#include "ui/gfx/font_list.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/workspaces.h"
+@@ -33,6 +41,7 @@
+ #include "ui/color/color_id.h"
+ #include "ui/color/color_provider.h"
+ #include "ui/gfx/canvas.h"
++#include "ui/gfx/scoped_canvas.h"
+ #include "ui/menus/simple_menu_model.h"
+ #include "ui/views/accessibility/view_accessibility.h"
+ #include "ui/base/interaction/element_identifier.h"
+@@ -45,8 +54,8 @@
+ #include "ui/views/controls/button/image_button_factory.h"
+ #include "ui/views/controls/menu/menu_runner.h"
+ #include "ui/views/controls/textfield/textfield.h"
+-#include "ui/views/layout/box_layout.h"
+-#include "ui/views/layout/fill_layout.h"
++#include "ui/views/layout/flex_layout.h"
++#include "ui/views/view_class_properties.h"
+ #include "ui/views/view.h"
+ #include "ui/views/widget/widget.h"
+ 
+@@ -54,51 +63,81 @@ namespace hydrogen {
+ 
+ namespace {
+ 
+-// A workspace's dot. The hit target is larger than the dot.
+-class Dot : public views::Button {
+-  METADATA_HEADER(Dot, views::Button)
++constexpr int kChip = 28;
++constexpr float kChipRadius = 8;
++
++// Whether the pill may slide; otherwise it moves at once.
++bool Moves() {
++  return gfx::Animation::ShouldRenderRichAnimation() &&
++         !gfx::Animation::PrefersReducedMotion();
++}
++
++// A workspace's emoji. The showing one is full strength on the row's pill;
++// the others rest a little faded and come up on hover.
++class Chip : public views::Button {
++  METADATA_HEADER(Chip, views::Button)
+ 
+  public:
+-  Dot(PressedCallback callback, bool current, const std::string& name)
+-      : views::Button(std::move(callback)), current_(current) {
+-    const std::u16string title = base::UTF8ToUTF16(name);
++  Chip(PressedCallback callback, bool current, const WorkspaceInfo& workspace)
++      : views::Button(std::move(callback)),
++        current_(current),
++        emoji_(base::UTF8ToUTF16(workspace.emoji)) {
++    const std::u16string title = base::UTF8ToUTF16(workspace.name);
+     SetTooltipText(title);
+     GetViewAccessibility().SetName(
+         current ? title + u", showing" : u"Switch to " + title);
+-    SetPreferredSize(gfx::Size(current ? 26 : 16, 24));
++    SetPreferredSize(gfx::Size(kChip, kChip));
+     SetFocusBehavior(FocusBehavior::ACCESSIBLE_ONLY);
+   }
+ 
++  // A narrow sidebar with many workspaces squeezes the chips this far.
++  gfx::Size GetMinimumSize() const override { return gfx::Size(18, kChip); }
++
+  private:
+   // views::Button:
+   void PaintButtonContents(gfx::Canvas* canvas) override {
+     const ui::ColorProvider* const colors = GetColorProvider();
+     const bool hot = GetState() == STATE_HOVERED || GetState() == STATE_PRESSED;
+-    // Pressed, it shrinks a little, at once.
+-    const float shrink = GetState() == STATE_PRESSED ? 0.85f : 1.0f;
+-    const float height = (hot && !current_ ? 8.0f : 6.0f) * shrink;
+-    const float width = (current_ ? 18.0f : height / shrink) * shrink;
+-    const gfx::RectF dot((this->width() - width) / 2,
+-                         (this->height() - height) / 2, width, height);
+-    cc::PaintFlags flags;
+-    flags.setAntiAlias(true);
+-    flags.setColor(colors->GetColor(current_ ? ui::kColorSysPrimary
+-                                    : hot    ? ui::kColorSysOnSurface
+-                                             : ui::kColorSysOnSurfaceSubtle));
+-    canvas->DrawRoundRect(dot, height / 2, flags);
++    const gfx::RectF bounds(GetLocalBounds());
++    if (hot && !current_) {
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setColor(colors->GetColor(ui::kColorSysStateHoverOnSubtle));
++      canvas->DrawRoundRect(bounds, kChipRadius, flags);
++    }
++    gfx::ScopedCanvas scoped(canvas);
++    // Pressed, it gives a little, at once.
++    if (GetState() == STATE_PRESSED) {
++      const gfx::PointF middle = bounds.CenterPoint();
++      canvas->Translate(gfx::Vector2d(middle.x(), middle.y()));
++      canvas->Scale(0.86f, 0.86f);
++      canvas->Translate(gfx::Vector2d(-middle.x(), -middle.y()));
++    }
++    const bool faded = !current_ && !hot;
++    if (faded) {
++      canvas->SaveLayerAlpha(0x8C);
++    }
++    canvas->DrawStringRectWithFlags(
++        emoji_, gfx::FontList().DeriveWithSizeDelta(5),
++        colors->GetColor(ui::kColorSysOnSurface), GetLocalBounds(),
++        gfx::Canvas::TEXT_ALIGN_CENTER | gfx::Canvas::NO_ELLIPSIS);
++    if (faded) {
++      canvas->Restore();
++    }
+   }
+ 
+   void StateChanged(ButtonState old_state) override { SchedulePaint(); }
+ 
+   const bool current_;
++  const std::u16string emoji_;
+ };
+ 
+-BEGIN_METADATA(Dot)
++BEGIN_METADATA(Chip)
+ END_METADATA
+ 
+ DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kWorkspaceNameFieldId);
+ 
+-// A small bubble at the dot with the name to edit.
++// A small bubble at the chip with the name to edit.
+ void ShowRenameBubble(views::View* anchor,
+                       Profile* profile,
+                       const WorkspaceInfo& workspace) {
+@@ -134,17 +173,20 @@ void ShowRenameBubble(views::View* ancho
+ 
+ class WorkspaceSwitcher : public views::View,
+                           public views::ContextMenuController,
+-                          public ui::SimpleMenuModel::Delegate {
++                          public ui::SimpleMenuModel::Delegate,
++                          public gfx::AnimationDelegate {
+   METADATA_HEADER(WorkspaceSwitcher, views::View)
+ 
+  public:
+   explicit WorkspaceSwitcher(BrowserWindowInterface* browser)
+       : browser_(browser) {
+-    SetLayoutManager(std::make_unique<views::BoxLayout>(
+-                         views::BoxLayout::Orientation::kHorizontal,
+-                         gfx::Insets::VH(0, 4), 0))
+-        ->set_cross_axis_alignment(
+-            views::BoxLayout::CrossAxisAlignment::kCenter);
++    SetLayoutManager(std::make_unique<views::FlexLayout>())
++        ->SetOrientation(views::LayoutOrientation::kHorizontal)
++        .SetMainAxisAlignment(views::LayoutAlignment::kCenter)
++        .SetCrossAxisAlignment(views::LayoutAlignment::kCenter)
++        .SetDefault(views::kMarginsKey, gfx::Insets::VH(0, 1));
++    slide_.SetSlideDuration(base::Milliseconds(280));
++    slide_.SetTweenType(gfx::Tween::EASE_OUT_3);
+     GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
+     GetViewAccessibility().SetName(u"Workspaces");
+     registrar_.Init(browser->GetProfile()->GetPrefs());
+@@ -156,25 +198,33 @@ class WorkspaceSwitcher : public views::
+   }
+ 
+  private:
+-  enum Command { kRename = 1, kRemove };
++  enum Command { kRename = 1, kRemove, kEmojiMenu, kFirstEmoji = 100 };
+ 
+   void Rebuild() {
+     menu_anchor_ = nullptr;
+     RemoveAllChildViews();
+     menu_runner_.reset();
+     Profile* const profile = browser_->GetProfile();
++    const size_t old_count = workspaces_.size();
++    const std::optional<size_t> old_current = current_;
+     workspaces_ = GetWorkspaces(profile);
+     const std::string current = GetCurrentWorkspace(profile);
+-    // With one workspace there is nothing to switch to: only the button.
+-    if (workspaces_.size() > 1) {
+-      for (size_t i = 0; i < workspaces_.size(); ++i) {
+-        auto* const dot = AddChildView(std::make_unique<Dot>(
+-            base::BindRepeating(&WorkspaceSwitcher::OnDotPressed,
+-                                base::Unretained(this), i),
+-            workspaces_[i].id == current, workspaces_[i].name));
+-        dot->set_context_menu_controller(this);
+-        dot->SetID(static_cast<int>(i) + 1);
++    current_.reset();
++    for (size_t i = 0; i < workspaces_.size(); ++i) {
++      const bool showing = workspaces_[i].id == current;
++      if (showing) {
++        current_ = i;
+       }
++      auto* const chip = AddChildView(std::make_unique<Chip>(
++          base::BindRepeating(&WorkspaceSwitcher::OnChipPressed,
++                              base::Unretained(this), i),
++          showing, workspaces_[i]));
++      chip->set_context_menu_controller(this);
++      chip->SetID(static_cast<int>(i) + 1);
++      chip->SetProperty(
++          views::kFlexBehaviorKey,
++          views::FlexSpecification(views::MinimumFlexSizeRule::kScaleToMinimum,
++                                   views::MaximumFlexSizeRule::kPreferred));
+     }
+     auto add = views::CreateVectorImageButtonWithNativeTheme(
+         base::BindRepeating(&WorkspaceSwitcher::OnAddPressed,
+@@ -182,11 +232,58 @@ class WorkspaceSwitcher : public views::
+         kAddIcon, 14);
+     add->SetTooltipText(u"New workspace");
+     add->GetViewAccessibility().SetName(u"New workspace");
++    add->SetPreferredSize(gfx::Size(kChip, kChip));
+     AddChildView(std::move(add));
++    // The pill slides from the workspace left to the one switched to; when
++    // workspaces come or go, the places change, so it just moves.
++    slide_from_ = old_current;
++    if (old_current && current_ && *old_current != *current_ &&
++        old_count == workspaces_.size() && Moves()) {
++      slide_.Reset(0);
++      slide_.Show();
++    } else {
++      slide_.Reset(1);
++    }
+     PreferredSizeChanged();
++    SchedulePaint();
+   }
+ 
+-  void OnDotPressed(size_t index) {
++  // The showing workspace's pill, between its old and new place.
++  void OnPaint(gfx::Canvas* canvas) override {
++    views::View::OnPaint(canvas);
++    if (!current_ || children().size() <= *current_) {
++      return;
++    }
++    gfx::RectF pill(children()[*current_]->bounds());
++    if (slide_.is_animating() && slide_from_ &&
++        *slide_from_ < children().size()) {
++      pill = gfx::Tween::RectFValueBetween(
++          slide_.GetCurrentValue(),
++          gfx::RectF(children()[*slide_from_]->bounds()), pill);
++    }
++    const SkColor primary =
++        GetColorProvider()->GetColor(ui::kColorSysPrimary);
++    cc::PaintFlags flags;
++    flags.setAntiAlias(true);
++    flags.setColor(SkColorSetA(primary, 0x30));
++    canvas->DrawRoundRect(pill, kChipRadius, flags);
++    // A hairline edge, as light catching the material.
++    flags.setStyle(cc::PaintFlags::kStroke_Style);
++    flags.setStrokeWidth(1);
++    flags.setColor(SkColorSetA(primary, 0x60));
++    pill.Inset(0.5f);
++    canvas->DrawRoundRect(pill, kChipRadius - 0.5f, flags);
++  }
++
++  // gfx::AnimationDelegate:
++  void AnimationProgressed(const gfx::Animation* animation) override {
++    SchedulePaint();
++  }
++  void AnimationEnded(const gfx::Animation* animation) override {
++    SchedulePaint();
++  }
++
++  void OnChipPressed(size_t index) {
+     if (index < workspaces_.size()) {
+       SwitchWorkspace(browser_, workspaces_[index].id);
+     }
+@@ -207,6 +304,12 @@ class WorkspaceSwitcher : public views::
+     menu_anchor_ = source;
+     menu_model_ = std::make_unique<ui::SimpleMenuModel>(this);
+     menu_model_->AddItem(kRename, u"Rename…");
++    emoji_model_ = std::make_unique<ui::SimpleMenuModel>(this);
++    for (size_t i = 0; i < std::size(kWorkspaceEmojis); ++i) {
++      emoji_model_->AddCheckItem(kFirstEmoji + static_cast<int>(i),
++                                 base::UTF8ToUTF16(kWorkspaceEmojis[i]));
++    }
++    menu_model_->AddSubMenu(kEmojiMenu, u"Emoji", emoji_model_.get());
+     menu_model_->AddItem(
+         kRemove, u"Remove “" + base::UTF8ToUTF16(workspaces_[index].name) +
+                      u"”, keeping its tabs");
+@@ -218,12 +321,33 @@ class WorkspaceSwitcher : public views::
+   }
+ 
+   // ui::SimpleMenuModel::Delegate:
++  bool IsCommandIdChecked(int command_id) const override {
++    const size_t emoji = static_cast<size_t>(command_id - kFirstEmoji);
++    return command_id >= kFirstEmoji && emoji < std::size(kWorkspaceEmojis) &&
++           menu_index_ < workspaces_.size() &&
++           workspaces_[menu_index_].emoji == kWorkspaceEmojis[emoji];
++  }
++
+   void ExecuteCommand(int command_id, int event_flags) override {
+     if (menu_index_ >= workspaces_.size()) {
+       return;
+     }
+     const WorkspaceInfo workspace = workspaces_[menu_index_];
+-    if (command_id == kRename && menu_anchor_) {
++    if (const size_t emoji = static_cast<size_t>(command_id - kFirstEmoji);
++        command_id >= kFirstEmoji && emoji < std::size(kWorkspaceEmojis)) {
++      // Posted: the change rebuilds this row, the menu's owner included.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(
++              [](base::WeakPtr<Profile> profile, std::string id,
++                 std::string emoji) {
++                if (profile) {
++                  SetWorkspaceEmoji(profile.get(), id, emoji);
++                }
++              },
++              browser_->GetProfile()->GetWeakPtr(), workspace.id,
++              std::string(kWorkspaceEmojis[emoji])));
++    } else if (command_id == kRename && menu_anchor_) {
+       ShowRenameBubble(menu_anchor_, browser_->GetProfile(), workspace);
+     } else if (command_id == kRemove) {
+       // Posted: removing rebuilds this row, the menu's owner included.
+@@ -242,7 +366,13 @@ class WorkspaceSwitcher : public views::
+   raw_ptr<BrowserWindowInterface> browser_;
+   std::vector<WorkspaceInfo> workspaces_;
+   PrefChangeRegistrar registrar_;
++  // The showing workspace's place in the row, and the one the pill slides
++  // from.
++  std::optional<size_t> current_;
++  std::optional<size_t> slide_from_;
++  gfx::SlideAnimation slide_{this};
+   std::unique_ptr<ui::SimpleMenuModel> menu_model_;
++  std::unique_ptr<ui::SimpleMenuModel> emoji_model_;
+   std::unique_ptr<views::MenuRunner> menu_runner_;
+   size_t menu_index_ = 0;
+   raw_ptr<views::View> menu_anchor_ = nullptr;
+--- a/chrome/browser/hydrogen/workspaces.cc
++++ b/chrome/browser/hydrogen/workspaces.cc
+@@ -8,8 +8,10 @@
+ #include <utility>
+ 
+ #include "base/functional/bind.h"
++#include "base/hash/hash.h"
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/system/sys_info.h"
+ #include "base/uuid.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -34,6 +36,7 @@ namespace {
+ 
+ constexpr char kId[] = "id";
+ constexpr char kName[] = "name";
++constexpr char kEmoji[] = "emoji";
+ constexpr char kPins[] = "pins";
+ constexpr char kTabs[] = "tabs";
+ constexpr char kUrl[] = "url";
+@@ -114,8 +117,18 @@ std::vector<WorkspaceInfo> GetWorkspaces
+     }
+     const std::string* const id = space.GetDict().FindString(kId);
+     const std::string* const name = space.GetDict().FindString(kName);
++    const std::string* const emoji = space.GetDict().FindString(kEmoji);
+     if (id) {
+-      workspaces.push_back({*id, name ? *name : std::string()});
++      // Workspaces made before they had icons: the first is home, the others
++      // get one from their id, so that it stays the same.
++      workspaces.push_back(
++          {*id, name ? *name : std::string(),
++           emoji         ? *emoji
++           : id->empty() ? kWorkspaceEmojis[0]
++                         : kWorkspaceEmojis[1 + base::PersistentHash(*id) %
++                                                    (std::size(
++                                                         kWorkspaceEmojis) -
++                                                     1)]});
+     }
+   }
+   return workspaces;
+@@ -176,8 +189,22 @@ void CreateWorkspace(BrowserWindowInterf
+   PrefService* const prefs = browser->GetProfile()->GetPrefs();
+   base::ListValue spaces = Load(prefs);
+   const std::string id = base::Uuid::GenerateRandomV4().AsLowercaseString();
+-  spaces.Append(base::DictValue().Set(kId, id).Set(
+-      kName, "Space " + base::NumberToString(spaces.size() + 1)));
++  // The first icon no other workspace has.
++  const std::vector<WorkspaceInfo> existing =
++      GetWorkspaces(browser->GetProfile());
++  std::string emoji = kWorkspaceEmojis[spaces.size() %
++                                       std::size(kWorkspaceEmojis)];
++  for (const char* candidate : kWorkspaceEmojis) {
++    if (std::ranges::find(existing, candidate, &WorkspaceInfo::emoji) ==
++        existing.end()) {
++      emoji = candidate;
++      break;
++    }
++  }
++  spaces.Append(base::DictValue()
++                    .Set(kId, id)
++                    .Set(kName, "Space " + base::NumberToString(spaces.size() + 1))
++                    .Set(kEmoji, emoji));
+   prefs->SetList(kWorkspacesPref, std::move(spaces));
+   SwitchWorkspace(browser, id);
+ }
+@@ -193,6 +220,19 @@ void RenameWorkspace(Profile* profile,
+   }
+ }
+ 
++void SetWorkspaceEmoji(Profile* profile,
++                       const std::string& id,
++                       const std::string& emoji) {
++  PrefService* const prefs = profile->GetPrefs();
++  base::ListValue spaces = Load(prefs);
++  if (base::DictValue* const space = Find(spaces, id);
++      space && std::ranges::find(kWorkspaceEmojis, emoji) !=
++                   std::end(kWorkspaceEmojis)) {
++    space->Set(kEmoji, emoji);
++    prefs->SetList(kWorkspacesPref, std::move(spaces));
++  }
++}
++
+ void RemoveWorkspace(BrowserWindowInterface* browser, const std::string& id) {
+   Profile* const profile = browser->GetProfile();
+   PrefService* const prefs = profile->GetPrefs();
+@@ -391,15 +431,24 @@ void WorkspaceController::Merge(const st
+ void WorkspaceController::UnloadIdle() {
+   const int minutes =
+       browser_->GetProfile()->GetPrefs()->GetInteger(kWorkspaceUnloadPref);
+-  if (minutes < 0) {
+-    return;
+-  }
++  // Kept tabs aren't in a tab strip, where Chromium would discard them when
++  // memory runs short; so with little memory left they all go at once.
++  // shortcut: checked once a minute, not on memory pressure signals; listen
++  // to base::MemoryPressureListener if that proves too slow.
++  const uint64_t available_mb =
++      base::SysInfo::AmountOfAvailablePhysicalMemory().InMiB();
++  const bool short_of_memory =
++      available_mb <
++      std::max<uint64_t>(
++          512, base::SysInfo::AmountOfTotalPhysicalMemory().InMiB() / 10);
+   const base::TimeTicks now = base::TimeTicks::Now();
+   std::erase_if(kept_, [&](const auto& entry) {
+     const Kept& workspace = entry.second;
+     // A workspace goes as a whole: its pages are recorded together, and come
+     // back together. One that still plays sound waits.
+-    return now - workspace.left >= base::Minutes(minutes) &&
++    // Never (-1) still gives way when memory is short.
++    return (short_of_memory ||
++            (minutes >= 0 && now - workspace.left >= base::Minutes(minutes))) &&
+            std::ranges::none_of(workspace.tabs, [](const KeptTab& tab) {
+              return tab.contents->IsCurrentlyAudible();
+            });
+--- a/chrome/browser/hydrogen/workspaces.h
++++ b/chrome/browser/hydrogen/workspaces.h
+@@ -43,8 +43,15 @@ namespace hydrogen {
+ struct WorkspaceInfo {
+   std::string id;
+   std::string name;
++  // Shown for it in the sidebar; one of kWorkspaceEmojis.
++  std::string emoji;
+ };
+ 
++// The icons a workspace can have, offered in a workspace's menu.
++inline constexpr const char* kWorkspaceEmojis[] = {
++    "🏠", "💼", "🎨", "📚", "🎮", "🧪", "🎵", "🌱",
++    "⭐", "🍿", "🛒", "💡", "🚀", "💬", "🌍", "❤️"};
++
+ // The profile's workspaces in order; there is always at least one.
+ std::vector<WorkspaceInfo> GetWorkspaces(Profile* profile);
+ std::string GetCurrentWorkspace(Profile* profile);
+@@ -60,12 +67,17 @@ void RenameWorkspace(Profile* profile,
+                      const std::string& id,
+                      const std::string& name);
+ 
++// Sets workspace id's icon to one of kWorkspaceEmojis.
++void SetWorkspaceEmoji(Profile* profile,
++                       const std::string& id,
++                       const std::string& emoji);
++
+ // Removes workspace id. Its tabs and Essentials move to the workspace that
+ // shows then, so that nothing is lost; switching away first if it was the one
+ // showing. The last workspace stays.
+ void RemoveWorkspace(BrowserWindowInterface* browser, const std::string& id);
+ 
+-// The row of workspaces at the bottom of the sidebar.
++// The row of workspaces at the very bottom of the sidebar.
+ std::unique_ptr<views::View> CreateWorkspaceSwitcher(
+     BrowserWindowInterface* browser);
+ 
+--- a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.cc
++++ b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.cc
+@@ -35,7 +35,19 @@ VerticalTabStripBottomContainer::Vertica
+           record_new_tab_button_pressed);
+ 
+   new_tab_button_ = AddChildView(std::move(new_tab_button));
++  // Hydrogen: the workspaces sit at the very bottom of the sidebar, below the
++  // new tab button, with the free space between them. The space still drags
++  // the window (IsPositionInWindowCaption()).
++  SetOrientation(views::LayoutOrientation::kVertical);
++  SetCrossAxisAlignment(views::LayoutAlignment::kStretch);
++  views::View* const space = AddChildView(std::make_unique<views::View>());
++  space->SetCanProcessEventsWithinSubtree(false);
++  space->SetProperty(
++      views::kFlexBehaviorKey,
++      views::FlexSpecification(views::MinimumFlexSizeRule::kScaleToZero,
++                               views::MaximumFlexSizeRule::kUnbounded));
+   workspaces_ = AddChildView(hydrogen::CreateWorkspaceSwitcher(browser_));
++  workspaces_->SetProperty(views::kMarginsKey, gfx::Insets::TLBR(4, 0, 0, 0));
+ 
+   OnCollapseStateChanged(state_controller->GetCollapseState());
+   collapsed_state_change_subscription_ =
+@@ -50,7 +62,7 @@ VerticalTabStripBottomContainer::~Vertic
+ bool VerticalTabStripBottomContainer::IsPositionInWindowCaption(
+     const gfx::Point& point) {
+   for (views::View* child : children()) {
+-    if (!child->GetVisible()) {
++    if (!child->GetVisible() || !child->GetCanProcessEventsWithinSubtree()) {
+       continue;
+     }
+     gfx::Point point_in_child = point;
+@@ -82,25 +94,10 @@ void VerticalTabStripBottomContainer::On
+ }
+ 
+ void VerticalTabStripBottomContainer::UpdateButtonStyles(bool collapsed) {
+-  auto orientation = collapsed ? views::LayoutOrientation::kVertical
+-                               : views::LayoutOrientation::kHorizontal;
+-
+-  // Setting button's layout based on collapsed state
+-  SetOrientation(orientation);
+-  // Hydrogen: too narrow for the workspaces when collapsed.
++  // Hydrogen: the new tab button and the workspaces are stacked in both
++  // states (see the constructor); collapsed, the sidebar is too narrow for the
++  // workspaces.
+   workspaces_->SetVisible(!collapsed);
+-  SetCrossAxisAlignment(collapsed ? views::LayoutAlignment::kStretch
+-                                  : views::LayoutAlignment::kStart);
+-
+-  new_tab_button_->SetProperty(
+-      views::kFlexBehaviorKey,
+-      views::FlexSpecification(
+-          orientation,
+-          collapsed ? views::MinimumFlexSizeRule::kPreferred
+-                    : views::MinimumFlexSizeRule::kScaleToMinimum,
+-          collapsed ? views::MaximumFlexSizeRule::kPreferred
+-                    : views::MaximumFlexSizeRule::kUnbounded,
+-          false, views::MinimumFlexSizeRule::kPreferred));
+ }
+ 
+ BEGIN_METADATA(VerticalTabStripBottomContainer)
+--- a/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h
++++ b/chrome/browser/ui/views/tabs/vertical/vertical_tab_strip_bottom_container.h
+@@ -46,7 +46,7 @@ class VerticalTabStripBottomContainer :
+ 
+   raw_ptr<BrowserWindowInterface> browser_ = nullptr;
+   raw_ptr<VerticalNewTabButton> new_tab_button_ = nullptr;
+-  // Hydrogen: the workspaces, beside the new tab button.
++  // Hydrogen: the workspaces, at the very bottom below the new tab button.
+   raw_ptr<views::View> workspaces_ = nullptr;
+   base::CallbackListSubscription collapsed_state_change_subscription_;
+   base::CallbackListSubscription new_tab_button_pressed_subscription_;
