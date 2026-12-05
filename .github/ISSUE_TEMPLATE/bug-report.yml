@@ -53,6 +53,12 @@ body:
         - Windows 11
         - Windows 10
   - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostic report
+      description: Filled in when you use Settings → Report a bug, to help find the cause. It has your computer, graphics and Hydrogen settings, never pages, paths or text you typed. Delete any line you'd rather not share.
+      render: text
+  - type: textarea
     id: more
     attributes:
       label: Screenshots or anything else

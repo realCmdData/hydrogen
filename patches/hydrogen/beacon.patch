@@ -1,0 +1,484 @@
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -289,6 +289,8 @@
+ #define IDC_SHOW_TTC_MENU 40306
+ 
+ #define IDC_HELIUM_SERVICES_OPEN 40700
++// Hydrogen: shows or hides the security key panel's toolbar button.
++#define IDC_HYDROGEN_KEY_BUTTON 40710
+ 
+ // Spell-check
+ #define IDC_SPELLCHECK_SUGGESTION_0     41000
+--- a/chrome/browser/chrome_browser_main.cc
++++ b/chrome/browser/chrome_browser_main.cc
+@@ -1814,8 +1814,9 @@ int ChromeBrowserMainParts::PreMainMessa
+         *base::CommandLine::ForCurrentProcess());
+   }
+ 
+-  ui::SelectFileDialog::SetFactory(
+-      std::make_unique<ChromeSelectFileDialogFactory>());
++  // Hydrogen: file dialogs run in the browser process, on their own thread,
++  // instead of in a new utility process each time (ChromeSelectFileDialogFactory),
++  // whose start-up made every dialog slow to open.
+ #endif
+ 
+   // In headless mode provide alternate SelectFileDialog factory overriding
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -290,7 +290,9 @@ source_set("folder_sync") {
+     "//content/public/browser",
+     "//crypto",
+     "//device/fido",
++    "//skia",
+     "//third_party/boringssl",
++    "//ui/base",
+     "//ui/views",
+   ]
+ }
+--- a/chrome/browser/hydrogen/folder_sync.cc
++++ b/chrome/browser/hydrogen/folder_sync.cc
+@@ -6,6 +6,12 @@
+ 
+ #include <windows.h>
+ 
++#include <commctrl.h>
++#include <commoncontrols.h>
++#include <shellapi.h>
++#include <shlobj.h>
++#include <wrl/client.h>
++
+ #include <algorithm>
+ #include <optional>
+ #include <set>
+@@ -22,9 +28,16 @@
+ #include "base/path_service.h"
+ #include "base/strings/cstring_view.h"
+ #include "base/strings/string_number_conversions.h"
++#include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
+ #include "base/task/thread_pool.h"
+ #include "base/uuid.h"
++#include "base/win/registry.h"
++#include "base/win/scoped_co_mem.h"
++#include "base/win/win_util.h"
++#include "third_party/skia/include/core/SkBitmap.h"
++#include "ui/base/webui/web_ui_util.h"
++#include "ui/gfx/win/icon_util.h"
+ #include "chrome/browser/bookmarks/bookmark_model_factory.h"
+ #include "chrome/browser/history/history_service_factory.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+@@ -63,6 +76,46 @@ constexpr base::TimeDelta kHistorySpan =
+ constexpr size_t kMaxHistory = 3000;
+ constexpr size_t kMaxTabs = 300;
+ 
++// `icon` as a data: URL, destroying it; empty for none.
++std::string IconDataUrl(HICON icon) {
++  if (!icon) {
++    return std::string();
++  }
++  const SkBitmap bitmap = IconUtil::CreateSkBitmapFromHICON(icon);
++  DestroyIcon(icon);
++  return bitmap.isNull() ? std::string() : webui::GetBitmapDataUrl(bitmap);
++}
++
++// The icon Explorer shows for `path`, a folder or a drive's root, 48 px.
++// Needs COM.
++std::string ShellIconDataUrl(const base::FilePath& path) {
++  SHFILEINFOW info = {};
++  Microsoft::WRL::ComPtr<IImageList> list;
++  HICON icon = nullptr;
++  if (!SHGetFileInfoW(path.value().c_str(), 0, &info, sizeof(info),
++                      SHGFI_SYSICONINDEX) ||
++      FAILED(SHGetImageList(SHIL_EXTRALARGE, IID_PPV_ARGS(&list))) ||
++      FAILED(list->GetIcon(info.iIcon, ILD_TRANSPARENT, &icon))) {
++    return std::string();
++  }
++  return IconDataUrl(icon);
++}
++
++// An icon resource as the registry gives it, "C:\app.exe,-101", 48 px.
++std::string ResourceIconDataUrl(const std::wstring& resource) {
++  const size_t comma = resource.rfind(L',');
++  int index = 0;
++  if (comma == std::wstring::npos ||
++      !base::StringToInt(resource.substr(comma + 1), &index)) {
++    return std::string();
++  }
++  HICON icon = nullptr;
++  return SUCCEEDED(SHDefExtractIconW(resource.substr(0, comma).c_str(), index,
++                                     0, &icon, nullptr, 48))
++             ? IconDataUrl(icon)
++             : std::string();
++}
++
+ // State keys in kSyncStatePref.
+ constexpr char kBookmarksHash[] = "bookmarks_hash";
+ constexpr char kBookmarksAt[] = "bookmarks_at";
+@@ -806,7 +859,7 @@ void FolderSync::OnChoiceChanged() {
+ // static
+ std::vector<FolderSync::Drive> FolderSync::FindDrives() {
+   std::vector<Drive> found;
+-  const auto add = [&found](const char* service, const char* name,
++  const auto add = [&found](const std::string& service, const std::string& name,
+                             const base::FilePath& folder) {
+     if (folder.empty() || !base::DirectoryExists(folder) ||
+         std::ranges::any_of(found, [&](const Drive& drive) {
+@@ -882,6 +935,85 @@ std::vector<FolderSync::Drive> FolderSyn
+   }
+ 
+   add("icloud", "iCloud Drive", home.AppendASCII("iCloudDrive"));
++
++  // Any other app that syncs a folder through Windows' cloud files API
++  // registers it here, so services installed later show up too. Folders it
++  // only backs up, such as Desktop, aren't a drive's own.
++  std::vector<base::FilePath> backed_up;
++  for (const KNOWNFOLDERID& id :
++       {FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads,
++        FOLDERID_Pictures, FOLDERID_Videos, FOLDERID_Music}) {
++    base::win::ScopedCoMem<wchar_t> path;
++    if (SUCCEEDED(SHGetKnownFolderPath(id, 0, nullptr, &path))) {
++      backed_up.emplace_back(path.get());
++    }
++  }
++  std::wstring sid;
++  base::win::GetUserSidString(&sid);
++  constexpr wchar_t kSyncRoots[] =
++      L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\"
++      L"SyncRootManager";
++  for (base::win::RegistryKeyIterator root(HKEY_LOCAL_MACHINE, kSyncRoots);
++       !sid.empty() && root.Valid(); ++root) {
++    // Key names are "<provider>!<user's SID>!<account>".
++    const std::wstring key_name = root.Name();
++    std::wstring folder;
++    if (base::win::RegKey(HKEY_LOCAL_MACHINE,
++                          (std::wstring(kSyncRoots) + L"\\" + key_name +
++                           L"\\UserSyncRoots")
++                              .c_str(),
++                          KEY_READ)
++                .ReadValue(sid.c_str(), &folder) != ERROR_SUCCESS ||
++        std::ranges::any_of(backed_up, [&](const base::FilePath& path) {
++          return base::FilePath::CompareEqualIgnoreCase(path.value(), folder);
++        })) {
++      continue;
++    }
++    const std::string provider =
++        base::WideToUTF8(key_name.substr(0, key_name.find(L'!')));
++    std::wstring display;
++    std::wstring icon;
++    base::win::RegKey key(HKEY_LOCAL_MACHINE,
++                          (std::wstring(kSyncRoots) + L"\\" + key_name).c_str(),
++                          KEY_READ);
++    key.ReadValue(L"DisplayNameResource", &display);
++    key.ReadValue(L"IconResource", &icon);
++    // The services the page knows keep their ids, for their download links.
++    const std::string lower = base::ToLowerASCII(provider);
++    std::string service = lower;
++    for (const char* known :
++         {"google", "proton", "onedrive", "dropbox", "icloud"}) {
++      if (lower.find(known) != std::string::npos) {
++        service = known;
++      }
++    }
++    // An "@file,-id" name is a resource reference; the provider's id reads
++    // well enough instead.
++    const std::string name = display.empty() || display[0] == L'@'
++                                 ? provider
++                                 : base::WideToUTF8(display);
++    add(service, name, base::FilePath(folder));
++    // The app's own logo, also for a drive found above (OneDrive's folder
++    // itself only shows a plain folder).
++    for (Drive& drive : found) {
++      if (drive.icon.empty() && base::FilePath::CompareEqualIgnoreCase(
++                                    drive.folder.value(), folder)) {
++        drive.icon = ResourceIconDataUrl(icon);
++      }
++    }
++  }
++
++  // Otherwise the icon Explorer shows: for Google Drive's letter, the drive's
++  // logo rather than My Drive's folder.
++  for (Drive& drive : found) {
++    if (drive.icon.empty()) {
++      const base::FilePath parent = drive.folder.DirName();
++      drive.icon = ShellIconDataUrl(
++          drive.service == "google" && parent == parent.DirName()
++              ? parent
++              : drive.folder);
++    }
++  }
+   return found;
+ }
+ 
+--- a/chrome/browser/hydrogen/folder_sync.h
++++ b/chrome/browser/hydrogen/folder_sync.h
+@@ -68,9 +68,13 @@ class FolderSync : public KeyedService {
+   };
+   // A cloud drive's own folder, as its app made it.
+   struct Drive {
+-    std::string service;  // "google", "proton", "onedrive", "dropbox", "icloud"
++    // "google", "proton", "onedrive", "dropbox", "icloud", or for another app
++    // syncing through Windows, its provider id in lower case.
++    std::string service;
+     std::string name;
+     base::FilePath folder;
++    // The folder's icon as Explorer shows it, a data: URL; may be empty.
++    std::string icon;
+   };
+ 
+   explicit FolderSync(Profile* profile);
+@@ -90,7 +94,8 @@ class FolderSync : public KeyedService {
+   const std::string& problem() const { return problem_; }
+   const std::vector<Device>& devices() const { return devices_; }
+ 
+-  // The cloud drives' folders on this computer. Blocks: call off the UI thread.
++  // The cloud drives' folders on this computer. Blocks: call on a COM task
++  // runner off the UI thread.
+   static std::vector<Drive> FindDrives();
+ 
+   // How the folder's key is unlocked: a sync_key method, or empty when it has
+--- a/chrome/browser/ui/toolbar/app_menu_model.cc
++++ b/chrome/browser/ui/toolbar/app_menu_model.cc
+@@ -135,6 +135,8 @@
+ #include "components/password_manager/core/common/password_manager_pref_names.h"
+ #include "components/prefs/pref_member.h"
+ #include "components/prefs/pref_service.h"
++#include "components/prefs/scoped_user_pref_update.h"
++#include "chrome/browser/ui/toolbar/toolbar_pref_names.h"
+ #include "components/profile_metrics/browser_profile_type.h"
+ #include "components/saved_tab_groups/public/features.h"
+ #include "components/send_tab_to_self/features.h"
+@@ -249,6 +251,15 @@ DEFINE_CLASS_ELEMENT_IDENTIFIER_VALUE(He
+ 
+ namespace {
+ 
++// Hydrogen: the security key panel's toolbar button, as kPinnedActions names
++// it. The pref rather than PinnedToolbarActionsModel, whose target depends on
++// this one's.
++std::optional<base::Value> KeyButtonId() {
++  std::optional<std::string> id =
++      actions::ActionIdMap::ActionIdToString(kActionSidePanelShowSecurityKey);
++  return id ? std::optional<base::Value>(std::move(*id)) : std::nullopt;
++}
++
+ ////////////////////////////////////////////////////////////////////////////////
+ // AddItemWithStringIdAndVectorIcon
+ void AddItemWithStringIdAndVectorIcon(ui::SimpleMenuModel* model,
+@@ -919,6 +930,8 @@ void ToolsMenuModel::Build(BrowserWindow
+                                      IDS_TASK_MANAGER,
+                                      vector_icons::kTableChartIcon);
+   }
++  // Hydrogen: brings back the button after it was unpinned.
++  AddCheckItem(IDC_HYDROGEN_KEY_BUTTON, u"Show security key button");
+ #if BUILDFLAG(IS_CHROMEOS)
+   AddItemWithStringId(IDC_TAKE_SCREENSHOT, IDS_TAKE_SCREENSHOT);
+ #endif
+@@ -1082,6 +1095,17 @@ void AppMenuModel::ExecuteCommand(int co
+ 
+   LogMenuMetrics(command_id);
+ 
++  if (command_id == IDC_HYDROGEN_KEY_BUTTON) {
++    if (std::optional<base::Value> id = KeyButtonId()) {
++      ScopedListPrefUpdate update(browser_->GetProfile()->GetPrefs(),
++                                  ::prefs::kPinnedActions);
++      if (!update->EraseValue(*id)) {
++        update->Append(std::move(*id));
++      }
++    }
++    return;
++  }
++
+   switch (command_id) {
+     case IDC_SHOW_BOOKMARK_SIDE_PANEL:
+     case IDC_SHOW_HISTORY_CLUSTERS_SIDE_PANEL:
+@@ -1823,6 +1847,11 @@ bool AppMenuModel::IsCommandIdChecked(in
+   if (command_id == IDC_PROFILING_ENABLED) {
+     return content::Profiling::BeingProfiled();
+   }
++  if (command_id == IDC_HYDROGEN_KEY_BUTTON) {
++    const std::optional<base::Value> id = KeyButtonId();
++    const base::ListValue& pinned = prefs->GetList(::prefs::kPinnedActions);
++    return id && std::ranges::find(pinned, *id) != pinned.end();
++  }
+   if (command_id == IDC_TOGGLE_REQUEST_TABLET_SITE) {
+     return chrome::IsRequestingTabletSite(browser_);
+   }
+@@ -1845,6 +1874,8 @@ bool AppMenuModel::IsCommandIdEnabled(in
+           IncognitoModePrefs::IncognitoModeType::kStandard);
+     case kOtherDeviceTabsMenuPlaceholder:
+       return base::FeatureList::IsEnabled(syncer::kCrossDeviceTabsInAppMenu);
++    case IDC_HYDROGEN_KEY_BUTTON:
++      return true;
+     default:
+       return chrome::IsCommandEnabled(browser_, command_id);
+   }
+--- a/chrome/browser/resources/settings/appearance_page/hydrogen_sync.css
++++ b/chrome/browser/resources/settings/appearance_page/hydrogen_sync.css
+@@ -186,6 +186,15 @@ li a:hover {
+   width: 28px;
+ }
+ 
++/* A drive's own logo, as Windows shows its folder; the letter mark is the
++   fallback. */
++.logo {
++  flex-shrink: 0;
++  height: 28px;
++  object-fit: contain;
++  width: 28px;
++}
++
+ .mark[data-service=google] {
+   --mark: #1a73e8;
+ }
+--- a/chrome/browser/resources/settings/appearance_page/hydrogen_sync.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/hydrogen_sync.html.ts
+@@ -60,8 +60,10 @@ ${this.drives_ ? html`${this.drives_.len
+   <div role="list" aria-label="Cloud drives on this computer">
+     ${this.drives_.map((item, index) => html`
+     <div class="drive" role="listitem">
++      ${item.icon ? html`
++      <img class="logo" src="${item.icon}" alt="">` : html`
+       <span class="mark" data-service="${item.service}" aria-hidden="true">
+-        ${item.name.charAt(0)}</span>
++        ${item.name.charAt(0)}</span>`}
+       <div class="text">
+         <div>${item.name}</div>
+         <div class="muted path">${item.folder}</div>
+--- a/chrome/browser/resources/settings/appearance_page/hydrogen_sync.ts
++++ b/chrome/browser/resources/settings/appearance_page/hydrogen_sync.ts
+@@ -39,6 +39,8 @@ export interface SyncDrive {
+   service: string;
+   name: string;
+   folder: string;
++  // The folder's icon as Windows shows it, a data: URL; may be empty.
++  icon: string;
+ }
+ 
+ // Offered for installing when not on this computer.
+--- a/chrome/browser/resources/settings/settings_menu/settings_menu.ts
++++ b/chrome/browser/resources/settings/settings_menu/settings_menu.ts
+@@ -100,6 +100,72 @@ export class SettingsMenuElement extends
+         }).toString();
+   }
+ 
++  // The form again, with a diagnostic report filled in too: the computer,
++  // graphics and Hydrogen's settings. Free text (paths, places, questions) is
++  // left out, only whether it is set.
++  private async bugReportWithDiagnostics_(): Promise<string> {
++    const lines = [loadTimeData.getString('aboutBrowserVersion')];
++    let windows = '';
++    try {
++      const data = await (navigator as Navigator & {
++                    userAgentData?: {
++                      getHighEntropyValues(hints: string[]):
++                          Promise<Record<string, string>>,
++                    },
++                  }).userAgentData?.getHighEntropyValues(
++                      ['platformVersion', 'architecture', 'bitness']);
++      if (data) {
++        // Windows 11 reports platform version 13 and up.
++        windows = parseInt(data['platformVersion']) >= 13 ? 'Windows 11' :
++                                                             'Windows 10';
++        lines.push(`OS: ${windows} (platform ${data['platformVersion']}, ${
++            data['architecture']} ${data['bitness']}-bit)`);
++      }
++    } catch {
++    }
++    const gl = document.createElement('canvas').getContext('webgl');
++    const debug = gl?.getExtension('WEBGL_debug_renderer_info');
++    lines.push(
++        `Graphics: ${
++            gl ? gl.getParameter(
++                     debug ? debug.UNMASKED_RENDERER_WEBGL : gl.RENDERER) :
++                 'WebGL unavailable'}`,
++        `Display: ${screen.width}x${screen.height} at ${
++            window.devicePixelRatio}x, ${
++            matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' :
++                                                                 'light'}`,
++        `Language: ${navigator.language}`, '', 'Settings:');
++    try {
++      const prefs = await chrome.settingsPrivate.getAllPrefs();
++      for (const pref of prefs) {
++        if (!/^(hydrogen|helium)\./.test(pref.key)) {
++          continue;
++        }
++        const value = pref.value;
++        // Only the assistant's keyword is a string that is never personal.
++        lines.push(`  ${pref.key}: ${
++            typeof value === 'boolean' || typeof value === 'number' ?
++                value :
++                pref.key === 'hydrogen.ai.default' ? JSON.stringify(value) :
++                Array.isArray(value)               ? `${value.length} entries` :
++                value                              ? '(set)' :
++                                                     '(empty)'}`);
++      }
++    } catch {
++      lines.push('  (unavailable)');
++    }
++    const params = new URLSearchParams({
++      template: 'bug-report.yml',
++      version: loadTimeData.getString('aboutBrowserVersion'),
++      diagnostics: lines.join('\n'),
++    });
++    if (windows) {
++      params.set('windows', windows);
++    }
++    return 'https://github.com/realCmdData/hydrogen/issues/new?' +
++        params.toString();
++  }
++
+   private metricsBrowserProxy_: MetricsBrowserProxy =
+       MetricsBrowserProxyImpl.getInstance();
+ 
+@@ -141,8 +207,16 @@ export class SettingsMenuElement extends
+    * accessibility purposes, taps are handled separately.
+    */
+   protected onLinkClick_(event: Event) {
+-    if ((event.target as HTMLElement)
+-            .matches('a:not(#extensionsLink):not(#bugReportLink)')) {
++    const target = event.target as HTMLElement;
++    if (target.closest('#bugReportLink')) {
++      // The plain link stays as the fallback if building the report fails.
++      event.preventDefault();
++      this.bugReportWithDiagnostics_().then(
++          url => window.open(url, '_blank'),
++          () => window.open(this.bugReportUrl_(), '_blank'));
++      return;
++    }
++    if (target.matches('a:not(#extensionsLink)')) {
+       event.preventDefault();
+     }
+   }
+--- a/chrome/browser/ui/webui/settings/hydrogen_sync_handler.cc
++++ b/chrome/browser/ui/webui/settings/hydrogen_sync_handler.cc
+@@ -8,6 +8,7 @@
+ 
+ #include "base/functional/bind.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "base/task/single_thread_task_runner.h"
+ #include "base/task/thread_pool.h"
+ #include "chrome/browser/hydrogen/folder_sync.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+@@ -160,8 +161,11 @@ void HydrogenSyncHandler::FileSelected(c
+ 
+ void HydrogenSyncHandler::HandleGetDrives(const base::ListValue& args) {
+   AllowJavascript();
+-  base::ThreadPool::PostTaskAndReplyWithResult(
+-      FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_VISIBLE},
++  // COM, for the drives' icons.
++  base::ThreadPool::CreateCOMSTATaskRunner(
++      {base::MayBlock(), base::TaskPriority::USER_VISIBLE})
++      ->PostTaskAndReplyWithResult(
++      FROM_HERE,
+       base::BindOnce(&hydrogen::FolderSync::FindDrives),
+       base::BindOnce(
+           [](base::WeakPtr<HydrogenSyncHandler> handler, base::Value callback,
+@@ -174,7 +178,8 @@ void HydrogenSyncHandler::HandleGetDrive
+               list.Append(base::DictValue()
+                               .Set("service", drive.service)
+                               .Set("name", drive.name)
+-                              .Set("folder", drive.folder.AsUTF8Unsafe()));
++                              .Set("folder", drive.folder.AsUTF8Unsafe())
++                              .Set("icon", drive.icon));
+             }
+             handler->ResolveJavascriptCallback(callback, list);
+           },

@@ -40,8 +40,13 @@ const el = `(() => {
   return walk(document);
 })()`;
 check('Settings shows the sync page', await settings.evaluate(`!!${el}?.state_?.available`));
-check('which looks for cloud drives on this computer',
-      Array.isArray(await waitForDrives()), null);
+const drives = await waitForDrives();
+check('which looks for cloud drives on this computer', Array.isArray(drives), null);
+// Each found drive shows the logo Windows has for its folder (on this PC
+// OneDrive, and apps registered through the cloud files API, are found).
+check('with each drive\'s own icon', Array.isArray(drives) &&
+      drives.every((d) => d.icon.startsWith('data:image/png;base64,')),
+      drives?.map((d) => `${d.name}: ${d.icon ? 'icon' : 'no icon'}`).join(', '));
 check('and offers what syncs', await settings.evaluate(`(() => {
   const page = ${el}.getRootNode().host;
   return ['Bookmarks', 'History', 'Open tabs'].every((label) =>
