@@ -1,0 +1,29 @@
+--- a/third_party/ublock/js/vapi-background-ext.js
++++ b/third_party/ublock/js/vapi-background-ext.js
+@@ -20,6 +20,7 @@
+ */
+ 
+ import { NetWithDNS } from './vapi-background-dns.js';
++import { hostnameFromNetworkURL } from './uri-utils.js';
+ 
+ /******************************************************************************/
+ 
+@@ -249,5 +250,18 @@ if (
+             return null;
+         }
+         return record;
++    }, details => {
++        // Hydrogen: the page itself doesn't wait for the lookup; its CNAME is
++        // never used (cnameIgnoreRootDocument). The lookup still starts, so the
++        // page's own subresources find it done or under way.
++        const net = vAPI.net;
++        if ( details.type !== 'main_frame' || !net.cnameIgnoreRootDocument ) {
++            return false;
++        }
++        const hn = hostnameFromNetworkURL(details.url);
++        if ( net.dnsShouldResolve(hn) && net.dnsFromCache(hn) === undefined ) {
++            net.dnsResolve(hn, details);
++        }
++        return true;
+     });
+ }
