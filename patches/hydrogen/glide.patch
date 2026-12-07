@@ -1,0 +1,544 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -11,6 +11,18 @@ source_set("color_math") {
+   ]
+ }
+ 
++source_set("motion") {
++  sources = [
++    "motion.cc",
++    "motion.h",
++  ]
++  public_deps = [
++    "//base",
++    "//ui/gfx/animation",
++  ]
++  deps = [ "//content/public/browser" ]
++}
++
+ source_set("prefs") {
+   sources = [
+     "prefs.cc",
+@@ -159,6 +171,7 @@ source_set("command_bar") {
+     "//url",
+   ]
+   deps = [
++    ":motion",
+     ":ai_keywords",
+     ":ai_services",
+     ":prefs",
+@@ -205,6 +218,7 @@ source_set("key_panel") {
+   ]
+   libs = [ "winscard.lib" ]
+   deps = [
++    ":motion",
+     ":prefs",
+     "//base",
+     "//base:i18n",
+@@ -239,6 +253,7 @@ source_set("workspaces") {
+     "workspaces.h",
+   ]
+   deps = [
++    ":motion",
+     ":prefs",
+     "//base",
+     "//cc/paint",
+@@ -312,6 +327,7 @@ source_set("window_features") {
+     "window_features.h",
+   ]
+   deps = [
++    ":motion",
+     ":ai_keywords",
+     ":ai_services",
+     ":color_math",
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -24,6 +24,7 @@
+ #include "chrome/browser/hydrogen/ai_prompt.h"
+ #include "chrome/browser/hydrogen/ai_services.h"
+ #include "chrome/browser/hydrogen/frame_surface.h"
++#include "chrome/browser/hydrogen/motion.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/search_engines/template_url_service_factory.h"
+@@ -137,8 +138,10 @@ constexpr size_t kRecentTabs = 6;
+ constexpr size_t kMatchingTabs = 3;
+ constexpr size_t kMatchingCommands = 3;
+ constexpr float kEnterScale = 0.97f;
+-constexpr base::TimeDelta kEnterTime = base::Milliseconds(180);
+-constexpr base::TimeDelta kExitTime = base::Milliseconds(120);
++// Opened from the keyboard many times a day, so it arrives quickly and leaves
++// quicker still.
++constexpr base::TimeDelta kEnterTime = motion::kEnterTime;
++constexpr base::TimeDelta kExitTime = motion::kQuick;
+ // Subzero Cherenkov's Arc Cyan.
+ constexpr SkColor kArcCyan = SkColorSetRGB(0x06, 0xB6, 0xD4);
+ 
+@@ -170,13 +173,6 @@ constexpr Command kCommands[] = {
+     {u"Task manager", IDC_TASK_MANAGER},
+ };
+ 
+-// Whether the box may move, and not only fade. PrefersReducedMotion() also
+-// honours Chromium's --force-prefers-reduced-motion.
+-bool Moves() {
+-  return gfx::Animation::ShouldRenderRichAnimation() &&
+-         !gfx::Animation::PrefersReducedMotion();
+-}
+-
+ bool HighContrast() {
+   return ui::NativeTheme::GetInstanceForNativeUi()->forced_colors() !=
+          ui::ColorProviderKey::ForcedColors::kNone;
+@@ -572,7 +568,7 @@ void CommandBar::Open() {
+   const bool in_place = IsOnNewTabPage();
+ 
+   // A bar that is still fading out comes back from where it is.
+-  const bool moves = Moves() && !in_place;
++  const bool moves = motion::Moves() && !in_place;
+   if (appearing) {
+     panel_->layer()->SetOpacity(0);
+     shadow->layer()->SetOpacity(0);
+@@ -600,11 +596,10 @@ void CommandBar::Open() {
+       .SetPreemptionStrategy(
+           ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
+       .Once()
+-      .SetDuration(in_place ? base::TimeDelta() : kEnterTime)
++      .SetDuration(in_place ? base::TimeDelta() : motion::Duration(kEnterTime))
+       .SetOpacity(panel_->layer(), 1.0f, gfx::Tween::EASE_OUT)
+       .SetOpacity(shadow->layer(), 1.0f, gfx::Tween::EASE_OUT)
+-      .SetTransform(panel_->layer(), gfx::Transform(),
+-                    gfx::Tween::FAST_OUT_SLOW_IN);
++      .SetTransform(panel_->layer(), gfx::Transform(), motion::kEnter);
+ }
+ 
+ void CommandBar::Close(bool focus_page) {
+@@ -641,7 +636,7 @@ void CommandBar::Close(bool focus_page)
+   // It leaves the way it came.
+   views::View* const shadow = widget_->GetContentsView()->children().front();
+   const gfx::Transform away =
+-      Moves()
++      motion::Moves()
+           ? gfx::GetScaleTransform(gfx::Point(panel_->width() / 2, 0),
+                                    kEnterScale)
+           : gfx::Transform();
+@@ -656,10 +651,10 @@ void CommandBar::Close(bool focus_page)
+           },
+           weak_factory_.GetWeakPtr()))
+       .Once()
+-      .SetDuration(kExitTime)
++      .SetDuration(motion::Duration(kExitTime))
+       .SetOpacity(panel_->layer(), 0.0f, gfx::Tween::EASE_IN)
+       .SetOpacity(shadow->layer(), 0.0f, gfx::Tween::EASE_IN)
+-      .SetTransform(panel_->layer(), away, gfx::Tween::FAST_OUT_LINEAR_IN);
++      .SetTransform(panel_->layer(), away, motion::kExit);
+ }
+ 
+ views::View* CommandBar::Anchor() const {
+--- a/chrome/browser/hydrogen/key_panel.cc
++++ b/chrome/browser/hydrogen/key_panel.cc
+@@ -29,6 +29,7 @@
+ #include "cc/paint/paint_flags.h"
+ #include "cc/paint/paint_shader.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/hydrogen/motion.h"
+ #include "chrome/browser/hydrogen/oath.h"
+ #include "chrome/browser/hydrogen/oath_key.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+@@ -182,11 +183,6 @@ constexpr char kFillScript[] = R"JS(((co
+   return true;
+ }))JS";
+ 
+-bool Moves() {
+-  return gfx::Animation::ShouldRenderRichAnimation() &&
+-         !gfx::Animation::PrefersReducedMotion();
+-}
+-
+ bool HighContrast() {
+   return ui::NativeTheme::GetInstanceForNativeUi()->forced_colors() !=
+          ui::ColorProviderKey::ForcedColors::kNone;
+@@ -1052,7 +1048,7 @@ class CredentialCard : public views::But
+     UpdateColors();
+     // Instant tactile press response (Apple Design §1), skipped with reduced
+     // motion. Always interruptible from the live layer transform.
+-    if (!Moves() || !layer() || width() <= 0 || height() <= 0) {
++    if (!motion::Moves() || !layer() || width() <= 0 || height() <= 0) {
+       return;
+     }
+     const bool pressed = GetState() == STATE_PRESSED;
+@@ -1064,11 +1060,9 @@ class CredentialCard : public views::But
+         .SetPreemptionStrategy(
+             ui::LayerAnimator::IMMEDIATELY_ANIMATE_TO_NEW_TARGET)
+         .Once()
+-        .SetDuration(pressed ? base::Milliseconds(80)
+-                             : base::Milliseconds(160))
++        .SetDuration(pressed ? motion::kPress : motion::kRelease)
+         .SetTransform(layer(), target,
+-                      pressed ? gfx::Tween::EASE_OUT
+-                              : gfx::Tween::FAST_OUT_SLOW_IN);
++                      pressed ? motion::kEnter : motion::kMove);
+   }
+ 
+   void OnThemeChanged() override {
+@@ -1292,7 +1286,7 @@ class KeyPanelView : public views::View,
+   // shows. Chromium keeps a panel that another one replaced, off screen.
+   void AddedToWidget() override {
+     tick_.Start(FROM_HERE,
+-                Moves() ? base::Milliseconds(100) : base::Seconds(1),
++                motion::Moves() ? base::Milliseconds(100) : base::Seconds(1),
+                 base::BindRepeating(&KeyPanelView::Tick,
+                                     base::Unretained(this)));
+     Tick();
+--- /dev/null
++++ b/chrome/browser/hydrogen/motion.cc
+@@ -0,0 +1,38 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/motion.h"
++
++#include "base/system/sys_info.h"
++#include "content/public/browser/gpu_data_manager.h"
++#include "ui/gfx/animation/animation.h"
++
++namespace hydrogen::motion {
++
++bool Lite() {
++  // 4 GB machines report a little less than 4096 MB.
++  static const bool small_machine = base::SysInfo::IsLowEndDevice() ||
++                                    base::SysInfo::NumberOfProcessors() <= 2 ||
++                                    base::SysInfo::AmountOfTotalPhysicalMemory()
++                                            .InMiB() <= 4096;
++  if (small_machine) {
++    return true;
++  }
++  content::GpuDataManager* const gpu = content::GpuDataManager::GetInstance();
++  return gpu && !gpu->HardwareAccelerationEnabled();
++}
++
++bool Animates() {
++  return gfx::Animation::ShouldRenderRichAnimation() && !Lite();
++}
++
++bool Moves() {
++  return Animates() && !gfx::Animation::PrefersReducedMotion();
++}
++
++base::TimeDelta Duration(base::TimeDelta duration) {
++  return Animates() ? duration : base::TimeDelta();
++}
++
++}  // namespace hydrogen::motion
+--- /dev/null
++++ b/chrome/browser/hydrogen/motion.h
+@@ -0,0 +1,60 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// Hydrogen's motion vocabulary: one set of durations and curves for the
++// browser's own animations, and one answer to whether they may run.
++//
++// Motion follows the input: it starts at once, decelerates into place and
++// can be retargeted midway (layer animations animate to the new target from
++// where they are). Things that enter decelerate (kEnter), things that leave
++// accelerate away (kExit), things that move on screen ease both ways (kMove).
++//
++// On a slow PC (Lite()) the browser's own motion is skipped: without GPU
++// compositing or with a couple of cores, every frame of a transition is a
++// software repaint competing with the page, so a 200 ms animation shows two
++// or three frames late and delays the input that follows. Arriving at once
++// reads as faster there.
++
++#ifndef CHROME_BROWSER_HYDROGEN_MOTION_H_
++#define CHROME_BROWSER_HYDROGEN_MOTION_H_
++
++#include "base/time/time.h"
++#include "ui/gfx/animation/tween.h"
++
++namespace hydrogen::motion {
++
++// Durations. UI motion stays under 300 ms.
++inline constexpr base::TimeDelta kPress = base::Milliseconds(80);
++inline constexpr base::TimeDelta kRelease = base::Milliseconds(160);
++inline constexpr base::TimeDelta kQuick = base::Milliseconds(100);
++inline constexpr base::TimeDelta kEnterTime = base::Milliseconds(150);
++inline constexpr base::TimeDelta kStandard = base::Milliseconds(200);
++inline constexpr base::TimeDelta kSlide = base::Milliseconds(260);
++inline constexpr base::TimeDelta kCrossFade = base::Milliseconds(240);
++
++// Curves.
++inline constexpr gfx::Tween::Type kEnter = gfx::Tween::EASE_OUT_3;
++inline constexpr gfx::Tween::Type kExit = gfx::Tween::FAST_OUT_LINEAR_IN;
++inline constexpr gfx::Tween::Type kMove = gfx::Tween::FAST_OUT_SLOW_IN;
++
++// A slow PC: Chromium's low-end device mode, no hardware acceleration, at
++// most two logical processors or at most 4 GB of memory. Read once, except
++// hardware acceleration, which Chromium can turn off while it runs.
++bool Lite();
++
++// Whether the browser's own animations run at all: Windows' "Animation
++// effects" on, and not Lite(). Fades that explain a change stay with reduced
++// motion; movement and scaling don't (Moves()).
++bool Animates();
++
++// Whether things may move or scale, and not only fade: Animates() and no
++// reduced motion (which also honours --force-prefers-reduced-motion).
++bool Moves();
++
++// `duration`, or none when nothing animates.
++base::TimeDelta Duration(base::TimeDelta duration);
++
++}  // namespace hydrogen::motion
++
++#endif  // CHROME_BROWSER_HYDROGEN_MOTION_H_
+--- a/chrome/browser/hydrogen/tint_controller.cc
++++ b/chrome/browser/hydrogen/tint_controller.cc
+@@ -14,6 +14,7 @@
+ #include "base/time/time.h"
+ #include "chrome/browser/hydrogen/color_math.h"
+ #include "chrome/browser/hydrogen/frame_surface.h"
++#include "chrome/browser/hydrogen/motion.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/wallpaper_palette.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -33,7 +34,7 @@ namespace hydrogen {
+ 
+ namespace {
+ 
+-constexpr base::TimeDelta kCrossFade = base::Milliseconds(300);
++constexpr base::TimeDelta kCrossFade = motion::kCrossFade;
+ // How much of the page's colour the strongest setting mixes in.
+ constexpr float kMaxAmount = 0.6f;
+ // Colours with less chroma than this don't tint.
+@@ -196,6 +197,12 @@ void TintController::Update() {
+   }
+   target_ = target;
+   animation_.Stop();
++  // Each step repaints all of the window's chrome: a slow PC gets the colour
++  // at once.
++  if (!motion::Animates()) {
++    Apply(1.0);
++    return;
++  }
+   animation_.Start();
+ }
+ 
+--- a/chrome/browser/hydrogen/workspace_switcher.cc
++++ b/chrome/browser/hydrogen/workspace_switcher.cc
+@@ -26,6 +26,7 @@
+ #include "ui/gfx/animation/tween.h"
+ #include "ui/gfx/font_list.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
++#include "chrome/browser/hydrogen/motion.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/workspaces.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -66,12 +67,6 @@ namespace {
+ constexpr int kChip = 28;
+ constexpr float kChipRadius = 8;
+ 
+-// Whether the pill may slide; otherwise it moves at once.
+-bool Moves() {
+-  return gfx::Animation::ShouldRenderRichAnimation() &&
+-         !gfx::Animation::PrefersReducedMotion();
+-}
+-
+ // A workspace's emoji. The showing one is full strength on the row's pill;
+ // the others rest a little faded and come up on hover.
+ class Chip : public views::Button {
+@@ -185,8 +180,8 @@ class WorkspaceSwitcher : public views::
+         .SetMainAxisAlignment(views::LayoutAlignment::kCenter)
+         .SetCrossAxisAlignment(views::LayoutAlignment::kCenter)
+         .SetDefault(views::kMarginsKey, gfx::Insets::VH(0, 1));
+-    slide_.SetSlideDuration(base::Milliseconds(280));
+-    slide_.SetTweenType(gfx::Tween::EASE_OUT_3);
++    slide_.SetSlideDuration(motion::kSlide);
++    slide_.SetTweenType(motion::kEnter);
+     GetViewAccessibility().SetRole(ax::mojom::Role::kGroup);
+     GetViewAccessibility().SetName(u"Workspaces");
+     registrar_.Init(browser->GetProfile()->GetPrefs());
+@@ -245,7 +240,7 @@ class WorkspaceSwitcher : public views::
+     // workspaces come or go, the places change, so it just moves.
+     slide_from_ = old_current;
+     if (old_current && current_ && *old_current != *current_ &&
+-        old_count == workspaces_.size() && Moves()) {
++        old_count == workspaces_.size() && motion::Moves()) {
+       slide_.Reset(0);
+       slide_.Show();
+     } else {
+--- a/chrome/browser/ui/animation/BUILD.gn
++++ b/chrome/browser/ui/animation/BUILD.gn
+@@ -26,6 +26,7 @@ source_set("animation") {
+   ]
+ 
+   deps = [
++    "//chrome/browser/hydrogen:motion",
+     "//chrome/browser/ui/browser_window",
+     "//ui/views",
+   ]
+--- a/chrome/browser/ui/animation/browser_animation_controller.cc
++++ b/chrome/browser/ui/animation/browser_animation_controller.cc
+@@ -22,6 +22,7 @@
+ #include "base/metrics/histogram_functions.h"
+ #include "base/scoped_observation.h"
+ #include "base/time/time.h"
++#include "chrome/browser/hydrogen/motion.h"
+ #include "chrome/browser/ui/animation/browser_animation_provider.h"
+ #include "chrome/browser/ui/animation/browser_animation_provider_internal.h"
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+@@ -491,7 +492,9 @@ class BrowserAnimationController::GroupD
+     current_motion_ = motion;
+     current_motion_info_ = std::move(motion_info);
+     UpdateCurrentValues(base::Milliseconds(0), 0.0, params);
+-    if (gfx::Animation::ShouldRenderRichAnimation()) {
++    // Hydrogen: these resize the page on every frame (the sidebar collapsing,
++    // side panels), which a slow PC can't keep up with; it jumps to the end.
++    if (hydrogen::motion::Animates()) {
+       MaybeCreateAnimator();
+       MaybeStartLogger();
+       animator_->Start(current_motion_info_.duration);
+--- a/chrome/browser/resources/settings/settings_page/settings_section.css
++++ b/chrome/browser/resources/settings/settings_page/settings_section.css
+@@ -40,15 +40,16 @@
+   }
+ }
+ 
+-/* Hydrogen: a section rises into place as it shows, as setup pages do. */
++/* Hydrogen: a section rises into place as it shows, as setup pages do: quickly,
++ * since it shows on every move through Settings, and decelerating. */
+ :host(:not([hidden])) {
+-  animation: hydrogen-section-in 420ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
++  animation: hydrogen-section-in 260ms cubic-bezier(0.23, 1, 0.32, 1) both;
+ }
+ 
+ @keyframes hydrogen-section-in {
+   from {
+     opacity: 0;
+-    translate: 0 12px;
++    translate: 0 8px;
+   }
+ }
+ 
+--- a/chrome/browser/resources/settings/settings_page/settings_subpage.css
++++ b/chrome/browser/resources/settings/settings_page/settings_subpage.css
+@@ -21,6 +21,9 @@
+   position: absolute;
+   right: 0;
+   top: 0;
++  /* Hydrogen: see hydrogen-subpage-in below. */
++  --hydrogen-push: 16px;
++  animation: hydrogen-subpage-in 260ms cubic-bezier(0.23, 1, 0.32, 1) both;
+ }
+ 
+ :host-context([settings-refresh-2026]) {
+@@ -43,6 +46,28 @@
+   }
+ }
+ 
++/* Hydrogen: a subpage comes in from the side it leads to, the way one goes
++ * deeper; going back, the section rises in again. Only a fade with reduced
++ * motion. */
++:host-context([dir=rtl]) {
++  --hydrogen-push: -16px;
++}
++
++@keyframes hydrogen-subpage-in {
++  from {
++    opacity: 0;
++    translate: var(--hydrogen-push) 0;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  @keyframes hydrogen-subpage-in {
++    from {
++      opacity: 0;
++    }
++  }
++}
++
+ :host(:not(.multi-card)) {
+   background-color: var(--cr-card-background-color);
+   box-shadow: var(--cr-card-shadow);
+--- a/chrome/browser/ui/views/tabs/common/BUILD.gn
++++ b/chrome/browser/ui/views/tabs/common/BUILD.gn
+@@ -101,6 +101,7 @@ source_set("impl") {
+     "//cc/paint",
+     "//chrome/app/theme:theme_resources",
+     "//chrome/browser/hydrogen:color_math",
++    "//chrome/browser/hydrogen:motion",
+     "//chrome/browser/hydrogen:prefs",
+     "//chrome/browser/ui/helium:helium_layout_state_controller",
+     "//chrome/browser/ui/views/helium:native_frame_materials",
+--- a/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_collection_animating_layout_manager.cc
+@@ -11,6 +11,7 @@
+ #include "base/check_deref.h"
+ #include "base/containers/flat_map.h"
+ #include "base/containers/flat_set.h"
++#include "chrome/browser/hydrogen/motion.h"
+ #include "third_party/abseil-cpp/absl/container/inlined_vector.h"
+ #include "ui/base/class_property.h"
+ #include "ui/compositor/layer.h"
+@@ -98,8 +99,10 @@ TabCollectionAnimatingLayoutManager::Ani
+     views::View& view)
+     : views::AnimationDelegateViews(&view) {
+   animation_.SetSlideDuration(
+-      gfx::Animation::RichAnimationDuration(base::Milliseconds(200)));
+-  animation_.SetTweenType(gfx::Tween::EASE_IN_OUT);
++      hydrogen::motion::Duration(hydrogen::motion::kStandard));
++  // Hydrogen: tabs set off at once and settle softly; a slow PC lays them out
++  // at once.
++  animation_.SetTweenType(hydrogen::motion::kMove);
+ }
+ 
+ TabCollectionAnimatingLayoutManager::AnimationCoordinator::
+@@ -155,7 +158,7 @@ void TabCollectionAnimatingLayoutManager
+     }
+     animation_.Reset(0.0);
+     animation_.SetSlideDuration(
+-        gfx::Animation::RichAnimationDuration(base::Milliseconds(200)));
++        hydrogen::motion::Duration(hydrogen::motion::kStandard));
+     animation_.Show();
+   } else {
+     // We are still early in the animation. Simply update the starting offset
+@@ -263,7 +266,7 @@ bool TabCollectionAnimatingLayoutManager
+   // Do not attempt to animate opacity for views reparented from another
+   // collection.
+   if (!view->GetProperty(kPreviousCollectionBounds) &&
+-      !delegate_->IsViewDragging(*view) &&
++      !delegate_->IsViewDragging(*view) && hydrogen::motion::Animates() &&
+       delegate_->ShouldAnimateOpacityForAddAndRemove(*view)) {
+     // Added views should animate opacity from invisible to fully opaque.
+     view->SetPaintToLayer();
+@@ -645,7 +648,9 @@ void TabCollectionAnimatingLayoutManager
+   child_view->SetFocusBehavior(views::View::FocusBehavior::NEVER);
+   child_view->SetProperty(kPendingDeletion, true);
+ 
+-  if (delegate_->ShouldAnimateOpacityForAddAndRemove(*child_view)) {
++  // Hydrogen: no layer for a fade that a slow PC skips.
++  if (hydrogen::motion::Animates() &&
++      delegate_->ShouldAnimateOpacityForAddAndRemove(*child_view)) {
+     // Removed views should animate opacity from fully opaque to invisible.
+     child_view->SetPaintToLayer();
+     child_view->layer()->SetFillsBoundsOpaquely(false);
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -19,6 +19,7 @@
+ #include "chrome/browser/glic/browser_ui/tab_underline_controller.h"
+ #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
+ #include "chrome/browser/glic/public/glic_enabling.h"
++#include "chrome/browser/hydrogen/motion.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/title_badge.h"
+ #include "chrome/browser/profiles/profile.h"
+@@ -374,7 +375,8 @@ TabView::TabView(TabCollectionNode* coll
+                               base::Unretained(this)),
+           // TODO(crbug.com/467733947): Hook up metrics logging callback.
+           base::DoNothingAs<void(views::View*, const ui::MouseEvent&)>()))),
+-      hover_controller_(gfx::Animation::ShouldRenderRichAnimation()
++      // Hydrogen: a slow PC shows hover at once.
++      hover_controller_(hydrogen::motion::Animates()
+                             ? std::make_unique<GlowHoverController>(
+                                   this,
+                                   kGlowHoverAnimationDuration)

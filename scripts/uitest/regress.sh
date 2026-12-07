@@ -94,6 +94,9 @@ for m in moves fades reopen; do
   M=--ui-slow-animations; [ $m = fades ] && M="$M --force-prefers-reduced-motion"
   start "m-$m" '{}' $M http://shop.test:8765/bg.html; timeout 60 python barmotion.py "$PID" $m || status=1; stop
 done
+export HYDROGEN_LOWEND=1
+start m-lite '{}' --ui-slow-animations http://shop.test:8765/bg.html; timeout 90 python barmotion.py "$PID" lite || status=1; stop
+unset HYDROGEN_LOWEND
 echo "== pinned list, then after a restart"
 SHOTS="$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uitest"
 start r11 '{}' "http://shop.test:8765/links.html"; timeout 200 node pinlist.mjs "$(port r11)" "$PID" first "$(cygpath -w "$SHOTS")" || status=1; stop

@@ -3,7 +3,10 @@ and closes. The first opening in a window is the one tested: it once appeared in
 one step. The browser needs --ui-slow-animations and a page whose colour differs
 from the box.
 
-  python barmotion.py <pid> moves|fades|reopen
+  python barmotion.py <pid> moves|fades|reopen|lite
+
+lite: a browser started with HYDROGEN_LOWEND=1, where the bar arrives and
+leaves in one step (hydrogen/motion.h).
 """
 import subprocess
 import sys
@@ -74,6 +77,17 @@ if mode == 'reopen':
     lowest = min(seen)
     check('a bar that is fading out comes back from where it is', 0.1 < lowest < 0.95 and seen[-1] > 0.98,
           (round(lowest, 2), round(seen[-1], 2)))
+    sys.exit(bool(failures))
+
+if mode == 'lite':
+    for name, combo in (('first opening', 'ctrl+t'), ('closing', 'esc')):
+        frames = capture([(0, combo)])
+        after = print_window(hwnd, rect)
+        if combo == 'ctrl+t':
+            opened = after
+        seen = measure(frames, closed, opened)
+        between = sorted({round(s, 2) for s, _ in seen if 0.08 < s < 0.92})
+        check(f'{name}: on a slow PC the box comes in one step', len(between) <= 1, between)
     sys.exit(bool(failures))
 
 for name, combo in (('first opening', 'ctrl+t'), ('closing', 'esc')):
