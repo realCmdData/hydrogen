@@ -1,0 +1,1407 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -247,9 +247,12 @@ source_set("workspaces") {
+     "//chrome/browser/ui:browser_tabrestore",
+     "//chrome/browser/ui:browser_tabstrip",
+     "//chrome/browser/ui/browser_window",
++    "//chrome/browser/ui/tabs",
++    "//chrome/browser/ui/tabs:tab_group",
+     "//chrome/browser/ui/tabs:tab_strip",
+     "//chrome/common:constants",
+     "//components/prefs",
++    "//components/tab_groups",
+     "//components/tabs:public",
+     "//content/public/browser",
+     "//ui/accessibility",
+@@ -279,6 +282,7 @@ source_set("folder_sync") {
+   ]
+   deps = [
+     ":prefs",
++    ":workspaces",
+     "//chrome/browser/bookmarks",
+     "//chrome/browser/history",
+     "//chrome/browser/ui/browser_window",
+--- a/chrome/browser/hydrogen/folder_sync.cc
++++ b/chrome/browser/hydrogen/folder_sync.cc
+@@ -42,6 +42,7 @@
+ #include "chrome/browser/history/history_service_factory.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/sync_key.h"
++#include "chrome/browser/hydrogen/workspaces.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+@@ -120,6 +121,8 @@ std::string ResourceIconDataUrl(const st
+ constexpr char kBookmarksHash[] = "bookmarks_hash";
+ constexpr char kBookmarksAt[] = "bookmarks_at";
+ constexpr char kMergedAt[] = "merged_at";
++constexpr char kWorkspacesHash[] = "workspaces_hash";
++constexpr char kWorkspacesAt[] = "workspaces_at";
+ 
+ scoped_refptr<base::SequencedTaskRunner> FileRunner() {
+   static base::NoDestructor<scoped_refptr<base::SequencedTaskRunner>> runner(
+@@ -403,6 +406,28 @@ std::optional<base::Time> TimeAt(const b
+   return value ? base::ValueToTime(*value) : std::nullopt;
+ }
+ 
++// The hash of what workspaces hold, without what changes by itself: page
++// titles, such as an unread count, and when they were written.
++std::string WorkspacesHash(const base::DictValue& workspaces) {
++  base::DictValue shape = workspaces.Clone();
++  shape.Remove("at");
++  if (base::ListValue* const spaces = shape.FindList("spaces")) {
++    for (base::Value& space : *spaces) {
++      base::ListValue* const tabs =
++          space.is_dict() ? space.GetDict().FindList("tabs") : nullptr;
++      if (!tabs) {
++        continue;
++      }
++      for (base::Value& tab : *tabs) {
++        if (tab.is_dict()) {
++          tab.GetDict().Remove("title");
++        }
++      }
++    }
++  }
++  return Hash(base::Value(std::move(shape)));
++}
++
+ }  // namespace
+ 
+ FolderSync::FolderSync(Profile* profile) : profile_(profile) {
+@@ -646,6 +671,15 @@ void FolderSync::OnRead(base::DictValue
+     state.Remove(kMergedAt);
+     prefs->SetDict(kSyncStatePref, std::move(state));
+   }
++  if (sync_tabs) {
++    payload.Set("workspaces", MergeWorkspaces(remotes));
++  } else {
++    // As with bookmarks: when tabs come back, the other computers' win.
++    base::DictValue state = prefs->GetDict(kSyncStatePref).Clone();
++    state.Remove(kWorkspacesHash);
++    state.Remove(kWorkspacesAt);
++    prefs->SetDict(kSyncStatePref, std::move(state));
++  }
+ 
+   base::ListValue tabs;
+   for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
+@@ -833,6 +867,63 @@ base::DictValue FolderSync::MergeBookmar
+   return tree;
+ }
+ 
++base::DictValue FolderSync::MergeWorkspaces(
++    const std::vector<base::DictValue>& remotes) {
++  PrefService* const prefs = profile_->GetPrefs();
++  base::DictValue state = prefs->GetDict(kSyncStatePref).Clone();
++  const base::Time now = base::Time::Now();
++
++  base::DictValue workspaces = SnapshotWorkspaces(profile_);
++  std::string hash = WorkspacesHash(workspaces);
++  const std::string* const known_hash = state.FindString(kWorkspacesHash);
++  base::Time changed_at = TimeAt(state, kWorkspacesAt).value_or(base::Time());
++  // Joining: the other computers' workspaces win. Starting: the windows can
++  // differ from what was synced without anyone having changed anything (when
++  // the session isn't restored, say); that isn't news for the others, and the
++  // synced workspaces bring the tabs back.
++  const bool joining = !known_hash;
++  const bool starting = !workspaces_seen_;
++  workspaces_seen_ = true;
++  if (joining) {
++    changed_at = base::Time();
++  } else if (*known_hash != hash && !starting) {
++    changed_at = now;
++  }
++
++  // The computer whose workspaces changed last; when starting, also one that
++  // only has the same changes as this one.
++  const base::DictValue* newest = nullptr;
++  base::Time newest_at = changed_at;
++  for (const base::DictValue& remote : remotes) {
++    const base::DictValue* const synced = remote.FindDict("workspaces");
++    const std::optional<base::Time> at =
++        synced ? TimeAt(*synced, "at") : std::nullopt;
++    if (at && *at <= now + base::Days(1) &&
++        (*at > newest_at || (starting && !newest && *at == newest_at))) {
++      newest = synced;
++      newest_at = *at;
++    }
++  }
++
++  if (newest && WorkspacesHash(*newest) != hash) {
++    if (ApplyWorkspaces(profile_, *newest)) {
++      workspaces = SnapshotWorkspaces(profile_);
++      hash = WorkspacesHash(workspaces);
++      changed_at = newest_at;
++    }
++  } else if (newest) {
++    changed_at = newest_at;
++  } else if (joining) {
++    changed_at = now;
++  }
++
++  state.Set(kWorkspacesHash, hash);
++  state.Set(kWorkspacesAt, base::TimeToValue(changed_at));
++  prefs->SetDict(kSyncStatePref, std::move(state));
++  workspaces.Set("at", base::TimeToValue(changed_at));
++  return workspaces;
++}
++
+ void FolderSync::OnWritten(std::string problem) {
+   busy_ = false;
+   if (!problem.empty()) {
+--- a/chrome/browser/hydrogen/folder_sync.h
++++ b/chrome/browser/hydrogen/folder_sync.h
+@@ -17,7 +17,11 @@
+ // - bookmarks: the newest computer's bookmarks bar and other bookmarks win,
+ //   but bookmarks added here since the last merge are kept, so nothing added
+ //   anywhere gets lost; deletions travel;
+-// - open tabs: listed per computer in Settings.
++// - open tabs: the workspaces with their tabs, groups and, where a workspace
++//   says so, its Essentials and pinned list. The computer where they changed
++//   last wins, and the others become the same: missing tabs open unloaded,
++//   tabs it closed close (History keeps them). Each computer's tabs are also
++//   listed in Settings.
+ // Each of the three can be left out (kSyncBookmarksPref and the others): then
+ // it is neither written nor taken from the other computers.
+ 
+@@ -133,6 +137,9 @@ class FolderSync : public KeyedService {
+   void MergeHistory(const std::vector<base::DictValue>& remotes,
+                     const base::DictValue& local_times);
+   base::DictValue MergeBookmarks(const std::vector<base::DictValue>& remotes);
++  // Takes the newest computer's workspaces if they changed after this one's,
++  // and returns this one's to write.
++  base::DictValue MergeWorkspaces(const std::vector<base::DictValue>& remotes);
+   void Notify();
+   // One of the what-syncs prefs changed.
+   void OnChoiceChanged();
+@@ -141,6 +148,8 @@ class FolderSync : public KeyedService {
+   std::vector<uint8_t> key_;
+   bool busy_ = false;
+   base::Time last_sync_;
++  // Whether workspaces were merged since the browser started.
++  bool workspaces_seen_ = false;
+   std::string problem_;
+   std::vector<Device> devices_;
+   base::RepeatingTimer timer_;
+--- a/chrome/browser/hydrogen/workspace_switcher.cc
++++ b/chrome/browser/hydrogen/workspace_switcher.cc
+@@ -198,7 +198,14 @@ class WorkspaceSwitcher : public views::
+   }
+ 
+  private:
+-  enum Command { kRename = 1, kRemove, kEmojiMenu, kFirstEmoji = 100 };
++  enum Command {
++    kRename = 1,
++    kRemove,
++    kEmojiMenu,
++    kSyncEssentials,
++    kSyncPinned,
++    kFirstEmoji = 100
++  };
+ 
+   void Rebuild() {
+     menu_anchor_ = nullptr;
+@@ -310,6 +317,11 @@ class WorkspaceSwitcher : public views::
+                                  base::UTF8ToUTF16(kWorkspaceEmojis[i]));
+     }
+     menu_model_->AddSubMenu(kEmojiMenu, u"Emoji", emoji_model_.get());
++    // What folder sync carries of this workspace besides its tabs.
++    menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
++    menu_model_->AddCheckItem(kSyncEssentials, u"Sync Essentials");
++    menu_model_->AddCheckItem(kSyncPinned, u"Sync pinned tabs");
++    menu_model_->AddSeparator(ui::NORMAL_SEPARATOR);
+     menu_model_->AddItem(
+         kRemove, u"Remove “" + base::UTF8ToUTF16(workspaces_[index].name) +
+                      u"”, keeping its tabs");
+@@ -322,6 +334,12 @@ class WorkspaceSwitcher : public views::
+ 
+   // ui::SimpleMenuModel::Delegate:
+   bool IsCommandIdChecked(int command_id) const override {
++    if (menu_index_ < workspaces_.size() &&
++        (command_id == kSyncEssentials || command_id == kSyncPinned)) {
++      return command_id == kSyncEssentials
++                 ? workspaces_[menu_index_].sync_essentials
++                 : workspaces_[menu_index_].sync_pinned;
++    }
+     const size_t emoji = static_cast<size_t>(command_id - kFirstEmoji);
+     return command_id >= kFirstEmoji && emoji < std::size(kWorkspaceEmojis) &&
+            menu_index_ < workspaces_.size() &&
+@@ -347,6 +365,21 @@ class WorkspaceSwitcher : public views::
+               },
+               browser_->GetProfile()->GetWeakPtr(), workspace.id,
+               std::string(kWorkspaceEmojis[emoji])));
++    } else if (command_id == kSyncEssentials || command_id == kSyncPinned) {
++      const bool list = command_id == kSyncPinned;
++      const bool on =
++          !(list ? workspace.sync_pinned : workspace.sync_essentials);
++      // Posted: the change rebuilds this row, the menu's owner included.
++      base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++          FROM_HERE,
++          base::BindOnce(
++              [](base::WeakPtr<Profile> profile, std::string id, bool list,
++                 bool on) {
++                if (profile) {
++                  SetWorkspacePinSync(profile.get(), id, list, on);
++                }
++              },
++              browser_->GetProfile()->GetWeakPtr(), workspace.id, list, on));
+     } else if (command_id == kRename && menu_anchor_) {
+       ShowRenameBubble(menu_anchor_, browser_->GetProfile(), workspace);
+     } else if (command_id == kRemove) {
+--- a/chrome/browser/hydrogen/workspaces.cc
++++ b/chrome/browser/hydrogen/workspaces.cc
+@@ -19,11 +19,17 @@
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
++#include "chrome/browser/ui/tabs/helium_pins_service.h"
++#include "chrome/browser/ui/tabs/pinned_tab_service_factory.h"
+ #include "chrome/browser/ui/tabs/tab_enums.h"
++#include "chrome/browser/ui/tabs/tab_group_model.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model.h"
+ #include "chrome/common/pref_names.h"
+ #include "chrome/common/webui_url_constants.h"
+ #include "components/prefs/pref_service.h"
++#include "components/tab_groups/tab_group_color.h"
++#include "components/tab_groups/tab_group_visual_data.h"
++#include "components/tabs/public/tab_group.h"
+ #include "components/tabs/public/tab_interface.h"
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/visibility.h"
+@@ -43,6 +49,18 @@ constexpr char kUrl[] = "url";
+ constexpr char kTitle[] = "title";
+ constexpr char kActive[] = "active";
+ constexpr char kToken[] = "token";
++constexpr char kGroup[] = "group";
++constexpr char kColor[] = "color";
++constexpr char kSyncEssentials[] = "sync_essentials";
++constexpr char kSyncPinned[] = "sync_pinned";
++constexpr char kSpaces[] = "spaces";
++// Whether a pin is a row of the pinned list rather than a tile, as the pin
++// list stores it.
++constexpr char kListPin[] = "list";
++
++// Tabs of a workspace left this recently stay when memory runs short, so that
++// switching back and forth never reloads them.
++constexpr base::TimeDelta kMinimumKeep = base::Minutes(2);
+ 
+ base::DictValue* Find(base::ListValue& spaces, const std::string& id) {
+   for (base::Value& space : spaces) {
+@@ -87,6 +105,21 @@ std::vector<BrowserWindowInterface*> Win
+   return windows;
+ }
+ 
++// The normal window of profile that was active last, if any.
++BrowserWindowInterface* LastWindow(Profile* profile) {
++  BrowserWindowInterface* found = nullptr;
++  ForEachCurrentBrowserWindowInterfaceOrderedByActivation(
++      [&](BrowserWindowInterface* browser) {
++        if (browser->GetProfile() == profile &&
++            browser->GetType() == BrowserWindowInterface::TYPE_NORMAL) {
++          found = browser;
++          return false;
++        }
++        return true;
++      });
++  return found;
++}
++
+ std::set<std::string> KeptTokens(const std::vector<BrowserWindowInterface*>&
+                                      windows,
+                                  const std::string& id) {
+@@ -107,6 +140,271 @@ void Freeze(content::WebContents* conten
+   contents->SetPageFrozen(true);
+ }
+ 
++// The page a tab shows, also while it's unloaded.
++GURL PageUrl(content::WebContents* contents) {
++  const content::NavigationEntry* const entry =
++      contents->GetController().GetLastCommittedEntry();
++  return entry ? entry->GetVirtualURL() : contents->GetVisibleURL();
++}
++
++// The group of the tab at index, as page records keep it; empty if none.
++base::DictValue GroupRecord(TabStripModel* model, int index) {
++  const std::optional<tab_groups::TabGroupId> group =
++      model->GetTabGroupForTab(index);
++  const TabGroup* const data =
++      group ? model->group_model()->GetTabGroup(*group) : nullptr;
++  if (!data) {
++    return base::DictValue();
++  }
++  return base::DictValue()
++      .Set(kId, group->ToString())
++      .Set(kTitle, base::UTF16ToUTF8(data->visual_data()->title()))
++      .Set(kColor, static_cast<int>(data->visual_data()->color()));
++}
++
++// Puts tabs into the groups their records name, in their window: a group with
++// the same name and colour, or a new one. With `ungroup`, tabs without one
++// leave theirs.
++void Regroup(TabStripModel* model,
++             const std::vector<std::pair<tabs::TabHandle, base::DictValue>>&
++                 tabs,
++             bool ungroup) {
++  std::map<std::string, std::vector<tabs::TabHandle>> members;
++  std::map<std::string, tab_groups::TabGroupVisualData> visuals;
++  std::vector<int> loose;
++  for (const auto& [handle, group] : tabs) {
++    tabs::TabInterface* const tab = handle.Get();
++    const int index = tab ? model->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++    if (index == TabStripModel::kNoTab || model->IsTabPinned(index)) {
++      continue;
++    }
++    const std::string* const id = group.FindString(kId);
++    const std::string* const title = group.FindString(kTitle);
++    const int color = group.FindInt(kColor).value_or(0);
++    if (!id || !title || color < 0 ||
++        color >= static_cast<int>(tab_groups::TabGroupColorId::kNumEntries)) {
++      if (ungroup && model->GetTabGroupForTab(index)) {
++        loose.push_back(index);
++      }
++      continue;
++    }
++    members[*id].push_back(handle);
++    visuals.insert_or_assign(
++        *id, tab_groups::TabGroupVisualData(
++                 base::UTF8ToUTF16(*title),
++                 static_cast<tab_groups::TabGroupColorId>(color)));
++  }
++  if (!loose.empty()) {
++    std::ranges::sort(loose);
++    model->RemoveFromGroup(loose);
++  }
++  for (const auto& [id, handles] : members) {
++    const tab_groups::TabGroupVisualData& visual = visuals.at(id);
++    std::optional<tab_groups::TabGroupId> existing;
++    for (const tab_groups::TabGroupId& group :
++         model->group_model()->ListTabGroups()) {
++      const tab_groups::TabGroupVisualData* const data =
++          model->group_model()->GetTabGroup(group)->visual_data();
++      if (data->title() == visual.title() && data->color() == visual.color()) {
++        existing = group;
++        break;
++      }
++    }
++    // Fresh indices: grouping moves tabs.
++    std::vector<int> indices;
++    for (const tabs::TabHandle& handle : handles) {
++      tabs::TabInterface* const tab = handle.Get();
++      const int index =
++          tab ? model->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++      if (index != TabStripModel::kNoTab &&
++          (!existing || model->GetTabGroupForTab(index) != existing)) {
++        indices.push_back(index);
++      }
++    }
++    if (indices.empty()) {
++      continue;
++    }
++    std::ranges::sort(indices);
++    if (existing) {
++      model->AddToExistingGroup(indices, *existing);
++    } else {
++      model->ChangeTabGroupVisuals(model->AddToNewGroup(indices), visual,
++                                   /*is_customized=*/true);
++    }
++  }
++}
++
++// What sync carries of a page record: a web page with its title and group.
++std::optional<base::DictValue> SyncedPage(const GURL& url,
++                                          const std::string& title,
++                                          const base::DictValue& group) {
++  if (!url.SchemeIsHTTPOrHTTPS()) {
++    return std::nullopt;
++  }
++  base::DictValue page =
++      base::DictValue().Set(kUrl, url.spec()).Set(kTitle, title);
++  if (!group.empty()) {
++    page.Set(kGroup, group.Clone());
++  }
++  return page;
++}
++
++// The pins of `from` that are tiles (`tiles`) or rows of the pinned list
++// (`list`), appended to `tiles_out` and `list_out`.
++void TakePinKinds(const base::ListValue* from,
++                  bool tiles,
++                  bool list,
++                  base::ListValue& tiles_out,
++                  base::ListValue& list_out) {
++  if (!from) {
++    return;
++  }
++  for (const base::Value& pin : *from) {
++    if (!pin.is_dict()) {
++      continue;
++    }
++    const bool is_list = pin.GetDict().FindBool(kListPin).value_or(false);
++    if (is_list ? list : tiles) {
++      (is_list ? list_out : tiles_out).Append(pin.Clone());
++    }
++  }
++}
++
++// The pins a workspace syncs, tiles first as the pin list keeps them.
++base::ListValue SyncedPins(const base::ListValue* pins,
++                           bool essentials,
++                           bool pinned) {
++  base::ListValue tiles;
++  base::ListValue list;
++  TakePinKinds(pins, essentials, pinned, tiles, list);
++  for (base::Value& pin : list) {
++    tiles.Append(std::move(pin));
++  }
++  return tiles;
++}
++
++// A workspace's pins after sync: the kinds it syncs from `synced`, the others
++// from `local`.
++base::ListValue MergePins(const base::ListValue* synced,
++                          const base::ListValue* local,
++                          bool essentials,
++                          bool pinned) {
++  base::ListValue tiles;
++  base::ListValue list;
++  TakePinKinds(synced, essentials, pinned, tiles, list);
++  TakePinKinds(local, !essentials, !pinned, tiles, list);
++  for (base::Value& pin : list) {
++    tiles.Append(std::move(pin));
++  }
++  return tiles;
++}
++
++std::vector<std::string> PageUrls(const base::ListValue* pages) {
++  std::vector<std::string> urls;
++  if (!pages) {
++    return urls;
++  }
++  for (const base::Value& page : *pages) {
++    const std::string* const url =
++        page.is_dict() ? page.GetDict().FindString(kUrl) : nullptr;
++    if (url && GURL(*url).SchemeIsHTTPOrHTTPS()) {
++      urls.push_back(*url);
++    }
++  }
++  return urls;
++}
++
++// Makes the showing workspace's web pages in profile's windows those of
++// `pages`, in their order and groups: missing ones open unloaded in browser,
++// others close. Other tabs, such as the New Tab page, stay.
++void MirrorPages(Profile* profile,
++                 BrowserWindowInterface* browser,
++                 const base::ListValue& pages) {
++  struct Open {
++    tabs::TabHandle handle;
++    std::string url;
++    bool matched = false;
++  };
++  std::vector<Open> open;
++  for (BrowserWindowInterface* window : Windows(profile, browser)) {
++    TabStripModel* const model = window->GetTabStripModel();
++    for (int i = model->IndexOfFirstNonPinnedTab(); i < model->count(); ++i) {
++      tabs::TabInterface* const tab = model->GetTabAtIndex(i);
++      const GURL url = PageUrl(tab->GetContents());
++      if (url.SchemeIsHTTPOrHTTPS()) {
++        open.push_back({tab->GetHandle(), url.spec()});
++      }
++    }
++  }
++
++  TabStripModel* const model = browser->GetTabStripModel();
++  std::vector<std::pair<tabs::TabHandle, base::DictValue>> wanted;
++  for (const base::Value& value : pages) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& page = value.GetDict();
++    const std::string* const url = page.FindString(kUrl);
++    const std::string* const title = page.FindString(kTitle);
++    const GURL page_url(url ? *url : std::string());
++    if (!page_url.SchemeIsHTTPOrHTTPS()) {
++      continue;
++    }
++    const base::DictValue* const group = page.FindDict(kGroup);
++    const auto match = std::ranges::find_if(open, [&](const Open& tab) {
++      return !tab.matched && tab.url == page_url.spec();
++    });
++    if (match != open.end()) {
++      match->matched = true;
++      wanted.emplace_back(match->handle,
++                          group ? group->Clone() : base::DictValue());
++      continue;
++    }
++    content::WebContents* const contents = chrome::AddDeferredTab(
++        browser, page_url,
++        title ? base::UTF8ToUTF16(*title) : std::u16string(), model->count(),
++        /*pin=*/false);
++    if (tabs::TabInterface* const tab =
++            tabs::TabInterface::MaybeGetFromContents(contents)) {
++      wanted.emplace_back(tab->GetHandle(),
++                          group ? group->Clone() : base::DictValue());
++    }
++  }
++
++  // The pages that weren't synced close, unless a page asks first, or it's
++  // the last tab of its window. Ctrl+Shift+T and History bring them back.
++  for (const Open& tab : open) {
++    tabs::TabInterface* const gone = tab.handle.Get();
++    if (tab.matched || !gone) {
++      continue;
++    }
++    TabStripModel* const tab_model =
++        gone->GetBrowserWindowInterface()->GetTabStripModel();
++    const int index = tab_model->GetIndexOfTab(gone);
++    if (index == TabStripModel::kNoTab || tab_model->count() <= 1 ||
++        gone->GetContents()->NeedToFireBeforeUnloadOrUnloadEvents()) {
++      continue;
++    }
++    tab_model->CloseWebContentsAt(index,
++                                  TabCloseTypes::CLOSE_CREATE_HISTORICAL_TAB);
++  }
++
++  // In browser, the synced pages come first, in their order.
++  int next = model->IndexOfFirstNonPinnedTab();
++  for (const auto& [handle, group] : wanted) {
++    tabs::TabInterface* const tab = handle.Get();
++    const int index = tab ? model->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++    if (index == TabStripModel::kNoTab) {
++      continue;
++    }
++    if (index != next) {
++      model->MoveWebContentsAt(index, next, /*select_after_move=*/false);
++    }
++    ++next;
++  }
++  Regroup(model, wanted, /*ungroup=*/true);
++}
++
+ }  // namespace
+ 
+ std::vector<WorkspaceInfo> GetWorkspaces(Profile* profile) {
+@@ -115,9 +413,10 @@ std::vector<WorkspaceInfo> GetWorkspaces
+     if (!space.is_dict()) {
+       continue;
+     }
+-    const std::string* const id = space.GetDict().FindString(kId);
+-    const std::string* const name = space.GetDict().FindString(kName);
+-    const std::string* const emoji = space.GetDict().FindString(kEmoji);
++    const base::DictValue& dict = space.GetDict();
++    const std::string* const id = dict.FindString(kId);
++    const std::string* const name = dict.FindString(kName);
++    const std::string* const emoji = dict.FindString(kEmoji);
+     if (id) {
+       // Workspaces made before they had icons: the first is home, the others
+       // get one from their id, so that it stays the same.
+@@ -128,7 +427,9 @@ std::vector<WorkspaceInfo> GetWorkspaces
+                          : kWorkspaceEmojis[1 + base::PersistentHash(*id) %
+                                                     (std::size(
+                                                          kWorkspaceEmojis) -
+-                                                     1)]});
++                                                     1)],
++           dict.FindBool(kSyncEssentials).value_or(true),
++           dict.FindBool(kSyncPinned).value_or(true)});
+     }
+   }
+   return workspaces;
+@@ -178,11 +479,31 @@ void SwitchWorkspace(BrowserWindowInterf
+   }
+   prefs->SetList(kWorkspacesPref, std::move(spaces));
+   prefs->SetString(kWorkspaceCurrentPref, id);
+-  // HeliumPinsService follows: the old Essentials close, the new ones come
+-  // in, unloaded.
+-  if (shares_pins) {
+-    prefs->SetList(prefs::kPinnedTabs, std::move(pins));
++  if (!shares_pins) {
++    return;
+   }
++  // The outgoing Essentials that are loaded are kept, and the incoming ones
++  // kept from before come back, before the pin list changes. HeliumPinsService
++  // then closes the rest of the old ones and adds the missing new ones,
++  // unloaded.
++  std::set<std::string> staying;
++  for (const base::Value& pin : pins) {
++    if (const std::string* const pin_id =
++            pin.is_dict() ? pin.GetDict().FindString(kId) : nullptr) {
++      staying.insert(*pin_id);
++    }
++  }
++  if (helium_pins::HeliumPinsService* const service =
++          PinnedTabServiceFactory::GetForProfile(profile)) {
++    for (BrowserWindowInterface* window : windows) {
++      if (WorkspaceController* const controller =
++              WorkspaceController::From(window)) {
++        controller->KeepPins(service->TakePinTabs(window, staying));
++        service->PutPinTabs(window, controller->TakePins(staying));
++      }
++    }
++  }
++  prefs->SetList(prefs::kPinnedTabs, std::move(pins));
+ }
+ 
+ void CreateWorkspace(BrowserWindowInterface* browser) {
+@@ -233,6 +554,18 @@ void SetWorkspaceEmoji(Profile* profile,
+   }
+ }
+ 
++void SetWorkspacePinSync(Profile* profile,
++                         const std::string& id,
++                         bool list,
++                         bool on) {
++  PrefService* const prefs = profile->GetPrefs();
++  base::ListValue spaces = Load(prefs);
++  if (base::DictValue* const space = Find(spaces, id)) {
++    space->Set(list ? kSyncPinned : kSyncEssentials, on);
++    prefs->SetList(kWorkspacesPref, std::move(spaces));
++  }
++}
++
+ void RemoveWorkspace(BrowserWindowInterface* browser, const std::string& id) {
+   Profile* const profile = browser->GetProfile();
+   PrefService* const prefs = profile->GetPrefs();
+@@ -267,8 +600,13 @@ void RemoveWorkspace(BrowserWindowInterf
+     }
+   }
+   base::ListValue pins = prefs->GetList(prefs::kPinnedTabs).Clone();
++  std::set<std::string> moving;
+   if (const base::ListValue* const removed_pins = space->FindList(kPins)) {
+     for (const base::Value& pin : *removed_pins) {
++      if (const std::string* const pin_id =
++              pin.is_dict() ? pin.GetDict().FindString(kId) : nullptr) {
++        moving.insert(*pin_id);
++      }
+       pins.Append(pin.Clone());
+     }
+   }
+@@ -276,9 +614,228 @@ void RemoveWorkspace(BrowserWindowInterf
+     return value.is_dict() && &value.GetDict() == space;
+   });
+   prefs->SetList(kWorkspacesPref, std::move(spaces));
+-  if (SharesPins(prefs)) {
+-    prefs->SetList(prefs::kPinnedTabs, std::move(pins));
++  if (!SharesPins(prefs)) {
++    return;
++  }
++  // Its Essentials that are still loaded come along as they are.
++  if (helium_pins::HeliumPinsService* const service =
++          PinnedTabServiceFactory::GetForProfile(profile)) {
++    for (BrowserWindowInterface* window : windows) {
++      if (WorkspaceController* const controller =
++              WorkspaceController::From(window)) {
++        service->PutPinTabs(window, controller->TakePins(moving));
++      }
++    }
++  }
++  prefs->SetList(prefs::kPinnedTabs, std::move(pins));
++}
++
++base::DictValue SnapshotWorkspaces(Profile* profile) {
++  PrefService* const prefs = profile->GetPrefs();
++  const std::string current = prefs->GetString(kWorkspaceCurrentPref);
++  const bool shares_pins = SharesPins(prefs);
++  base::ListValue spaces;
++  for (const base::Value& value : Load(prefs)) {
++    if (!value.is_dict()) {
++      continue;
++    }
++    const base::DictValue& space = value.GetDict();
++    const std::string* const id = space.FindString(kId);
++    if (!id) {
++      continue;
++    }
++    const bool essentials = space.FindBool(kSyncEssentials).value_or(true);
++    const bool pinned = space.FindBool(kSyncPinned).value_or(true);
++    base::DictValue synced = base::DictValue()
++                                 .Set(kId, *id)
++                                 .Set(kSyncEssentials, essentials)
++                                 .Set(kSyncPinned, pinned);
++    if (const std::string* const name = space.FindString(kName)) {
++      synced.Set(kName, *name);
++    }
++    if (const std::string* const emoji = space.FindString(kEmoji)) {
++      synced.Set(kEmoji, *emoji);
++    }
++
++    base::ListValue tabs;
++    if (*id == current) {
++      for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
++        if (browser->GetProfile() != profile ||
++            browser->GetType() != BrowserWindowInterface::TYPE_NORMAL) {
++          continue;
++        }
++        TabStripModel* const model = browser->GetTabStripModel();
++        for (int i = model->IndexOfFirstNonPinnedTab(); i < model->count();
++             ++i) {
++          content::WebContents* const contents = model->GetWebContentsAt(i);
++          if (std::optional<base::DictValue> page = SyncedPage(
++                  PageUrl(contents), base::UTF16ToUTF8(contents->GetTitle()),
++                  GroupRecord(model, i))) {
++            tabs.Append(std::move(*page));
++          }
++        }
++      }
++    } else if (const base::ListValue* const records = space.FindList(kTabs)) {
++      for (const base::Value& record : *records) {
++        if (!record.is_dict()) {
++          continue;
++        }
++        const std::string* const url = record.GetDict().FindString(kUrl);
++        const std::string* const title = record.GetDict().FindString(kTitle);
++        const base::DictValue* const group = record.GetDict().FindDict(kGroup);
++        if (std::optional<base::DictValue> page =
++                SyncedPage(GURL(url ? *url : std::string()),
++                           title ? *title : std::string(),
++                           group ? group->Clone() : base::DictValue())) {
++          tabs.Append(std::move(*page));
++        }
++      }
++    }
++    synced.Set(kTabs, std::move(tabs));
++
++    if (shares_pins) {
++      synced.Set(kPins, SyncedPins(*id == current
++                                       ? &prefs->GetList(prefs::kPinnedTabs)
++                                       : space.FindList(kPins),
++                                   essentials, pinned));
++    }
++    spaces.Append(std::move(synced));
++  }
++  return base::DictValue().Set(kSpaces, std::move(spaces));
++}
++
++bool ApplyWorkspaces(Profile* profile, const base::DictValue& synced) {
++  const base::ListValue* const synced_spaces = synced.FindList(kSpaces);
++  BrowserWindowInterface* const browser = LastWindow(profile);
++  if (!synced_spaces || !browser) {
++    return false;
++  }
++  PrefService* const prefs = profile->GetPrefs();
++  const bool shares_pins = SharesPins(prefs);
++  const std::string current = prefs->GetString(kWorkspaceCurrentPref);
++  base::ListValue local = Load(prefs);
++
++  // The synced workspaces, each once.
++  std::vector<const base::DictValue*> incoming;
++  std::set<std::string> ids;
++  for (const base::Value& value : *synced_spaces) {
++    const std::string* const id =
++        value.is_dict() ? value.GetDict().FindString(kId) : nullptr;
++    if (id && ids.insert(*id).second) {
++      incoming.push_back(&value.GetDict());
++    }
++  }
++  if (incoming.empty()) {
++    return false;
++  }
++  // The showing workspace stays, if the other computer still has it.
++  const std::string showing =
++      ids.contains(current) ? current : *incoming.front()->FindString(kId);
++
++  const std::vector<BrowserWindowInterface*> windows =
++      Windows(profile, browser);
++  const auto forget = [&](const std::string& id) {
++    for (BrowserWindowInterface* window : windows) {
++      if (WorkspaceController* const controller =
++              WorkspaceController::From(window)) {
++        controller->Forget(id);
++      }
++    }
++  };
++  // Workspaces the other computer removed go, with what was kept of them.
++  for (const base::Value& value : local) {
++    const std::string* const id =
++        value.is_dict() ? value.GetDict().FindString(kId) : nullptr;
++    if (id && !ids.contains(*id)) {
++      forget(*id);
++    }
++  }
++
++  base::ListValue spaces;
++  base::ListValue showing_pins;
++  const base::ListValue* showing_tabs = nullptr;
++  for (const base::DictValue* space : incoming) {
++    const std::string& id = *space->FindString(kId);
++    const base::DictValue* const here = Find(local, id);
++    const bool essentials = space->FindBool(kSyncEssentials).value_or(true);
++    const bool pinned = space->FindBool(kSyncPinned).value_or(true);
++    base::DictValue entry = base::DictValue()
++                                .Set(kId, id)
++                                .Set(kSyncEssentials, essentials)
++                                .Set(kSyncPinned, pinned);
++    const std::string* const name = space->FindString(kName);
++    entry.Set(kName, name && !name->empty() ? *name : "Space");
++    if (const std::string* const emoji = space->FindString(kEmoji);
++        emoji && std::ranges::find(kWorkspaceEmojis, *emoji) !=
++                     std::end(kWorkspaceEmojis)) {
++      entry.Set(kEmoji, *emoji);
++    }
++
++    const base::ListValue* const local_pins =
++        id == current ? &prefs->GetList(prefs::kPinnedTabs)
++                      : (here ? here->FindList(kPins) : nullptr);
++    // A computer that keeps its pins per window sends none: those here stay.
++    base::ListValue pins =
++        space->FindList(kPins)
++            ? MergePins(space->FindList(kPins), local_pins, essentials, pinned)
++            : (local_pins ? local_pins->Clone() : base::ListValue());
++
++    if (id == showing) {
++      showing_tabs = space->FindList(kTabs);
++      showing_pins = std::move(pins);
++      // It shows now rather than being put away, so what was kept of it
++      // would come back twice.
++      if (id != current) {
++        forget(id);
++      }
++    } else {
++      const base::ListValue* const local_tabs =
++          here && id != current ? here->FindList(kTabs) : nullptr;
++      if (local_tabs &&
++          PageUrls(local_tabs) == PageUrls(space->FindList(kTabs))) {
++        // The same pages: the records keep the tokens of the tabs kept here.
++        entry.Set(kTabs, local_tabs->Clone());
++      } else {
++        if (const base::ListValue* const tabs = space->FindList(kTabs)) {
++          entry.Set(kTabs, tabs->Clone());
++        }
++        forget(id);
++      }
++      if (shares_pins) {
++        entry.Set(kPins, std::move(pins));
++      }
++    }
++    spaces.Append(std::move(entry));
++  }
++
++  // The workspace that showed here and isn't on the other computer: its tabs
++  // close like the other pages the synced ones don't have.
++  prefs->SetList(kWorkspacesPref, std::move(spaces));
++  prefs->SetString(kWorkspaceCurrentPref, showing);
++  MirrorPages(profile, browser,
++              showing_tabs ? showing_tabs->Clone() : base::ListValue());
++  if (!shares_pins) {
++    return true;
++  }
++  // Essentials kept loaded from an earlier switch come back as they are.
++  std::set<std::string> pin_ids;
++  for (const base::Value& pin : showing_pins) {
++    if (const std::string* const pin_id =
++            pin.is_dict() ? pin.GetDict().FindString(kId) : nullptr) {
++      pin_ids.insert(*pin_id);
++    }
++  }
++  if (helium_pins::HeliumPinsService* const service =
++          PinnedTabServiceFactory::GetForProfile(profile)) {
++    for (BrowserWindowInterface* window : windows) {
++      if (WorkspaceController* const controller =
++              WorkspaceController::From(window)) {
++        service->PutPinTabs(window, controller->TakePins(pin_ids));
++      }
++    }
+   }
++  prefs->SetList(prefs::kPinnedTabs, std::move(showing_pins));
++  return true;
+ }
+ 
+ WorkspaceController::WorkspaceController(BrowserWindowInterface& browser)
+@@ -303,6 +860,8 @@ int WorkspaceController::Bring(const std
+                                bool* brought) {
+   TabStripModel* const model = browser_->GetTabStripModel();
+   int activate = -1;
++  // The tabs that come in with their groups, which are rebuilt at the end.
++  std::vector<std::pair<tabs::TabHandle, base::DictValue>> grouped;
+   if (auto it = kept_.find(id); it != kept_.end()) {
+     Kept workspace = std::move(it->second);
+     kept_.erase(it);
+@@ -316,6 +875,10 @@ int WorkspaceController::Bring(const std
+       if (tab.active) {
+         activate = index;
+       }
++      if (!tab.group.empty()) {
++        grouped.emplace_back(model->GetTabAtIndex(index)->GetHandle(),
++                             std::move(tab.group));
++      }
+     }
+   }
+   if (pages) {
+@@ -339,6 +902,23 @@ int WorkspaceController::Bring(const std
+       if (record.FindBool(kActive).value_or(false)) {
+         activate = model->GetIndexOfWebContents(contents);
+       }
++      const base::DictValue* const group = record.FindDict(kGroup);
++      tabs::TabInterface* const tab =
++          tabs::TabInterface::MaybeGetFromContents(contents);
++      if (group && tab) {
++        grouped.emplace_back(tab->GetHandle(), group->Clone());
++      }
++    }
++  }
++  if (!grouped.empty()) {
++    tabs::TabInterface* const active_tab =
++        activate >= 0 ? model->GetTabAtIndex(activate) : nullptr;
++    const tabs::TabHandle active_handle =
++        active_tab ? active_tab->GetHandle() : tabs::TabHandle();
++    Regroup(model, grouped, /*ungroup=*/false);
++    // Grouping moves tabs.
++    if (tabs::TabInterface* const tab = active_handle.Get()) {
++      activate = model->GetIndexOfTab(tab);
+     }
+   }
+   return activate;
+@@ -356,23 +936,26 @@ void WorkspaceController::Swap(const std
+     tabs::TabHandle handle;
+     std::string token;
+     bool active;
++    base::DictValue group;
+   };
+   std::vector<Leaving> leaving;
+   for (int i = first; i < model->count(); ++i) {
+     tabs::TabInterface* const tab = model->GetTabAtIndex(i);
+     content::WebContents* const contents = tab->GetContents();
+-    const content::NavigationEntry* const entry =
+-        contents->GetController().GetLastCommittedEntry();
+-    const GURL url = entry ? entry->GetVirtualURL() : contents->GetVisibleURL();
++    const GURL url = PageUrl(contents);
+     Leaving tab_leaving = {tab->GetHandle(),
+                            base::Uuid::GenerateRandomV4().AsLowercaseString(),
+-                           i == active};
++                           i == active, GroupRecord(model, i)};
+     if (url.is_valid()) {
+-      records.Append(base::DictValue()
+-                         .Set(kUrl, url.spec())
+-                         .Set(kTitle, contents->GetTitle())
+-                         .Set(kActive, tab_leaving.active)
+-                         .Set(kToken, tab_leaving.token));
++      base::DictValue record = base::DictValue()
++                                   .Set(kUrl, url.spec())
++                                   .Set(kTitle, contents->GetTitle())
++                                   .Set(kActive, tab_leaving.active)
++                                   .Set(kToken, tab_leaving.token);
++      if (!tab_leaving.group.empty()) {
++        record.Set(kGroup, tab_leaving.group.Clone());
++      }
++      records.Append(std::move(record));
+     }
+     leaving.push_back(std::move(tab_leaving));
+   }
+@@ -391,7 +974,7 @@ void WorkspaceController::Swap(const std
+ 
+   Kept& away = kept_[out];
+   away.left = base::TimeTicks::Now();
+-  for (const Leaving& tab_leaving : leaving) {
++  for (Leaving& tab_leaving : leaving) {
+     tabs::TabInterface* const tab = tab_leaving.handle.Get();
+     if (!tab) {
+       continue;
+@@ -406,19 +989,18 @@ void WorkspaceController::Swap(const std
+     if (frozen) {
+       Freeze(contents.get());
+     }
+-    away.tabs.push_back(
+-        {tab_leaving.token, std::move(contents), tab_leaving.active, frozen});
++    away.tabs.push_back({tab_leaving.token, std::move(contents),
++                         tab_leaving.active, frozen,
++                         std::move(tab_leaving.group)});
+   }
+   if (away.tabs.empty()) {
+     kept_.erase(out);
+   }
+ 
+-  UnloadIdle();
+-  if (!kept_.empty() && !unload_timer_.IsRunning()) {
+-    unload_timer_.Start(FROM_HERE, base::Minutes(1),
+-                        base::BindRepeating(&WorkspaceController::UnloadIdle,
+-                                            base::Unretained(this)));
+-  }
++  // Memory is looked at by the timer only, so that switching back soon never
++  // finds the tabs unloaded.
++  UnloadIdle(/*check_memory=*/false);
++  StartUnloadTimer();
+ }
+ 
+ void WorkspaceController::Merge(const std::string& id,
+@@ -428,32 +1010,103 @@ void WorkspaceController::Merge(const st
+   Bring(id, pages, kept, &brought);
+ }
+ 
+-void WorkspaceController::UnloadIdle() {
++void WorkspaceController::KeepPins(
++    std::vector<std::pair<std::string, std::unique_ptr<content::WebContents>>>
++        tabs) {
++  const base::TimeTicks now = base::TimeTicks::Now();
++  for (auto& [id, contents] : tabs) {
++    const bool frozen = !contents->IsCurrentlyAudible();
++    if (frozen) {
++      Freeze(contents.get());
++    }
++    Kept& pin = kept_pins_[id];
++    pin.left = now;
++    pin.tabs.clear();
++    pin.tabs.push_back({id, std::move(contents), false, frozen});
++  }
++  StartUnloadTimer();
++}
++
++std::vector<std::unique_ptr<content::WebContents>>
++WorkspaceController::TakePins(const std::set<std::string>& ids) {
++  std::vector<std::unique_ptr<content::WebContents>> tabs;
++  for (const std::string& id : ids) {
++    const auto it = kept_pins_.find(id);
++    if (it == kept_pins_.end()) {
++      continue;
++    }
++    for (KeptTab& tab : it->second.tabs) {
++      if (tab.frozen) {
++        tab.contents->SetPageFrozen(false);
++      }
++      tabs.push_back(std::move(tab.contents));
++    }
++    kept_pins_.erase(it);
++  }
++  return tabs;
++}
++
++void WorkspaceController::Forget(const std::string& id) {
++  kept_.erase(id);
++}
++
++void WorkspaceController::StartUnloadTimer() {
++  if ((!kept_.empty() || !kept_pins_.empty()) && !unload_timer_.IsRunning()) {
++    unload_timer_.Start(
++        FROM_HERE, base::Minutes(1),
++        base::BindRepeating(&WorkspaceController::UnloadIdle,
++                            base::Unretained(this), /*check_memory=*/true));
++  }
++}
++
++void WorkspaceController::UnloadIdle(bool check_memory) {
+   const int minutes =
+       browser_->GetProfile()->GetPrefs()->GetInteger(kWorkspaceUnloadPref);
++  const base::TimeTicks now = base::TimeTicks::Now();
++  const auto audible = [](const Kept& kept) {
++    return std::ranges::any_of(kept.tabs, [](const KeptTab& tab) {
++      return tab.contents->IsCurrentlyAudible();
++    });
++  };
++  // A workspace goes as a whole: its pages are recorded together, and come
++  // back together. One that still plays sound waits.
++  const auto idle = [&](const auto& entry) {
++    return minutes >= 0 && now - entry.second.left >= base::Minutes(minutes) &&
++           !audible(entry.second);
++  };
++  std::erase_if(kept_, idle);
++  std::erase_if(kept_pins_, idle);
++
+   // Kept tabs aren't in a tab strip, where Chromium would discard them when
+-  // memory runs short; so with little memory left they all go at once.
++  // memory runs short; so then the workspace away longest goes, one a
++  // minute, even with "never".
+   // shortcut: checked once a minute, not on memory pressure signals; listen
+   // to base::MemoryPressureListener if that proves too slow.
+   const uint64_t available_mb =
+       base::SysInfo::AmountOfAvailablePhysicalMemory().InMiB();
+-  const bool short_of_memory =
++  if (check_memory &&
+       available_mb <
+-      std::max<uint64_t>(
+-          512, base::SysInfo::AmountOfTotalPhysicalMemory().InMiB() / 10);
+-  const base::TimeTicks now = base::TimeTicks::Now();
+-  std::erase_if(kept_, [&](const auto& entry) {
+-    const Kept& workspace = entry.second;
+-    // A workspace goes as a whole: its pages are recorded together, and come
+-    // back together. One that still plays sound waits.
+-    // Never (-1) still gives way when memory is short.
+-    return (short_of_memory ||
+-            (minutes >= 0 && now - workspace.left >= base::Minutes(minutes))) &&
+-           std::ranges::none_of(workspace.tabs, [](const KeptTab& tab) {
+-             return tab.contents->IsCurrentlyAudible();
+-           });
+-  });
+-  if (kept_.empty()) {
++          std::max<uint64_t>(
++              512, base::SysInfo::AmountOfTotalPhysicalMemory().InMiB() / 10)) {
++    std::optional<base::TimeTicks> oldest;
++    for (const auto* kept : {&kept_, &kept_pins_}) {
++      for (const auto& [id, workspace] : *kept) {
++        if (now - workspace.left >= kMinimumKeep && !audible(workspace) &&
++            (!oldest || workspace.left < *oldest)) {
++          oldest = workspace.left;
++        }
++      }
++    }
++    // Its tabs and Essentials left at the same moment.
++    if (oldest) {
++      const auto left_then = [&](const auto& entry) {
++        return entry.second.left == *oldest && !audible(entry.second);
++      };
++      std::erase_if(kept_, left_then);
++      std::erase_if(kept_pins_, left_then);
++    }
++  }
++  if (kept_.empty() && kept_pins_.empty()) {
+     unload_timer_.Stop();
+   }
+ }
+--- a/chrome/browser/hydrogen/workspaces.h
++++ b/chrome/browser/hydrogen/workspaces.h
+@@ -10,8 +10,14 @@
+ // unloaded.
+ //
+ // The workspaces are kept in prefs (kWorkspacesPref): their names, and for
+-// the ones not showing, their Essentials (the pin list) and their tabs' pages.
+-// The showing workspace's tabs are the windows' own, kept by the session.
++// the ones not showing, their Essentials (the pin list) and their tabs' pages
++// and groups. The showing workspace's tabs are the windows' own, kept by the
++// session. Loaded Essentials of a workspace that isn't showing are kept like
++// its tabs, so that switching back finds them as they were.
++//
++// Folder sync carries the workspaces between computers (SnapshotWorkspaces(),
++// ApplyWorkspaces()); each workspace says whether its Essentials and its
++// pinned list go with it.
+ 
+ #ifndef CHROME_BROWSER_HYDROGEN_WORKSPACES_H_
+ #define CHROME_BROWSER_HYDROGEN_WORKSPACES_H_
+@@ -20,6 +26,7 @@
+ #include <memory>
+ #include <set>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/memory/raw_ref.h"
+@@ -45,6 +52,9 @@ struct WorkspaceInfo {
+   std::string name;
+   // Shown for it in the sidebar; one of kWorkspaceEmojis.
+   std::string emoji;
++  // Whether sync carries its Essentials (the tiles), and its pinned list.
++  bool sync_essentials = true;
++  bool sync_pinned = true;
+ };
+ 
+ // The icons a workspace can have, offered in a workspace's menu.
+@@ -77,6 +87,29 @@ void SetWorkspaceEmoji(Profile* profile,
+ // showing. The last workspace stays.
+ void RemoveWorkspace(BrowserWindowInterface* browser, const std::string& id);
+ 
++// Whether sync carries workspace id's Essentials (`list` false) or its pinned
++// list (`list` true).
++void SetWorkspacePinSync(Profile* profile,
++                         const std::string& id,
++                         bool list,
++                         bool on);
++
++// The profile's workspaces as folder sync writes them: {"spaces": [{"id",
++// "name", "emoji", "sync_essentials", "sync_pinned", "tabs": [{"url", "title",
++// "group"}], "pins": [...]}]}, the showing one's tabs from all its windows.
++// Only web pages; Essentials and pinned lists only where the workspace syncs
++// them.
++base::DictValue SnapshotWorkspaces(Profile* profile);
++
++// Makes the profile's workspaces those of `synced`, a SnapshotWorkspaces() of
++// another computer: their names, icons and pins, and their tabs. The showing
++// workspace stays showing if `synced` has it; its windows open the tabs they
++// lack, unloaded, and close the web pages `synced` doesn't have (they can be
++// reopened from History). Essentials and pinned lists that a workspace
++// doesn't sync stay as they are here. Returns false when nothing could be
++// applied, e.g. without a window.
++bool ApplyWorkspaces(Profile* profile, const base::DictValue& synced);
++
+ // The row of workspaces at the very bottom of the sidebar.
+ std::unique_ptr<views::View> CreateWorkspaceSwitcher(
+     BrowserWindowInterface* browser);
+@@ -110,12 +143,26 @@ class WorkspaceController {
+              const base::ListValue* pages,
+              const std::set<std::string>& kept);
+ 
++  // Keeps the loaded tabs of pins that stop showing, by pin id.
++  void KeepPins(std::vector<std::pair<std::string,
++                                      std::unique_ptr<content::WebContents>>>
++                    tabs);
++
++  // The kept tabs of the pins in `ids`, no longer kept.
++  std::vector<std::unique_ptr<content::WebContents>> TakePins(
++      const std::set<std::string>& ids);
++
++  // Drops the tabs kept for workspace id, e.g. once sync replaced its pages.
++  void Forget(const std::string& id);
++
+  private:
+   struct KeptTab {
+     std::string token;
+     std::unique_ptr<content::WebContents> contents;
+     bool active = false;
+     bool frozen = false;
++    // Its group, as in a page record; empty if none.
++    base::DictValue group;
+   };
+   struct Kept {
+     std::vector<KeptTab> tabs;
+@@ -129,11 +176,16 @@ class WorkspaceController {
+             const std::set<std::string>& kept,
+             bool* brought);
+ 
+-  // Unloads the workspaces that weren't shown for the time in Settings.
+-  void UnloadIdle();
++  // Unloads the workspaces that weren't shown for the time in Settings. With
++  // `check_memory`, also the one away longest when memory runs short.
++  void UnloadIdle(bool check_memory);
++
++  void StartUnloadTimer();
+ 
+   const raw_ref<BrowserWindowInterface> browser_;
+   std::map<std::string, Kept> kept_;
++  // Loaded tabs of pins of workspaces that aren't showing, by pin id.
++  std::map<std::string, Kept> kept_pins_;
+   base::RepeatingTimer unload_timer_;
+ };
+ 
+--- a/chrome/browser/ui/tabs/helium_pins_service.cc
++++ b/chrome/browser/ui/tabs/helium_pins_service.cc
+@@ -580,6 +580,56 @@ void HeliumPinsService::OnPinListPrefCha
+   }
+ }
+ 
++std::vector<std::pair<std::string, std::unique_ptr<content::WebContents>>>
++HeliumPinsService::TakePinTabs(BrowserWindowInterface* browser,
++                               const std::set<std::string>& staying) {
++  std::vector<std::pair<std::string, std::unique_ptr<content::WebContents>>>
++      taken;
++  if (!IsSyncedBrowser(browser)) {
++    return taken;
++  }
++  // Not a removal of the pins: their window doesn't get copies back, and
++  // nothing counts as dragged out.
++  base::AutoReset<bool> applying_changes(&applying_changes_, true);
++  TabStripModel* const model = browser->GetTabStripModel();
++  for (HeliumPinsTabController* controller : GetPinnedTabControllers(browser)) {
++    const std::string id = controller->pin_id();
++    tabs::TabInterface* const tab = &controller->tab();
++    // Hibernated copies hold nothing worth keeping; the last tab keeps the
++    // window open.
++    if (id.empty() || staying.contains(id) ||
++        IsHibernated(tab->GetContents()) || model->count() <= 1) {
++      continue;
++    }
++    if (const std::optional<split_tabs::SplitTabId> split = tab->GetSplit()) {
++      model->RemoveSplit(*split);
++    }
++    const std::map<std::string, std::string> extra_data =
++        HeliumPinsTabController::GetSessionExtraData(tab->GetContents());
++    std::unique_ptr<content::WebContents> contents =
++        model->DetachWebContentsAtForInsertion(model->GetIndexOfTab(tab));
++    HeliumPinsTabController::StashRestoredState(contents.get(), extra_data);
++    taken.emplace_back(id, std::move(contents));
++  }
++  return taken;
++}
++
++void HeliumPinsService::PutPinTabs(
++    BrowserWindowInterface* browser,
++    std::vector<std::unique_ptr<content::WebContents>> tabs) {
++  if (!IsSyncedBrowser(browser)) {
++    return;
++  }
++  // Their controllers take their pins from the stashed state; Reconcile(),
++  // once the pin list is set, puts them in place.
++  base::AutoReset<bool> applying_changes(&applying_changes_, true);
++  TabStripModel* const model = browser->GetTabStripModel();
++  for (std::unique_ptr<content::WebContents>& contents : tabs) {
++    model->InsertWebContentsAt(model->IndexOfFirstNonPinnedTab(),
++                               std::move(contents), AddTabTypes::ADD_PINNED);
++  }
++}
++
+ void HeliumPinsService::AdoptPins(BrowserWindowInterface* browser) {
+   const std::vector<HeliumPinsTabController*> controllers =
+       GetPinnedTabControllers(browser);
+--- a/chrome/browser/ui/tabs/helium_pins_service.h
++++ b/chrome/browser/ui/tabs/helium_pins_service.h
+@@ -9,6 +9,7 @@
+ #include <optional>
+ #include <set>
+ #include <string>
++#include <utility>
+ #include <vector>
+ 
+ #include "base/memory/raw_ptr.h"
+@@ -33,6 +34,10 @@ class Profile;
+ class ProfileBrowserCollection;
+ class TabStripModel;
+ 
++namespace content {
++class WebContents;
++}  // namespace content
++
+ namespace history {
+ class HistoryService;
+ }  // namespace history
+@@ -81,6 +86,20 @@ class HeliumPinsService : public KeyedSe
+   void RequestSeparateLoginToggle(const std::string& id,
+                                   gfx::NativeWindow window);
+ 
++  // Hydrogen: for workspaces, which keep the loaded tabs of their pins while
++  // another workspace's pins show. Takes browser's loaded copies of the pins
++  // not in `staying` out of it, without unpinning them, and returns them by
++  // pin id, carrying what PutPinTabs() needs to make them those pins again.
++  std::vector<std::pair<std::string, std::unique_ptr<content::WebContents>>>
++  TakePinTabs(BrowserWindowInterface* browser,
++              const std::set<std::string>& staying);
++
++  // Hydrogen: puts tabs that TakePinTabs() took back among browser's pinned
++  // tabs. Call before the pin list that has their pins is set, which puts them
++  // in its order.
++  void PutPinTabs(BrowserWindowInterface* browser,
++                  std::vector<std::unique_ptr<content::WebContents>> tabs);
++
+  private:
+   // BrowserCollectionObserver:
+   void OnBrowserCreated(BrowserWindowInterface* browser) override;
+--- a/chrome/browser/ui/views/session_crashed_bubble_view.cc
++++ b/chrome/browser/ui/views/session_crashed_bubble_view.cc
+@@ -292,20 +292,21 @@ views::BubbleDialogDelegate* ShowBubbleI
+ void Show(std::unique_ptr<BrowserRemovalObserver> browser_observer,
+           bool skip_tab_checking,
+           bool uma_opted_in_already) {
+-  // Determine whether or not the UMA opt-in option should be offered. It is
+-  // offered only when it is a Google chrome build, user hasn't opted in yet,
+-  // and the preference is modifiable by the user.
+-  bool offer_uma_optin = false;
+-
+-  if (DoesSupportConsentCheck() && !uma_opted_in_already) {
+-    offer_uma_optin = !metrics::IsMetricsReportingPolicyManaged();
+-  }
+-
+   BrowserWindowInterface* browser = browser_observer->browser();
+ 
+   if (browser && (skip_tab_checking ||
+                   browser->GetTabStripModel()->GetActiveWebContents())) {
+-    ShowBubbleImpl(browser, uma_opted_in_already, offer_uma_optin);
++    // Hydrogen: the last session comes back without asking, as the bubble's
++    // Restore button would bring it. Tabs closed on purpose, by auto-close or
++    // sync, aren't in it. The lock makes the exit count as handled only once
++    // the restore is done.
++    std::unique_ptr<ExitTypeService::CrashedLock> lock;
++    if (ExitTypeService* const exit_type_service =
++            ExitTypeService::GetInstanceForProfile(browser->GetProfile())) {
++      lock = exit_type_service->CreateCrashedLock();
++    }
++    RecordBubbleHistogramValue(SESSION_CRASHED_BUBBLE_RESTORED);
++    SessionRestore::RestoreSessionAfterCrash(browser);
+     return;
+   }
+ 
+--- a/chrome/browser/resources/settings/hydrogen_page/sync_page.html.ts
++++ b/chrome/browser/resources/settings/hydrogen_page/sync_page.html.ts
+@@ -25,8 +25,8 @@ export function getHtml(this: SettingsHy
+       sub-label="Pages visited in the last 30 days">
+   </settings-toggle-button>
+   <settings-toggle-button class="hr" id="syncTabs" pref-key="hydrogen.sync.tabs"
+-      label="Open tabs"
+-      sub-label="Listed here under your other computers, and theirs under this one">
++      label="Workspaces and open tabs"
++      sub-label="The same workspaces, tabs and groups on every computer; the one used last wins. Whether a workspace's Essentials and pinned tabs come along is in its menu in the sidebar.">
+   </settings-toggle-button>
+ </settings-section>
+ <!--_html_template_end_-->`;

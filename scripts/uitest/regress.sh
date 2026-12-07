@@ -24,6 +24,9 @@ start r2 '{}' about:blank; timeout 90 node group.mjs "$(port r2)" || status=1; s
 sleep 2; start r2 "{}" --keep --restore-last-session; sleep 8; timeout 60 node restoregroup.mjs "$(port r2)" || status=1; stop
 echo "== grouping rules"
 start r12 '{}' about:blank; timeout 120 node grouprules.mjs "$(port r12)" || status=1; stop
+echo "== restoring after a crash, without asking"
+start crash '{}' "http://shop.test:8765/links.html" "http://shop.test:8765/theme.html"; sleep 10; taskkill //PID "$PID" //T //F >/dev/null; sleep 2
+start crash '{}' --keep; timeout 60 node crashrestore.mjs "$(port crash)" || status=1; stop
 echo "== auto-close"
 start r3 '{}' --hydrogen-auto-close-seconds=40 --autoplay-policy=no-user-gesture-required "http://shop.test:8765/theme.html"; timeout 160 node autoclose.mjs "$(port r3)" || status=1; stop
 start r13 '{}' about:blank; timeout 100 node autogroup.mjs "$(port r13)" "$PID" first || status=1; stop
@@ -81,7 +84,7 @@ start r28 "$(python homeprefs.py)" about:blank; timeout 60 node settingsui.mjs "
 echo "== folder sync between two profiles"
 SYNC="$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uitest/drive"
 mkdir -p "$SYNC"
-start r29 '{}' "http://shop.test:8765/links.html"; timeout 90 node foldersync.mjs "$(port r29)" "$PID" "$(cygpath -w "$SYNC")" first || status=1; stop
+start r29 '{"hydrogen":{"workspaces":[{"id":"","name":"Home"},{"id":"w2","name":"Work","tabs":[{"url":"http://news.test:8765/landed.html?work","title":"Work"}]}],"workspace":{"current":""}}}' "http://shop.test:8765/links.html"; timeout 90 node foldersync.mjs "$(port r29)" "$PID" "$(cygpath -w "$SYNC")" first || status=1; stop
 start r30 '{}' about:blank; timeout 90 node foldersync.mjs "$(port r30)" "$PID" "$(cygpath -w "$SYNC")" second || status=1; stop
 echo "== security key panel"
 start r31 '{}' --hydrogen-mock-oath=demo "http://github.test:8765/idle"; timeout 90 node keypanel.mjs "$(port r31)" "$PID" demo || status=1; stop
@@ -127,6 +130,7 @@ a11y names http://shop.test:8765/links.html; stop
 a11y toast http://shop.test:8765/links.html; stop
 echo "== workspaces at the bottom, with emoji"
 timeout 120 python workspaces.py || status=1
+start tether '{"hydrogen":{"workspaces":[{"id":"","name":"Home"},{"id":"w2","name":"Work","tabs":[{"url":"http://news.test:8765/landed.html?w1","title":"W1","active":true,"group":{"id":"gw","title":"Research","color":4}},{"url":"http://news.test:8765/landed.html?w2","title":"W2","group":{"id":"gw","title":"Research","color":4}}]}],"workspace":{"current":""}}}' about:blank; timeout 120 node tether.mjs "$(port tether)" "$PID" || status=1; stop
 echo "== start-up, memory, tab switch and idle CPU"
 timeout 400 node bench.mjs || status=1
 echo "== crash dumps"

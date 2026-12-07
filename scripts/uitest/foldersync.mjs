@@ -2,13 +2,17 @@
 // would through a cloud drive's app. The first turns sync on with a password
 // and writes its tabs and a bookmark; the second is refused a wrong password,
 // unlocks with the right one, and then shows the first's tabs and has both
-// computers' bookmarks.
+// computers' bookmarks. Since tether.patch the second also takes the first's
+// workspaces: its tabs open there, with its Essentials, and its Work
+// workspace shows up (the first starts with them, see regress.sh).
 // Usage: node foldersync.mjs <port> <pid> <folder> first|second
+import { execFileSync } from 'node:child_process';
 import { readdirSync, readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { connect, sleep } from './cdp.mjs';
 
-const [, , port, , folder, mode] = process.argv;
+const [, , port, pid, folder, mode] = process.argv;
 const c = await connect(+port);
 let failures = 0;
 const check = (name, ok, detail) => {
@@ -49,7 +53,7 @@ check('with each drive\'s own icon', Array.isArray(drives) &&
       drives?.map((d) => `${d.name}: ${d.icon ? 'icon' : 'no icon'}`).join(', '));
 check('and offers what syncs', await settings.evaluate(`(() => {
   const page = ${el}.getRootNode().host;
-  return ['Bookmarks', 'History', 'Open tabs'].every((label) =>
+  return ['Bookmarks', 'History', 'Workspaces and open tabs'].every((label) =>
       [...page.shadowRoot.querySelectorAll('settings-toggle-button')].some((t) => t.label === label));
 })()`));
 
@@ -83,6 +87,14 @@ const waitFor = async (what, ms = 20000) => {
 };
 
 if (mode === 'first') {
+  // An Essential, pinned as the user would, for the second computer to take.
+  const worker = await c.open((t) => t.type === 'service_worker' && t.url.endsWith('/worker.js'));
+  await worker.evaluate(`(async () => {
+    const tab = await chrome.tabs.create({url: 'http://shop.test:8765/theme.html', active: false});
+    await new Promise((ok) => setTimeout(ok, 2000));
+    await chrome.tabs.update(tab.id, {pinned: true});
+  })()`);
+  await sleep(1000);
   check('a short password is refused', (await turnOn('short', '')).includes('8 characters'));
   const error = await turnOn(PASSWORD, '');
   check('sync turns on with a password', error === '', error);
@@ -117,6 +129,16 @@ if (mode === 'first') {
   check('with its open tab', devices?.[0]?.tabs.some((t) => t.url.includes('shop.test')), devices?.[0]?.tabs);
   check('its bookmark arrived', await hasBookmark('http://first.test/') === 1);
   check("and this computer's own bookmark stayed", await hasBookmark('http://second.test/') === 1);
+  const worker = await c.open((t) => t.type === 'service_worker' && t.url.endsWith('/worker.js'));
+  const urls = await worker.evaluate(`(async () => (await chrome.tabs.query({})).map((t) => [t.url || t.pendingUrl, t.pinned]))()`);
+  check("the other computer's open tab opened here", urls.some(([u, p]) => !p && u.includes('shop.test:8765/links.html')), urls);
+  check('and its Essential', urls.some(([u, p]) => p && u.includes('shop.test:8765/theme.html')), urls);
+  let work = 'absent';
+  try {
+    work = execFileSync('powershell', ['-NoProfile', '-File', fileURLToPath(new URL('./workspaces.ps1', import.meta.url)),
+                                       pid, 'place', 'Switch to Work'], { encoding: 'utf8' }).trim();
+  } catch {}
+  check('and its Work workspace', work !== 'absent', work);
   // Leaving open tabs out: the others' aren't taken in either.
   await setPref('hydrogen.sync.tabs', false);
   const shared = await waitFor(`${el}.state_.devices[0]?.tabsShared === false ? ${el}.syncingText_() : null`);
