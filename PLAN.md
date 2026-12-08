@@ -315,6 +315,18 @@ Page focused → copy URL and show a "Copied" toast. DevTools focused → its us
 
 **Helium already has this shortcut** (a setting, on by default). Copying and the "Link copied" toast checked 2026-11-28 (`access.py`, through the accessibility tree; the toast was not seen in a screenshot).
 
+### Technical windows and the 2026-12-08 batch (`wrench.patch`, release `hydrogen-0.22.5.17`)
+
+- **Technical windows** (app menu, command bar, Ctrl+Shift+Y): each window gets an off-the-record profile of its own (`technical.h`), so cookies, storage and cache are per window and gone when it closes. A separate Microsoft 365 sign-in in each window works this way. Visits go into the normal history, so address-bar suggestions work both ways. The toolbar shows a red "Technical" pill with a wrench, the window wash is red, and a new tab shows a short dark-aware note instead of Chromium's empty white page. Password saving and filling are off there. Password manager extensions are kept out by a fixed list of 16 Web Store ids (a manager missing from it still runs if it is allowed in Incognito). Not session-restored.
+- **Security key panel:** recognises PIN and one-time-code fields also by the class names and label text around them (`field-label`, `*hint*`, `*caption*`...). It collapses on its own once that field is gone, hidden or filled.
+- **Tab groups** made by the housekeeper take their colour from the tabs' favicons (nearest of Chromium's 8 group colours, by Oklab hue). They are recoloured once a favicon arrives, unless the user changed the colour.
+- **Essentials:** the tile that is showing gets a sweep-gradient ring in its favicon's colours.
+- **New Tab assistants:** Settings → Hydrogen → "Assistants under the search box" hides the ones you don't use (`hydrogen.home.assistants_hidden`).
+- **Workspaces:** Alt+1 … Alt+9 switch to that workspace (normal windows only).
+- **Address bar favicons:** a suggestion whose exact page has no stored icon now falls back to an icon of the same host (`favicon_cache.cc`).
+- **Closing the last tab** used to close the browser at once. Now "Close Hydrogen?" asks first, with Cancel as the default and a "Don't ask again" box (`hydrogen.tabs.warn_last_tab`). With "Go to a pinned tab instead of closing" on (`hydrogen.tabs.last_tab_to_pin`, the default), the last used Essential or pinned row is shown instead, if there is one. Both settings are in the Tabs section.
+- Checked 2026-12-08 in a test browser: a Technical window opened from the command bar, with its pill, wash and new tab page; the close dialog's Cancel kept the window and Close quit. Not checked: going to a pin instead of closing, Ctrl+Shift+Y and Alt+1…9 (posted keys didn't reach even Chromium's own Ctrl+Shift+N in that run), history crossing over, a password manager extension, the key panel on a real sign-in page, the group colours, the ring and the favicon fallback on screen. `favicon_cache_unittest.cc` was not run; its mock never answers the new host lookup, so its "no favicon" cases may need updating.
+
 ### Speed and memory
 
 Arc's and Dia's users complain most about CPU, heat and lag on heavy web apps (mostly Arc on Windows). Hydrogen's answer is native Views on Chromium with no extra UI runtime; since 2026-12-02 `scripts/uitest/bench.mjs` measures it, so it stays true.
@@ -391,6 +403,7 @@ Since 2026-12-02 the updater asks `github.com` (and GitHub's download host) for 
 - 2026-12-02: the repo is public, so the updater can read its releases; updates are unsigned and protected by Hydrogen's Ed25519 key; they no longer wait for imput's services.
 - 2026-12-03: Hydrogen's own settings get a Settings page of their own, and Sync another; sync recommends a cloud drive's own folder over one it only backs up, and each of bookmarks, history and open tabs can be left out.
 - 2026-12-03: the security key panel shows TOTP codes from an OATH applet (YubiKey and alike) and fills them with a click; workspaces keep their own Essentials; sync can be locked with a password, a PIN or a security key/passkey (WebAuthn PRF). Chosen while building: an inactive workspace unloads after 15 minutes; Memory Saver starts at its most aggressive setting.
+- 2026-12-08: Technical windows are one off-the-record profile per window, kept out of session restore, sharing the normal history. Chosen while building: Ctrl+Shift+Y opens one; password managers are blocked by a list of ids; closing the last tab asks first and goes to a pinned tab when there is one, both on by default.
 
 ## Sources
 

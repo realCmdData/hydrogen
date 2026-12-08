@@ -1,0 +1,1553 @@
+--- a/chrome/app/chrome_command_ids.h
++++ b/chrome/app/chrome_command_ids.h
+@@ -291,6 +291,11 @@
+ #define IDC_HELIUM_SERVICES_OPEN 40700
+ // Hydrogen: shows or hides the security key panel's toolbar button.
+ #define IDC_HYDROGEN_KEY_BUTTON 40710
++// Hydrogen: shows the first to the ninth workspace (Alt+1 to Alt+9).
++#define IDC_HYDROGEN_WORKSPACE_1 40711
++#define IDC_HYDROGEN_WORKSPACE_9 40719
++// Hydrogen: opens a Technical Browsing window (technical.h).
++#define IDC_HYDROGEN_NEW_TECHNICAL_WINDOW 40720
+ 
+ // Spell-check
+ #define IDC_SPELLCHECK_SUGGESTION_0     41000
+--- a/extensions/browser/extension_util.cc
++++ b/extensions/browser/extension_util.cc
+@@ -385,9 +385,12 @@ bool IsExtensionVisibleToContext(const E
+   // renderer. However extensions which can't be enabled in the incognito mode
+   // (e.g. platform apps) should also be loaded in an incognito renderer to
+   // ensure connections from incognito tabs to such extensions work.
++  // Hydrogen: asks the embedder, which keeps password managers out of
++  // Technical Browsing windows.
+   return !browser_context->IsOffTheRecord() ||
+          !CanBeIncognitoEnabled(&extension) ||
+-         IsIncognitoEnabled(extension.id(), browser_context);
++         ExtensionsBrowserClient::Get()->IsExtensionIncognitoEnabled(
++             extension.id(), browser_context);
+ }
+ 
+ void InitializeFileSchemeAccessForExtension(
+--- a/chrome/browser/extensions/chrome_extensions_browser_client.cc
++++ b/chrome/browser/extensions/chrome_extensions_browser_client.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/extensions/chrome_extensions_browser_client.h"
+ 
++#include "chrome/browser/hydrogen/technical.h"
++
+ #include <memory>
+ #include <optional>
+ #include <utility>
+@@ -411,6 +413,11 @@ bool ChromeExtensionsBrowserClient::IsGu
+ bool ChromeExtensionsBrowserClient::IsExtensionIncognitoEnabled(
+     const ExtensionId& extension_id,
+     content::BrowserContext* context) const {
++  // Hydrogen: no password manager in Technical Browsing windows.
++  if (hydrogen::IsTechnicalProfile(Profile::FromBrowserContext(context)) &&
++      hydrogen::IsPasswordManagerExtension(extension_id)) {
++    return false;
++  }
+   return IsGuestSession(context) ||
+          util::IsIncognitoEnabled(extension_id, context);
+ }
+@@ -418,6 +425,11 @@ bool ChromeExtensionsBrowserClient::IsEx
+ bool ChromeExtensionsBrowserClient::IsExtensionIncognitoEnabled(
+     const Extension* extension,
+     content::BrowserContext* context) const {
++  if (extension &&
++      hydrogen::IsTechnicalProfile(Profile::FromBrowserContext(context)) &&
++      hydrogen::IsPasswordManagerExtension(extension->id())) {
++    return false;
++  }
+   return IsGuestSession(context) ||
+          util::IsIncognitoEnabled(extension, context);
+ }
+--- a/chrome/browser/history/history_tab_helper.cc
++++ b/chrome/browser/history/history_tab_helper.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/history/history_tab_helper.h"
+ 
++#include "chrome/browser/hydrogen/technical.h"
++
+ #include <optional>
+ #include <string>
+ 
+@@ -650,6 +652,10 @@ void HistoryTabHelper::TitleWasSet(Navig
+ history::HistoryService* HistoryTabHelper::GetHistoryService() {
+   Profile* profile =
+       Profile::FromBrowserContext(web_contents()->GetBrowserContext());
++  // Hydrogen: Technical Browsing windows keep the normal history.
++  if (hydrogen::IsTechnicalProfile(profile)) {
++    profile = profile->GetOriginalProfile();
++  }
+   if (profile->IsOffTheRecord()) {
+     return nullptr;
+   }
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -4,6 +4,11 @@
+ 
+ assert(!is_android)
+ 
++# Header only: see technical.h.
++source_set("technical") {
++  sources = [ "technical.h" ]
++}
++
+ source_set("color_math") {
+   sources = [
+     "color_math.cc",
+--- a/chrome/browser/hydrogen/ai_services.cc
++++ b/chrome/browser/hydrogen/ai_services.cc
+@@ -542,8 +542,16 @@ base::ListValue AiServicesForNewTabPage(
+       TemplateURLServiceFactory::GetForProfile(&profile);
+   const std::u16string first =
+       base::UTF8ToUTF16(profile.GetPrefs()->GetString(kAiDefaultPref));
++  const std::vector<std::u16string> hidden = base::SplitString(
++      base::UTF8ToUTF16(
++          profile.GetPrefs()->GetString(kHomeAssistantsHiddenPref)),
++      u",", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
+   base::ListValue list;
+   for (const AiService& service : AiServices()) {
++    // Those the user left out in Settings.
++    if (std::ranges::contains(hidden, std::u16string_view(service.keyword))) {
++      continue;
++    }
+     // Only those the user kept as site searches, under their own names.
+     const TemplateURL* const engine =
+         search && search->loaded()
+--- a/chrome/browser/hydrogen/color_math.cc
++++ b/chrome/browser/hydrogen/color_math.cc
+@@ -9,6 +9,8 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <functional>
++#include <iterator>
++#include <numbers>
+ #include <utility>
+ 
+ namespace hydrogen {
+@@ -265,4 +267,28 @@ float ReadableTintAmount(Argb base, Argb
+   return std::max(amount, 0.0f);
+ }
+ 
++int NearestGroupColor(Argb color) {
++  // Chromium's tab group colours, in TabGroupColorId order from blue.
++  static constexpr Argb kGroupColors[] = {
++      0xFF1A73E8u, 0xFFD93025u, 0xFFF9AB00u, 0xFF1E8E3Eu,
++      0xFFD01884u, 0xFF9334E6u, 0xFF007B83u, 0xFFFA903Eu};
++  const Oklab lab = ToOklab(color);
++  if (std::hypot(lab.a, lab.b) < 0.04f) {
++    return 0;
++  }
++  const float hue = std::atan2(lab.b, lab.a);
++  int nearest = 0;
++  float best = 10;
++  for (int i = 0; i < static_cast<int>(std::size(kGroupColors)); ++i) {
++    const Oklab group = ToOklab(kGroupColors[i]);
++    float distance = std::fabs(hue - std::atan2(group.b, group.a));
++    distance = std::min(distance, 2 * std::numbers::pi_v<float> - distance);
++    if (distance < best) {
++      best = distance;
++      nearest = i + 1;
++    }
++  }
++  return nearest;
++}
++
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/color_math.h
++++ b/chrome/browser/hydrogen/color_math.h
+@@ -58,6 +58,12 @@ using Palette3 = std::array<Argb, 3>;
+ // first. Colours repeat where it has fewer, and a grey picture has none.
+ std::optional<Palette3> ThreeColors(const std::vector<Argb>& pixels);
+ 
++// The tab group colour whose hue is nearest `color`, as Chromium's
++// tab_groups::TabGroupColorId numbers them: 1 blue, 2 red, 3 yellow, 4 green,
++// 5 pink, 6 purple, 7 cyan, 8 orange; 0 (grey) for a colour without much
++// chroma.
++int NearestGroupColor(Argb color);
++
+ // Reads "#rrggbb,#rrggbb,#rrggbb".
+ std::optional<Palette3> ParsePalette(std::string_view text);
+ 
+--- a/chrome/browser/hydrogen/color_math_test.cc
++++ b/chrome/browser/hydrogen/color_math_test.cc
+@@ -49,6 +49,17 @@ int main() {
+     CHECK_TRUE(Near(FromOklab(ToOklab(color)), color, 1));
+   }
+ 
++  // Favicon colours give the tab group colour of their hue.
++  CHECK_TRUE(NearestGroupColor(0xFF1877F2u) == 1);  // Facebook blue
++  CHECK_TRUE(NearestGroupColor(0xFFFF0000u) == 2);  // YouTube red
++  CHECK_TRUE(NearestGroupColor(0xFFFFC107u) == 3);  // amber
++  CHECK_TRUE(NearestGroupColor(0xFF25D366u) == 4);  // WhatsApp green
++  CHECK_TRUE(NearestGroupColor(0xFF7B2FF7u) == 6);  // violet
++  CHECK_TRUE(NearestGroupColor(0xFF00B8D4u) == 7);  // cyan
++  CHECK_TRUE(NearestGroupColor(0xFFFF6D00u) == 8);  // orange
++  CHECK_TRUE(NearestGroupColor(0xFF808080u) == 0);  // grey
++  CHECK_TRUE(NearestGroupColor(0xFFFFFFFFu) == 0);
++
+   CHECK_TRUE(std::fabs(ContrastRatio(0xFF000000u, 0xFFFFFFFFu) - 21) < 0.01f);
+   CHECK_TRUE(std::fabs(ContrastRatio(0xFF777777u, 0xFF777777u) - 1) < 0.01f);
+ 
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -154,6 +154,7 @@ constexpr Command kCommands[] = {
+     {u"New tab", IDC_NEW_TAB},
+     {u"New window", IDC_NEW_WINDOW},
+     {u"New incognito window", IDC_NEW_INCOGNITO_WINDOW},
++    {u"New Technical window", IDC_HYDROGEN_NEW_TECHNICAL_WINDOW},
+     {u"Reopen closed tab", IDC_RESTORE_TAB},
+     {u"Duplicate tab", IDC_DUPLICATE_TAB},
+     {u"Pin or unpin tab", IDC_WINDOW_PIN_TAB},
+--- a/chrome/browser/hydrogen/frame_surface.cc
++++ b/chrome/browser/hydrogen/frame_surface.cc
+@@ -15,6 +15,7 @@
+ #include "cc/paint/paint_shader.h"
+ #include "chrome/browser/hydrogen/color_math.h"
+ #include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/hydrogen/technical.h"
+ #include "chrome/browser/hydrogen/wallpaper_palette.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/themes/theme_service.h"
+@@ -55,6 +56,10 @@ constexpr SkColor kLightSecondaryText =
+ constexpr SkColor kArcCyan = SkColorSetRGB(0x06, 0xB6, 0xD4);
+ constexpr SkColor kAbyssalNavy = SkColorSetRGB(0x1E, 0x3A, 0x8A);
+ constexpr SkColor kGlacialIce = SkColorSetRGB(0xE0, 0xF2, 0xFE);
++// Technical Browsing windows (technical.h): a red surface and red washes.
++constexpr SkColor kTechnicalDarkSurface = SkColorSetRGB(0x2A, 0x10, 0x13);
++constexpr SkColor kTechnicalLightSurface = SkColorSetRGB(0xFD, 0xEC, 0xEC);
++constexpr Palette3 kTechnicalWashes = {0xFFEF4444u, 0xFF991B1Bu, 0xFFFCA5A5u};
+ 
+ // How opaque the surface is over glass. Dark text on a light surface needs more
+ // of it to stay readable over a busy desktop.
+@@ -179,16 +184,21 @@ void PaintFrameSurface(gfx::Canvas* canv
+   const bool dark = color_utils::IsDark(frame);
+   ThemeService* const theme_service =
+       ThemeServiceFactory::GetForProfile(profile);
++  // Technical Browsing windows are red, whatever the palette.
++  const bool technical = IsTechnicalProfile(profile);
+   // Incognito windows and colours the user picked keep their own frame colour.
+   const bool own_color =
+-      profile->IsOffTheRecord() ||
+-      (theme_service && theme_service->GetUserColor().has_value());
+-
+-  SkColor surface = own_color      ? SkColorSetA(frame, SK_AlphaOPAQUE)
++      !technical &&
++      (profile->IsOffTheRecord() ||
++       (theme_service && theme_service->GetUserColor().has_value()));
++
++  SkColor surface = technical      ? (dark ? kTechnicalDarkSurface
++                                           : kTechnicalLightSurface)
++                    : own_color    ? SkColorSetA(frame, SK_AlphaOPAQUE)
+                     : dark         ? kDarkSurface
+                                    : kLightSurface;
+   const SkColor tint = GetFrameTint(browser_view);
+-  const bool tinted = !own_color && SkColorGetA(tint) > 0;
++  const bool tinted = !own_color && !technical && SkColorGetA(tint) > 0;
+   if (tinted) {
+     const SkColor opaque = SkColorSetA(tint, SK_AlphaOPAQUE);
+     const float amount = ReadableTintAmount(
+@@ -209,8 +219,8 @@ void PaintFrameSurface(gfx::Canvas* canv
+ 
+   const PrefService* const prefs = profile->GetPrefs();
+   std::optional<SkColor> accent;
+-  if (prefs->GetInteger(kPalettePref) ==
+-      std::to_underlying(Palette::kWindowsAccent)) {
++  if (!technical && prefs->GetInteger(kPalettePref) ==
++                        std::to_underlying(Palette::kWindowsAccent)) {
+     accent = WindowsAccentColor();
+   }
+ 
+@@ -223,7 +233,8 @@ void PaintFrameSurface(gfx::Canvas* canv
+     const float from_edge = fraction * kWashWidth;
+     return right ? bounds.width() - from_edge : from_edge;
+   };
+-  const std::optional<Palette3> own = OwnPalette(*prefs);
++  const std::optional<Palette3> own =
++      technical ? std::optional<Palette3>(kTechnicalWashes) : OwnPalette(*prefs);
+   const Palette3 washes =
+       own ? *own
+           : Palette3{accent.value_or(kArcCyan), accent.value_or(kAbyssalNavy),
+--- a/chrome/browser/hydrogen/key_panel.cc
++++ b/chrome/browser/hydrogen/key_panel.cc
+@@ -121,7 +121,11 @@ constexpr int kCardHeight = 60;
+ constexpr size_t kFilterThreshold = 4;
+ constexpr double kWarningSeconds = 5.0;
+ 
+-// Is the focused field one for a one-time code? Walks open shadow roots too.
++// Is the focused field one for a one-time code or PIN? Walks open shadow roots
++// too. Besides the field's own names and labels, it reads its class names
++// ("otpInput", "pin-field") and the label-like elements of the field's own
++// group (a "field-label" div beside it), up to the first ancestor that holds
++// another field. A match is remembered for kWatchScript.
+ constexpr char kCodeFieldScript[] = R"JS((() => {
+   let e = document.activeElement;
+   while (e && e.shadowRoot && e.shadowRoot.activeElement) {
+@@ -134,19 +138,73 @@ constexpr char kCodeFieldScript[] = R"JS
+   if (!['text', 'tel', 'number', 'password', 'search'].includes(type)) {
+     return false;
+   }
+-  if ((e.autocomplete || '').toLowerCase().includes('one-time-code')) {
++  const found = () => {
++    window.__hydrogenCodeField = e;
+     return true;
++  };
++  if ((e.autocomplete || '').toLowerCase().includes('one-time-code')) {
++    return found();
+   }
+-  const labels = e.labels ? [...e.labels].map(l => l.textContent) : [];
++  const text = n => (n.textContent || '').trim().slice(0, 80);
++  const labels = e.labels ? [...e.labels].map(text) : [];
++  const classes = [e.getAttribute('class') || ''];
++  const otherField = group => [...group.querySelectorAll('input, select, textarea')]
++      .some(i => i !== e && i.type !== 'hidden' && i.maxLength !== 1);
++  for (let group = e.parentElement, depth = 0;
++       group && depth < 5 && !otherField(group);
++       group = group.parentElement, ++depth) {
++    classes.push(group.getAttribute('class') || '');
++    for (const label of group.querySelectorAll(
++             'label, legend, [class*="label" i], [class*="title" i], ' +
++             '[class*="hint" i], [class*="caption" i], [class*="prompt" i]')) {
++      if (!label.contains(e) && labels.length < 8) {
++        labels.push(text(label));
++      }
++    }
++  }
++  // "pinCode" and "otp_input" as separate words.
+   const words = [e.name, e.id, e.placeholder, e.getAttribute('aria-label'),
+-                 e.title, ...labels].join(' ').toLowerCase();
++                 e.title, ...classes, ...labels].join(' ')
++      .replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+   if (/(^|[^a-z])(otp|totp|2fa|mfa|pin|passcode|one[\s_-]?time|two[\s_-]?factor|verification[\s_-]?code|security[\s_-]?code|auth\w*[\s_-]?code|token[\s_-]?code|6[\s_-]?digit)([^a-z]|$)/.test(words)) {
+-    return true;
++    return found();
+   }
+   const numeric = e.inputMode === 'numeric' || type === 'tel' ||
+       type === 'number' || /^\[0-9\]|\\d/.test(e.pattern || '');
+   return numeric && (e.maxLength === 1 ||
+-                     (e.maxLength >= 6 && e.maxLength <= 8));
++                     (e.maxLength >= 6 && e.maxLength <= 8)) && found();
++})())JS";
++
++// Whether the field kCodeFieldScript found is done with: gone, hidden, or
++// filled ("done"); else "wait". A field of known length is filled once it has
++// that many characters, a row of one-character boxes once each has one, and
++// any other once it has six or more and lost the focus.
++constexpr char kWatchScript[] = R"JS((() => {
++  const e = window.__hydrogenCodeField;
++  if (!e || !e.isConnected || e.disabled || !e.getClientRects().length) {
++    return 'done';
++  }
++  const style = getComputedStyle(e);
++  if (style.visibility === 'hidden' || Number(style.opacity) === 0) {
++    return 'done';
++  }
++  let focused = document.activeElement;
++  while (focused && focused.shadowRoot && focused.shadowRoot.activeElement) {
++    focused = focused.shadowRoot.activeElement;
++  }
++  if (e.maxLength === 1) {
++    const root = e.getRootNode();
++    const scope = e.form || e.closest('div, fieldset, section') ||
++        (root && root.querySelectorAll ? root : document);
++    const boxes = [...scope.querySelectorAll('input')].filter(
++        i => i.maxLength === 1 && !i.disabled && i.type !== 'hidden');
++    return boxes.length > 1 && boxes.every(i => i.value) ? 'done' : 'wait';
++  }
++  const length = e.value.trim().length;
++  if (e.maxLength >= 4 && e.maxLength <= 10) {
++    return length >= e.maxLength ? 'done' : 'wait';
++  }
++  return length >= 6 && focused !== e ? 'done' : 'wait';
+ })())JS";
+ 
+ // Fills a code into the focused field (including inside Shadow DOM), or into a
+@@ -1923,19 +1981,23 @@ void KeyPanelController::OnFocusChangedI
+   frame->ExecuteJavaScriptInIsolatedWorld(
+       base::UTF8ToUTF16(std::string_view(kCodeFieldScript)),
+       base::BindOnce(
+-          [](base::WeakPtr<KeyPanelController> controller, base::Value result) {
++          [](base::WeakPtr<KeyPanelController> controller,
++             content::GlobalRenderFrameHostId frame, base::Value result) {
+             if (controller) {
+-              controller->OnCodeField(result.is_bool() && result.GetBool());
++              controller->OnCodeField(frame,
++                                      result.is_bool() && result.GetBool());
+             }
+           },
+-          weak_factory_.GetWeakPtr()),
++          weak_factory_.GetWeakPtr(), frame->GetGlobalId()),
+       ISOLATED_WORLD_ID_CHROME_INTERNAL);
+ }
+ 
+-void KeyPanelController::OnCodeField(bool is_code_field) {
++void KeyPanelController::OnCodeField(content::GlobalRenderFrameHostId frame,
++                                     bool is_code_field) {
+   if (!is_code_field) {
+     return;
+   }
++  code_frame_ = frame;
+   // Only with a key to read from: a code field alone isn't a reason.
+   KeyTaskRunner()->PostTaskAndReplyWithResult(
+       FROM_HERE, base::BindOnce(&IsOathKeyPresent),
+@@ -1950,6 +2012,49 @@ void KeyPanelController::OnKeyChecked(bo
+   }
+   opened_for_field_ = true;
+   side_panel->Show(SidePanelEntry::Id::kSecurityKey);
++  watch_timer_.Start(FROM_HERE, base::Milliseconds(500), this,
++                     &KeyPanelController::WatchField);
++}
++
++void KeyPanelController::WatchField() {
++  SidePanelUI* const side_panel = SidePanelUI::From(&browser_.get());
++  // Closed or replaced by the user: OnFocusChangedInPage() notes that.
++  if (!opened_for_field_ || !side_panel ||
++      !side_panel->IsSidePanelEntryShowing(
++          SidePanelEntry::Key(SidePanelEntry::Id::kSecurityKey))) {
++    watch_timer_.Stop();
++    return;
++  }
++  content::RenderFrameHost* const frame =
++      content::RenderFrameHost::FromID(code_frame_);
++  // Another page or tab took its place: the field can't be seen any more.
++  if (!frame || !frame->IsActive() ||
++      content::WebContents::FromRenderFrameHost(frame) !=
++          browser_->GetTabStripModel()->GetActiveWebContents()) {
++    CloseForField();
++    return;
++  }
++  frame->ExecuteJavaScriptInIsolatedWorld(
++      base::UTF8ToUTF16(std::string_view(kWatchScript)),
++      base::BindOnce(
++          [](base::WeakPtr<KeyPanelController> controller, base::Value result) {
++            if (controller && controller->opened_for_field_ &&
++                result.is_string() && result.GetString() == "done") {
++              controller->CloseForField();
++            }
++          },
++          weak_factory_.GetWeakPtr()),
++      ISOLATED_WORLD_ID_CHROME_INTERNAL);
++}
++
++void KeyPanelController::CloseForField() {
++  opened_for_field_ = false;
++  watch_timer_.Stop();
++  if (SidePanelUI* const side_panel = SidePanelUI::From(&browser_.get());
++      side_panel && side_panel->IsSidePanelEntryShowing(SidePanelEntry::Key(
++                        SidePanelEntry::Id::kSecurityKey))) {
++    side_panel->Close();
++  }
+ }
+ 
+ void KeyPanelController::Copy(const std::string& code) {
+--- a/chrome/browser/hydrogen/key_panel.h
++++ b/chrome/browser/hydrogen/key_panel.h
+@@ -17,7 +17,9 @@
+ #include "base/memory/raw_ref.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/time/time.h"
++#include "base/timer/timer.h"
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
++#include "content/public/browser/global_routing_id.h"
+ #include "content/public/browser/web_contents_observer.h"
+ 
+ class BrowserWindowInterface;
+@@ -58,8 +60,12 @@ class KeyPanelController : public TabStr
+       const content::FocusedNodeDetails& details) override;
+ 
+   void NotifyHostChanged();
+-  void OnCodeField(bool is_code_field);
++  void OnCodeField(content::GlobalRenderFrameHostId frame, bool is_code_field);
+   void OnKeyChecked(bool present);
++  // While the panel is open by itself: closes it once its field is gone,
++  // hidden or filled.
++  void WatchField();
++  void CloseForField();
+ 
+   const raw_ref<BrowserWindowInterface> browser_;
+   // Whether the panel opened by itself, and so closes again once it filled.
+@@ -67,6 +73,9 @@ class KeyPanelController : public TabStr
+   // When the user last closed a panel that opened by itself; it then waits a
+   // while before doing so again.
+   base::TimeTicks dismissed_at_;
++  // The frame of the field the panel opened for, and the check of that field.
++  content::GlobalRenderFrameHostId code_frame_;
++  base::RepeatingTimer watch_timer_;
+   base::RepeatingClosure host_changed_callback_;
+   base::WeakPtrFactory<KeyPanelController> weak_factory_{this};
+ };
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -48,6 +48,9 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterStringPref(kHomeSummariesPref, std::string());
+   registry->RegisterDictionaryPref(kHomeSummaryResultsPref);
+   registry->RegisterBooleanPref(kHomeLogosMonoPref, false);
++  registry->RegisterStringPref(kHomeAssistantsHiddenPref, std::string());
++  registry->RegisterBooleanPref(kWarnLastTabPref, true);
++  registry->RegisterBooleanPref(kLastTabToPinPref, true);
+   registry->RegisterIntegerPref(kHomeClockPref,
+                                 std::to_underlying(HomeClock::kAuto));
+   registry->RegisterBooleanPref(kHomeSuggestedShortcutsPref, false);
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -133,6 +133,15 @@ inline constexpr char kHomeClockPref[] =
+ enum class HomeClock { kAuto = 0, k12Hour = 1, k24Hour = 2 };
+ // Assistant logos in black and white instead of their colours.
+ inline constexpr char kHomeLogosMonoPref[] = "hydrogen.home.logos_mono";
++// The assistants the home screen leaves out, by keyword: "grok,deepseek".
++inline constexpr char kHomeAssistantsHiddenPref[] =
++    "hydrogen.home.assistants_hidden";
++
++// Closing a window's last tab, which would close the browser, asks first.
++inline constexpr char kWarnLastTabPref[] = "hydrogen.tabs.warn_last_tab";
++// Closing a window's last ordinary tab shows its most recently used Essential
++// or pinned tab instead of closing the window.
++inline constexpr char kLastTabToPinPref[] = "hydrogen.tabs.last_tab_to_pin";
+ 
+ // The security key panel opens by itself when a code field gets the focus
+ // while a key is plugged in.
+--- a/chrome/browser/hydrogen/tab_housekeeper.cc
++++ b/chrome/browser/hydrogen/tab_housekeeper.cc
+@@ -13,9 +13,12 @@
+ #include "base/strings/string_number_conversions.h"
+ #include "base/strings/string_util.h"
+ #include "base/strings/utf_string_conversions.h"
++#include "chrome/browser/hydrogen/color_math.h"
+ #include "chrome/browser/hydrogen/group_rules.h"
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/site.h"
++#include "chrome/browser/hydrogen/tint_controller.h"
++#include "ui/gfx/range/range.h"
+ #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+ #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom-shared.h"
+ #include "chrome/browser/tab_group_sync/tab_group_sync_service_factory.h"
+@@ -52,6 +55,21 @@ constexpr base::TimeDelta kGroupingDelay
+ // For testing auto-close: replaces the hours in the preferences by seconds.
+ constexpr char kAutoCloseSecondsSwitch[] = "hydrogen-auto-close-seconds";
+ 
++// The tab group colour of the first of `tabs` with a colourful favicon.
++std::optional<tab_groups::TabGroupColorId> FaviconGroupColor(
++    TabStripModel& model,
++    const std::vector<int>& tabs) {
++  for (const int index : tabs) {
++    if (const auto color =
++            DominantColor(FaviconPixels(model.GetWebContentsAt(index)))) {
++      if (const int group = NearestGroupColor(*color)) {
++        return static_cast<tab_groups::TabGroupColorId>(group);
++      }
++    }
++  }
++  return std::nullopt;
++}
++
+ bool HasRunningDownload(content::WebContents* contents) {
+   content::DownloadManager::DownloadVector downloads;
+   contents->GetBrowserContext()->GetDownloadManager()->GetAllDownloads(
+@@ -309,11 +327,18 @@ std::optional<tab_groups::TabGroupId> Ta
+ tab_groups::TabGroupId TabHousekeeper::MakeGroup(
+     const std::vector<int>& tabs,
+     const std::u16string& name) {
+-  const tab_groups::TabGroupId group = model_->AddToNewGroup(tabs);
+-  // One of the colours after grey, the same each time for a name.
+-  const auto color = static_cast<tab_groups::TabGroupColorId>(
++  // The colour of the site's favicon; until one has loaded, one of the colours
++  // after grey, the same each time for a name.
++  const std::optional<tab_groups::TabGroupColorId> favicon =
++      FaviconGroupColor(*model_, tabs);
++  const auto color = favicon.value_or(static_cast<tab_groups::TabGroupColorId>(
+       1 + base::PersistentHash(base::UTF16ToUTF8(name)) %
+-              (static_cast<int>(tab_groups::TabGroupColorId::kNumEntries) - 1));
++              (static_cast<int>(tab_groups::TabGroupColorId::kNumEntries) -
++               1)));
++  const tab_groups::TabGroupId group = model_->AddToNewGroup(tabs);
++  if (!favicon) {
++    uncolored_.insert_or_assign(group, color);
++  }
+   model_->ChangeTabGroupVisuals(group,
+                                 tab_groups::TabGroupVisualData(name, color),
+                                 /*is_customized=*/true);
+@@ -400,7 +425,37 @@ void TabHousekeeper::GroupTabs() {
+   grouping_ = true;
+   for (int i = 0; i < 100 && GroupOnce(rules); ++i) {
+   }
++  ColorGroups();
+   grouping_ = false;
+ }
+ 
++void TabHousekeeper::ColorGroups() {
++  std::erase_if(uncolored_, [this](const auto& entry) {
++    const auto& [group, given] = entry;
++    const TabGroup* const data =
++        model_->group_model()->ContainsTabGroup(group)
++            ? model_->group_model()->GetTabGroup(group)
++            : nullptr;
++    // Gone, or the user picked a colour.
++    if (!data || data->visual_data()->color() != given) {
++      return true;
++    }
++    const gfx::Range range = data->ListTabs();
++    std::vector<int> tabs;
++    for (uint32_t i = range.start(); i < range.end(); ++i) {
++      tabs.push_back(static_cast<int>(i));
++    }
++    const auto color = FaviconGroupColor(*model_, tabs);
++    if (!color) {
++      return false;
++    }
++    model_->ChangeTabGroupVisuals(
++        group,
++        tab_groups::TabGroupVisualData(data->visual_data()->title(), *color,
++                                       data->visual_data()->is_collapsed()),
++        /*is_customized=*/true);
++    return true;
++  });
++}
++
+ }  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/technical.h
+@@ -0,0 +1,67 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// Technical Browsing: windows like Incognito ones, but each with an
++// off-the-record profile of its own, so that every window has its own cookies,
++// storage and cache (say, one Microsoft 365 sign-in per window), all forgotten
++// when it closes. Unlike Incognito, visits go into the normal history, so the
++// address bar's suggestions carry over both ways. No passwords are saved or
++// offered for saving there, and password manager extensions don't run there.
++//
++// Header only, so that the profile, history, password and extension code can
++// ask without new build dependencies.
++
++#ifndef CHROME_BROWSER_HYDROGEN_TECHNICAL_H_
++#define CHROME_BROWSER_HYDROGEN_TECHNICAL_H_
++
++#include <algorithm>
++#include <sstream>
++#include <string_view>
++
++#include "chrome/browser/profiles/profile.h"
++
++namespace hydrogen {
++
++// Each window's profile is Profile::OTRProfileID::CreateUnique() with this.
++inline constexpr char kTechnicalProfilePrefix[] = "Technical::Window";
++
++inline bool IsTechnicalProfile(const Profile* profile) {
++  if (!profile || !profile->IsOffTheRecord()) {
++    return false;
++  }
++  // OTRProfileID::ToString() is private; its stream operator prints the same.
++  std::ostringstream id;
++  id << profile->GetOTRProfileID();
++  return id.view().starts_with(kTechnicalProfilePrefix);
++}
++
++// Password managers, by their Chrome Web Store id; they stay out of Technical
++// windows even when allowed in Incognito. shortcut: a fixed list, so one that
++// isn't on it still runs there if allowed in Incognito; extend it when the user
++// reports one.
++inline bool IsPasswordManagerExtension(std::string_view id) {
++  static constexpr std::string_view kIds[] = {
++      "nngceckbapebfimnlniiiahkandclblb",  // Bitwarden
++      "aeblfdkhhhdcdjpifhhbdiojplfjncoa",  // 1Password
++      "aomjjhallfgjeglblehebfpbcfeobpgk",  // 1Password (classic)
++      "hdokiejnpimakedhajhdlcegeplioahd",  // LastPass
++      "fdjamakpfbbddfjaooikfcpapjohcfmg",  // Dashlane
++      "bfogiafebfohielmmehodmfbbebbbpei",  // Keeper
++      "fooolghllnmhmmndgjiamiiodkpenpbb",  // NordPass
++      "ghmbeldphafepmbegfdlkpapadhbakde",  // Proton Pass
++      "pnlccmojcmeohlpggmfnbbiapkmbliob",  // RoboForm
++      "kmcfomidfpdkfieipokbalgegidffkal",  // Enpass
++      "oboonakemofpalcgghocfoadofidjkkk",  // KeePassXC-Browser
++      "fiedbfgcleddlbcmgdigjgdfcggjcion",  // Microsoft Autofill
++      "admmjipmmciaobhojoghlmleefbicajg",  // Norton Password Manager
++      "pejdijmoenmkgeppbflobdenhhabjlaj",  // iCloud Passwords
++      "didegimhafipceonhjepacocaffmoppf",  // Passbolt
++      "igkpcodhieompeloncfnbekccinhapdb",  // Zoho Vault
++  };
++  return std::ranges::contains(kIds, id);
++}
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_TECHNICAL_H_
+--- a/chrome/browser/hydrogen/tint_controller.cc
++++ b/chrome/browser/hydrogen/tint_controller.cc
+@@ -51,6 +51,8 @@ std::optional<SkColor> Colorful(std::opt
+   return color;
+ }
+ 
++}  // namespace
++
+ std::vector<Argb> FaviconPixels(content::WebContents* contents) {
+   auto* const driver =
+       favicon::ContentFaviconDriver::FromWebContents(contents);
+@@ -72,6 +74,8 @@ std::vector<Argb> FaviconPixels(content:
+   return pixels;
+ }
+ 
++namespace {
++
+ void RepaintTree(views::View* view) {
+   view->SchedulePaint();
+   for (views::View* child : view->children()) {
+--- a/chrome/browser/hydrogen/tint_controller.h
++++ b/chrome/browser/hydrogen/tint_controller.h
+@@ -5,7 +5,9 @@
+ #ifndef CHROME_BROWSER_HYDROGEN_TINT_CONTROLLER_H_
+ #define CHROME_BROWSER_HYDROGEN_TINT_CONTROLLER_H_
+ 
++#include <cstdint>
+ #include <optional>
++#include <vector>
+ 
+ #include "base/callback_list.h"
+ #include "base/memory/raw_ref.h"
+@@ -18,8 +20,16 @@
+ 
+ class BrowserView;
+ 
++namespace content {
++class WebContents;
++}
++
+ namespace hydrogen {
+ 
++// The pixels of the favicon `contents` shows, sampled on a grid of at most 48
++// by 48; empty without one.
++std::vector<uint32_t> FaviconPixels(content::WebContents* contents);
++
+ // Tints a window's frame surface after the page in its active tab, taken from
+ // the page's theme colour, else its favicon, else its background, and
+ // cross-fades between them.
+--- a/chrome/browser/password_manager/chrome_password_manager_client.cc
++++ b/chrome/browser/password_manager/chrome_password_manager_client.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/password_manager/chrome_password_manager_client.h"
+ 
++#include "chrome/browser/hydrogen/technical.h"
++
+ #include <memory>
+ #include <optional>
+ #include <string>
+@@ -289,6 +291,10 @@ bool ChromePasswordManagerClient::IsSavi
+     // page, and there is no API to access (or dismiss) UI bubbles/infobars.
+     return false;
+   }
++  // Hydrogen: Technical Browsing windows never save passwords or offer to.
++  if (hydrogen::IsTechnicalProfile(GetProfile())) {
++    return false;
++  }
+   password_manager::PasswordManagerSettingsService* settings_service =
+       PasswordManagerSettingsServiceFactory::GetForProfile(GetProfile());
+   return settings_service &&
+@@ -390,7 +396,8 @@ bool ChromePasswordManagerClient::Prompt
+ #endif
+   // The save password infobar and the password bubble prompt in case of
+   // "webby" URLs and do not prompt in case of "non-webby" URLS (e.g. file://).
+-  if (!CanShowBubbleOnURL(web_contents()->GetLastCommittedURL())) {
++  if (!CanShowBubbleOnURL(web_contents()->GetLastCommittedURL()) ||
++      hydrogen::IsTechnicalProfile(GetProfile())) {
+     return false;
+   }
+ #if BUILDFLAG(IS_ANDROID)
+--- a/chrome/browser/profiles/profile.cc
++++ b/chrome/browser/profiles/profile.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/profiles/profile.h"
+ 
++#include "chrome/browser/hydrogen/technical.h"
++
+ #include <sstream>
+ #include <string>
+ 
+@@ -124,9 +126,11 @@ bool Profile::OTRProfileID::AllowsBrowse
+   // Non-Primary OTR profiles are not supposed to create Browser windows.
+   // DevTools::BrowserContext, MediaRouter::Presentation, and
+   // CaptivePortal::Signin are exceptions to this ban.
++  // Hydrogen: and each Technical Browsing window's own profile.
+   if (*this == PrimaryID() || IsDevTools() ||
+       base::StartsWith(profile_id_, kMediaRouterOTRProfileIDPrefix,
+-                       base::CompareCase::SENSITIVE)) {
++                       base::CompareCase::SENSITIVE) ||
++      profile_id_.starts_with(hydrogen::kTechnicalProfilePrefix)) {
+     return true;
+   }
+ #if BUILDFLAG(IS_CHROMEOS)
+--- a/chrome/browser/ui/accelerator_table.cc
++++ b/chrome/browser/ui/accelerator_table.cc
+@@ -253,6 +253,24 @@ constexpr AcceleratorMapping kLinuxAndWi
+ };
+ #endif  // BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_WIN)
+ 
++#if BUILDFLAG(IS_WIN)
++// Hydrogen: Alt+number shows a workspace; Ctrl+Shift+Y opens a Technical
++// Browsing window.
++constexpr AcceleratorMapping kHydrogenAcceleratorMap[] = {
++    {ui::VKEY_1, ui::EF_ALT_DOWN, IDC_HYDROGEN_WORKSPACE_1},
++    {ui::VKEY_2, ui::EF_ALT_DOWN, IDC_HYDROGEN_WORKSPACE_1 + 1},
++    {ui::VKEY_3, ui::EF_ALT_DOWN, IDC_HYDROGEN_WORKSPACE_1 + 2},
++    {ui::VKEY_4, ui::EF_ALT_DOWN, IDC_HYDROGEN_WORKSPACE_1 + 3},
++    {ui::VKEY_5, ui::EF_ALT_DOWN, IDC_HYDROGEN_WORKSPACE_1 + 4},
++    {ui::VKEY_6, ui::EF_ALT_DOWN, IDC_HYDROGEN_WORKSPACE_1 + 5},
++    {ui::VKEY_7, ui::EF_ALT_DOWN, IDC_HYDROGEN_WORKSPACE_1 + 6},
++    {ui::VKEY_8, ui::EF_ALT_DOWN, IDC_HYDROGEN_WORKSPACE_1 + 7},
++    {ui::VKEY_9, ui::EF_ALT_DOWN, IDC_HYDROGEN_WORKSPACE_9},
++    {ui::VKEY_Y, ui::EF_CONTROL_DOWN | ui::EF_SHIFT_DOWN,
++     IDC_HYDROGEN_NEW_TECHNICAL_WINDOW},
++};
++#endif  // BUILDFLAG(IS_WIN)
++
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_ANDROID)
+ constexpr AcceleratorMapping kAltTabSelectAcceleratorMap[] = {
+     {ui::VKEY_1, ui::EF_ALT_DOWN, IDC_SELECT_TAB_0},
+@@ -405,6 +423,9 @@ std::vector<AcceleratorMapping> GetAccel
+ #if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_ANDROID)
+         kAltTabSelectAcceleratorMap,
+ #endif
++#if BUILDFLAG(IS_WIN)
++        kHydrogenAcceleratorMap,
++#endif
+ #if BUILDFLAG(IS_LINUX)
+         kLinuxAcceleratorMap,
+ #endif
+--- a/chrome/browser/ui/browser_command_controller.cc
++++ b/chrome/browser/ui/browser_command_controller.cc
+@@ -62,6 +62,8 @@
+ #include "chrome/browser/ui/actions/command_action_updater.h"
+ #include "chrome/browser/ui/browser_actions.h"
+ #include "chrome/browser/ui/browser_commands.h"
++#include "chrome/browser/hydrogen/technical.h"
++#include "chrome/browser/hydrogen/workspaces.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_select_file_dialog_controller.h"
+ #include "chrome/browser/ui/browser_window.h"
+@@ -791,6 +793,33 @@ void BrowserCommandController::HandleCom
+     case IDC_NEW_INCOGNITO_WINDOW:
+       NewIncognitoWindow(profile());
+       break;
++    // Hydrogen: each Technical window has an off-the-record profile of its
++    // own.
++    case IDC_HYDROGEN_NEW_TECHNICAL_WINDOW:
++      OpenEmptyWindow(
++          profile()->GetOriginalProfile()->GetOffTheRecordProfile(
++              Profile::OTRProfileID::CreateUnique(
++                  hydrogen::kTechnicalProfilePrefix),
++              /*create_if_needed=*/true),
++          /*should_trigger_session_restore=*/false);
++      break;
++    case IDC_HYDROGEN_WORKSPACE_1:
++    case IDC_HYDROGEN_WORKSPACE_1 + 1:
++    case IDC_HYDROGEN_WORKSPACE_1 + 2:
++    case IDC_HYDROGEN_WORKSPACE_1 + 3:
++    case IDC_HYDROGEN_WORKSPACE_1 + 4:
++    case IDC_HYDROGEN_WORKSPACE_1 + 5:
++    case IDC_HYDROGEN_WORKSPACE_1 + 6:
++    case IDC_HYDROGEN_WORKSPACE_1 + 7:
++    case IDC_HYDROGEN_WORKSPACE_9: {
++      const std::vector<hydrogen::WorkspaceInfo> spaces =
++          hydrogen::GetWorkspaces(profile());
++      const size_t index = id - IDC_HYDROGEN_WORKSPACE_1;
++      if (index < spaces.size()) {
++        hydrogen::SwitchWorkspace(browser_, spaces[index].id);
++      }
++      break;
++    }
+     case IDC_NEW_ISOLATED_WINDOW:
+       NewIncognitoWindow(profile());
+       break;
+@@ -2157,6 +2186,14 @@ void BrowserCommandController::InitComma
+   command_updater_->UpdateCommandEnabled(IDC_SELECT_TAB_6, supports_tabs);
+   command_updater_->UpdateCommandEnabled(IDC_SELECT_TAB_7, supports_tabs);
+   command_updater_->UpdateCommandEnabled(IDC_SELECT_LAST_TAB, supports_tabs);
++  // Hydrogen: workspaces belong to normal windows of normal profiles.
++  for (int command = IDC_HYDROGEN_WORKSPACE_1;
++       command <= IDC_HYDROGEN_WORKSPACE_9; ++command) {
++    command_updater_->UpdateCommandEnabled(
++        command, supports_tabs &&
++                     browser_->GetType() == BrowserWindowInterface::TYPE_NORMAL &&
++                     !profile()->IsOffTheRecord());
++  }
+   command_updater_->UpdateCommandEnabled(IDC_NEW_TAB_TO_RIGHT, supports_tabs);
+   command_updater_->UpdateCommandEnabled(IDC_TAB_SCROLL_BUTTONS_TOGGLE_PIN,
+                                          supports_tabs);
+@@ -2251,6 +2288,12 @@ void BrowserCommandController::UpdateSha
+       IDC_NEW_INCOGNITO_WINDOW,
+       IncognitoModePrefs::IsIncognitoTypeAllowed(
+           profile, IncognitoModePrefs::IncognitoModeType::kStandard));
++  // Hydrogen: Technical windows are off the record too.
++  command_updater->UpdateCommandEnabled(
++      IDC_HYDROGEN_NEW_TECHNICAL_WINDOW,
++      !profile->IsGuestSession() &&
++          IncognitoModePrefs::IsIncognitoTypeAllowed(
++              profile, IncognitoModePrefs::IncognitoModeType::kStandard));
+ 
+   command_updater->UpdateCommandEnabled(
+       IDC_NEW_ISOLATED_WINDOW,
+--- a/chrome/browser/ui/browser_manager_service.cc
++++ b/chrome/browser/ui/browser_manager_service.cc
+@@ -4,6 +4,8 @@
+ 
+ #include "chrome/browser/ui/browser_manager_service.h"
+ 
++#include "chrome/browser/hydrogen/technical.h"
++
+ #include <algorithm>
+ 
+ #include "chrome/browser/browser_process.h"
+@@ -143,8 +145,10 @@ void BrowserManagerService::DeleteBrowse
+   // TODO(crbug.com/40159237): Use ScopedProfileKeepAlive for Incognito too,
+   // instead of separate logic for Incognito and regular profiles.
+   target_browser_and_subscriptions->browser.reset();
++  // Hydrogen: a Technical Browsing window's profile goes with it.
+   if (browsers_and_subscriptions_.empty() &&
+-      profile_->IsPrimaryOTRProfileWithRegularParent() &&
++      (profile_->IsPrimaryOTRProfileWithRegularParent() ||
++       hydrogen::IsTechnicalProfile(&profile_.get())) &&
+       !profile_->IsSystemProfile()) {
+ #if BUILDFLAG(ENABLE_PRINT_PREVIEW)
+     // The Printing Background Manager holds onto preview dialog WebContents
+--- a/chrome/browser/ui/browser_tab_strip_model_delegate.cc
++++ b/chrome/browser/ui/browser_tab_strip_model_delegate.cc
+@@ -107,6 +107,10 @@ BrowserTabStripModelDelegate::~BrowserTa
+ std::vector<tabs::TabHandle>
+ BrowserTabStripModelDelegate::HandleUserClosingTabs(
+     std::vector<tabs::TabHandle> tab_handles) {
++  // Hydrogen: the last tab asks before it closes the browser.
++  if (helium_pins::ConfirmClosingBrowser(browser_, tab_handles)) {
++    return {};
++  }
+   return helium_pins::HandleUserClosingTabs(browser_, std::move(tab_handles));
+ }
+ 
+--- a/components/omnibox/browser/favicon_cache.cc
++++ b/components/omnibox/browser/favicon_cache.cc
+@@ -12,6 +12,7 @@
+ #include "components/favicon/core/favicon_service.h"
+ #include "components/history/core/browser/history_types.h"
+ #include "components/omnibox/browser/autocomplete_result.h"
++#include "ui/gfx/favicon_size.h"
+ #include "ui/gfx/image/image.h"
+ 
+ namespace {
+@@ -121,7 +122,31 @@ gfx::Image FaviconCache::GetFaviconInter
+ void FaviconCache::OnFaviconFetched(
+     const Request& request,
+     const favicon_base::FaviconImageResult& result) {
+-  if (result.image.IsEmpty()) {
++  // Pages never visited exactly (redirects, new paths) have no icon of their
++  // own; fall back to any icon stored for the same host.
++  if (result.image.IsEmpty() && request.type == RequestType::kByPageUrl) {
++    favicon_service_->GetRawFaviconForPageURL(
++        request.url, {favicon_base::IconType::kFavicon}, gfx::kFaviconSize,
++        /*fallback_to_host=*/true,
++        base::BindOnce(&FaviconCache::OnHostFaviconFetched,
++                       weak_factory_.GetWeakPtr(), request),
++        &task_tracker_);
++    return;
++  }
++  FinishRequest(request, result.image);
++}
++
++void FaviconCache::OnHostFaviconFetched(
++    const Request& request,
++    const favicon_base::FaviconRawBitmapResult& result) {
++  FinishRequest(request, result.is_valid() ? gfx::Image::CreateFrom1xPNGBytes(
++                                                 result.bitmap_data)
++                                           : gfx::Image());
++}
++
++void FaviconCache::FinishRequest(const Request& request,
++                                 const gfx::Image& image) {
++  if (image.IsEmpty()) {
+     responses_without_favicons_.Put(request, true);
+     auto it = pending_requests_.find(request);
+     CHECK(it != pending_requests_.end());
+@@ -134,7 +159,7 @@ void FaviconCache::OnFaviconFetched(
+     return;
+   }
+ 
+-  InvokeRequestCallbackWithFavicon(request, result.image);
++  InvokeRequestCallbackWithFavicon(request, image);
+ }
+ 
+ void FaviconCache::InvokeRequestCallbackWithFavicon(const Request& request,
+--- a/components/omnibox/browser/favicon_cache.h
++++ b/components/omnibox/browser/favicon_cache.h
+@@ -104,6 +104,10 @@ class FaviconCache : public history::His
+   // all the pending requests that match `request`.
+   void OnFaviconFetched(const Request& request,
+                         const favicon_base::FaviconImageResult& result);
++  // Hydrogen: second try for a page URL with no exact icon, by its host.
++  void OnHostFaviconFetched(const Request& request,
++                            const favicon_base::FaviconRawBitmapResult& result);
++  void FinishRequest(const Request& request, const gfx::Image& image);
+ 
+   // Invokes all the pending requests that match |request| with |image|.
+   void InvokeRequestCallbackWithFavicon(const Request& request,
+--- a/chrome/browser/ui/tabs/helium_pins_util.cc
++++ b/chrome/browser/ui/tabs/helium_pins_util.cc
+@@ -9,7 +9,9 @@
+ #include <set>
+ #include <utility>
+ 
++#include "base/auto_reset.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/location.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/task/sequenced_task_runner.h"
+@@ -25,6 +27,11 @@
+ #include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_tabstrip.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
++#include "chrome/browser/ui/browser_window/public/global_browser_collection.h"
++#include "components/constrained_window/constrained_window_views.h"
++#include "ui/base/interaction/element_identifier.h"
++#include "ui/base/models/dialog_model.h"
++#include "ui/base/mojom/dialog_button.mojom.h"
+ #include "chrome/browser/ui/tabs/helium_pins_service.h"
+ #include "chrome/browser/ui/tabs/helium_pins_tab_controller.h"
+ #include "chrome/browser/ui/tabs/pinned_tab_service_factory.h"
+@@ -126,6 +133,31 @@ tabs::TabInterface* FindReplacementTab(
+   return best;
+ }
+ 
++// Hydrogen: the most recently used pin that isn't among closing, loaded or
++// not: an Essential or a pinned tab.
++tabs::TabInterface* LastUsedPin(TabStripModel* model,
++                                const std::set<tabs::TabInterface*>& closing) {
++  tabs::TabInterface* best = nullptr;
++  for (int index = 0; index < model->IndexOfFirstNonPinnedTab(); ++index) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(index);
++    if (!closing.contains(tab) &&
++        (!best || tab->GetContents()->GetLastActiveTimeTicks() >
++                      best->GetContents()->GetLastActiveTimeTicks())) {
++      best = tab;
++    }
++  }
++  return best;
++}
++
++// Hydrogen: whether closing the last ordinary tab shows a pin instead.
++bool LastTabGoesToPin(BrowserWindowInterface* browser) {
++  return browser->GetProfile()->GetOriginalProfile()->GetPrefs()->GetBoolean(
++      hydrogen::kLastTabToPinPref);
++}
++
++// Hydrogen: set while tabs the user confirmed closing close.
++bool g_closing_confirmed = false;
++
+ // Returns whether a pin that isn't among closing is loaded, e.g. one that can't
+ // take the place of the closing tabs because its split partner is hibernated.
+ bool HasLoadedPin(TabStripModel* model,
+@@ -257,6 +289,11 @@ bool ActivateReplacementTab(BrowserWindo
+   } else if (keep_window || HasLoadedPin(model, closing) ||
+              KeepsWindowsWithoutTabs()) {
+     chrome::AddTabAt(browser, GURL(), /*index=*/-1, /*foreground=*/true);
++  } else if (tabs::TabInterface* pin = LastUsedPin(model, closing);
++             pin && LastTabGoesToPin(browser)) {
++    // Hydrogen: the window stays, on its last used Essential or pinned tab,
++    // which loads if it was hibernated.
++    model->ActivateTabAt(model->GetIndexOfTab(pin));
+   } else {
+     base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
+         FROM_HERE, base::BindOnce(&MaybeCloseWindow, browser->GetWeakPtr()));
+@@ -398,6 +435,114 @@ bool LoadNewWindowInPin(content::RenderF
+   return true;
+ }
+ 
++bool ClosingTabsClosesBrowser(BrowserWindowInterface* browser,
++                              const std::vector<tabs::TabHandle>& tab_handles) {
++  TabStripModel* const model = browser->GetTabStripModel();
++  std::set<tabs::TabInterface*> closing;
++  for (tabs::TabHandle handle : tab_handles) {
++    if (tabs::TabInterface* const tab = handle.Get()) {
++      closing.insert(tab);
++    }
++  }
++  if (closing.empty() || KeepsWindowsWithoutTabs()) {
++    return false;
++  }
++
++  // Persistent pins only hibernate; any other tab that stays keeps the window.
++  bool pins_stay = false;
++  for (int index = 0; index < model->count(); ++index) {
++    tabs::TabInterface* const tab = model->GetTabAtIndex(index);
++    if (IsPersistentPin(tab)) {
++      pins_stay = true;
++      continue;
++    }
++    if (!closing.contains(tab)) {
++      return false;
++    }
++  }
++  // A loaded pin, or with the setting any pin, takes the closing tabs' place.
++  if (pins_stay &&
++      (HasLoadedPin(model, closing) || LastTabGoesToPin(browser))) {
++    return false;
++  }
++
++  // Closing a window closes the browser only if it's the last one.
++  size_t windows = 0;
++  GlobalBrowserCollection::GetInstance()->ForEach(
++      [&windows](BrowserWindowInterface* other) {
++        windows += other->GetType() != BrowserWindowInterface::TYPE_DEVTOOLS;
++        return true;
++      });
++  return windows <= 1;
++}
++
++bool ConfirmClosingBrowser(BrowserWindowInterface* browser,
++                           const std::vector<tabs::TabHandle>& tab_handles) {
++  PrefService* const prefs =
++      browser->GetProfile()->GetOriginalProfile()->GetPrefs();
++  if (g_closing_confirmed || !prefs->GetBoolean(hydrogen::kWarnLastTabPref) ||
++      !ClosingTabsClosesBrowser(browser, tab_handles)) {
++    return false;
++  }
++
++  DEFINE_LOCAL_ELEMENT_IDENTIFIER_VALUE(kDontAskId);
++  // Closes the tabs once confirmed, and remembers "Don't ask again".
++  class Delegate : public ui::DialogModelDelegate {
++   public:
++    Delegate(BrowserWindowInterface* browser,
++             std::vector<tabs::TabHandle> tab_handles,
++             ui::ElementIdentifier dont_ask)
++        : browser_(browser->GetWeakPtr()),
++          tab_handles_(std::move(tab_handles)),
++          dont_ask_(dont_ask) {}
++
++    void OnClose() {
++      if (dialog_model()->GetCheckboxByUniqueId(dont_ask_)->is_checked() &&
++          browser_) {
++        browser_->GetProfile()->GetOriginalProfile()->GetPrefs()->SetBoolean(
++            hydrogen::kWarnLastTabPref, false);
++      }
++      if (!browser_) {
++        return;
++      }
++      TabStripModel* const model = browser_->GetTabStripModel();
++      base::AutoReset<bool> confirmed(&g_closing_confirmed, true);
++      for (tabs::TabHandle handle : tab_handles_) {
++        tabs::TabInterface* const tab = handle.Get();
++        const int index =
++            tab ? model->GetIndexOfTab(tab) : TabStripModel::kNoTab;
++        if (index != TabStripModel::kNoTab) {
++          model->CloseWebContentsAt(index, TabCloseTypes::CLOSE_USER_GESTURE);
++        }
++      }
++    }
++
++   private:
++    base::WeakPtr<BrowserWindowInterface> browser_;
++    std::vector<tabs::TabHandle> tab_handles_;
++    ui::ElementIdentifier dont_ask_;
++  };
++
++  auto delegate =
++      std::make_unique<Delegate>(browser, tab_handles, kDontAskId);
++  Delegate* const raw = delegate.get();
++  // Cancel is the default, so that a second Ctrl+W doesn't close everything.
++  constrained_window::ShowBrowserModal(
++      ui::DialogModel::Builder(std::move(delegate))
++          .SetTitle(u"Close Hydrogen?")
++          .AddParagraph(ui::DialogModelLabel(
++              u"This is the last tab, so Hydrogen closes with it. Settings "
++              u"› Hydrogen › Tabs can show an Essential instead."))
++          .AddCheckbox(kDontAskId, ui::DialogModelLabel(u"Don’t ask again"))
++          .AddOkButton(base::BindOnce(&Delegate::OnClose, base::Unretained(raw)),
++                       ui::DialogModel::Button::Params().SetLabel(u"Close"))
++          .AddCancelButton(base::DoNothing())
++          .OverrideDefaultButton(ui::mojom::DialogButton::kCancel)
++          .Build(),
++      browser->GetWindow()->GetNativeWindow());
++  return true;
++}
++
+ std::vector<tabs::TabHandle> HandleUserClosingTabs(
+     BrowserWindowInterface* browser,
+     std::vector<tabs::TabHandle> tab_handles) {
+--- a/chrome/browser/ui/tabs/helium_pins_util.h
++++ b/chrome/browser/ui/tabs/helium_pins_util.h
+@@ -87,6 +87,18 @@ std::vector<tabs::TabHandle> HandleUserC
+     BrowserWindowInterface* browser,
+     std::vector<tabs::TabHandle> tab_handles);
+ 
++// Hydrogen: whether closing tab_handles in browser would close the browser:
++// every other tab is a pin that hibernates instead and none takes their place,
++// and no other window is open.
++bool ClosingTabsClosesBrowser(BrowserWindowInterface* browser,
++                              const std::vector<tabs::TabHandle>& tab_handles);
++
++// Hydrogen: if closing tab_handles would close the browser and the user wants
++// to be asked (kWarnLastTabPref), asks, closes them if the user agrees, and
++// returns true; otherwise returns false and the caller closes them.
++bool ConfirmClosingBrowser(BrowserWindowInterface* browser,
++                           const std::vector<tabs::TabHandle>& tab_handles);
++
+ // Hibernates the persistent pin tab once it's no longer visible, after the
+ // page's beforeunload handlers ran. Once hibernated, it returns to its pinned
+ // URL when activated again.
+--- a/chrome/browser/ui/toolbar/app_menu_model.cc
++++ b/chrome/browser/ui/toolbar/app_menu_model.cc
+@@ -1966,6 +1966,8 @@ void AppMenuModel::Build() {
+     SetElementIdentifierAt(
+         GetIndexOfCommandId(IDC_NEW_INCOGNITO_WINDOW).value(),
+         kIncognitoMenuItem);
++    // Hydrogen: see technical.h.
++    AddItem(IDC_HYDROGEN_NEW_TECHNICAL_WINDOW, u"New Technical window");
+ 
+     bool isolated_mode_enabled =
+         enterprise_isolated_mode::IsolatedModeReplacesIncognito(
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -280,6 +280,12 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+   (*s_allowlist)[::hydrogen::kHomeLogosMonoPref] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kHomeClockPref] = settings_api::PrefType::kNumber;
++  (*s_allowlist)[::hydrogen::kHomeAssistantsHiddenPref] =
++      settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kWarnLastTabPref] =
++      settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::hydrogen::kLastTabToPinPref] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kHomeSuggestedShortcutsPref] =
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kHomeCardsPref] = settings_api::PrefType::kNumber;
+--- a/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.html.ts
++++ b/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.html.ts
+@@ -176,6 +176,25 @@ export function getHtml(this: SettingsHy
+         label="Assistant logos in black and white"
+         sub-label="Under the search box and in the setup. Off shows their colours.">
+     </settings-toggle-button>
++    <div class="cr-row">
++      <div class="flex cr-padded-text">
++        <div id="hydrogenHomeAssistantsLabel">Assistants under the search box</div>
++        <div class="secondary">
++          Leave out the ones you don't use or can't sign in to. They still
++          answer in the command bar.
++        </div>
++      </div>
++    </div>
++    <div id="hydrogenHomeAssistants" class="list-frame" role="group"
++        aria-labelledby="hydrogenHomeAssistantsLabel">
++      ${this.hydrogenAiDefaultOptions_.map(option => html`
++        <cr-checkbox class="list-item" data-keyword="${option.value}"
++            ?checked="${!this.hydrogenAssistantHidden_(String(option.value))}"
++            @change="${this.onHydrogenAssistantShownChange_}">
++          ${option.name}
++        </cr-checkbox>
++      `)}
++    </div>
+     <settings-toggle-button pref-key="hydrogen.home.weather" label="Weather"
+         sub-label="From Open-Meteo, which is sent the place below">
+     </settings-toggle-button>
+@@ -374,8 +393,18 @@ export function getHtml(this: SettingsHy
+           .menuOptions="${this.autoCloseOptions_}">
+       </settings-dropdown-menu>
+     </div>
++    <settings-toggle-button id="hydrogenLastTabToPin"
++        pref-key="hydrogen.tabs.last_tab_to_pin"
++        label="Closing the last tab shows an Essential"
++        sub-label="Or a pinned tab, the one you used last, instead of closing the window. Close the window with its own button.">
++    </settings-toggle-button>
++    <settings-toggle-button id="hydrogenWarnLastTab"
++        pref-key="hydrogen.tabs.warn_last_tab"
++        label="Ask before the last tab closes Hydrogen"
++        sub-label="When closing a tab would close the last window">
++    </settings-toggle-button>
+     <hydrogen-explainer class="hr" kind="spaces" heading="Workspaces"
+-        text="Separate sets of tabs, each with its own Essentials. Switch with the dots beside New tab; right-click a dot to rename it. Your sign-ins are the same in all of them.">
++        text="Separate sets of tabs, each with its own Essentials. Switch with the row at the bottom of the sidebar, or Alt+1 to Alt+9; right-click one to rename it. Your sign-ins are the same in all of them.">
+     </hydrogen-explainer>
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">
+--- a/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.ts
++++ b/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.ts
+@@ -10,6 +10,7 @@
+  * of its own, 'settings-hydrogen-sync-page'.
+  */
+ import 'chrome://resources/cr_elements/cr_button/cr_button.js';
++import 'chrome://resources/cr_elements/cr_checkbox/cr_checkbox.js';
+ import 'chrome://resources/cr_elements/cr_icon_button/cr_icon_button.js';
+ import 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
+ import 'chrome://resources/cr_elements/icons.html.js';
+@@ -140,6 +141,7 @@ export class SettingsHydrogenPageElement
+       hydrogenIntervalOptions_: {type: Array},
+       hydrogenHomeShortcutsPref_: {type: Object},
+       hydrogenHomeLayoutPref_: {type: Object},
++      hydrogenAssistantsHiddenPref_: {type: Object},
+       hydrogenHomeImagePref_: {type: Object},
+       hydrogenHomeUrlsPref_: {type: Object},
+       hydrogenHomeFolderPref_: {type: Object},
+@@ -213,6 +215,8 @@ export class SettingsHydrogenPageElement
+       undefined = undefined;
+   protected accessor hydrogenHomeLayoutPref_: PrefObject<string>|undefined =
+       undefined;
++  protected accessor hydrogenAssistantsHiddenPref_: PrefObject<string>|
++      undefined = undefined;
+   protected accessor hydrogenHomeImagePref_: PrefObject<string>|undefined =
+       undefined;
+   protected accessor hydrogenHomeUrlsPref_: PrefObject<string>|undefined =
+@@ -293,6 +297,7 @@ export class SettingsHydrogenPageElement
+       'hydrogen.home.summaries': 'hydrogenHomeSummariesPref_',
+       'hydrogen.home.shortcuts': 'hydrogenHomeShortcutsPref_',
+       'hydrogen.home.layout': 'hydrogenHomeLayoutPref_',
++      'hydrogen.home.assistants_hidden': 'hydrogenAssistantsHiddenPref_',
+       'hydrogen.home.background_image': 'hydrogenHomeImagePref_',
+       'hydrogen.home.background_urls': 'hydrogenHomeUrlsPref_',
+       'hydrogen.home.background_folder': 'hydrogenHomeFolderPref_',
+@@ -332,6 +337,29 @@ export class SettingsHydrogenPageElement
+     }
+   }
+ 
++  // The keywords the home screen leaves out.
++  private hydrogenAssistantsHidden_(): string[] {
++    return (this.hydrogenAssistantsHiddenPref_?.value ?? '')
++        .split(',')
++        .filter(Boolean);
++  }
++
++  protected hydrogenAssistantHidden_(keyword: string): boolean {
++    return this.hydrogenAssistantsHidden_().includes(keyword);
++  }
++
++  protected onHydrogenAssistantShownChange_(e: Event) {
++    const box = e.currentTarget as HTMLElement & {checked: boolean};
++    const keyword = box.dataset['keyword']!;
++    const hidden =
++        this.hydrogenAssistantsHidden_().filter(other => other !== keyword);
++    if (!box.checked) {
++      hidden.push(keyword);
++    }
++    PrefService.getInstance().setPrefValue(
++        'hydrogen.home.assistants_hidden', hidden.join(','));
++  }
++
+   protected hydrogenColor_(index: number): string {
+     return this.hydrogenColorsPref_?.value.split(',')[index] || '#000000';
+   }
+--- a/chrome/browser/ui/views/profiles/avatar_toolbar_button_state_manager.cc
++++ b/chrome/browser/ui/views/profiles/avatar_toolbar_button_state_manager.cc
+@@ -25,6 +25,8 @@
+ #include "base/timer/timer.h"
+ #include "chrome/app/vector_icons/vector_icons.h"
+ #include "chrome/browser/browser_process.h"
++#include "chrome/browser/hydrogen/technical.h"
++#include "ui/gfx/vector_icon_types.h"
+ #include "chrome/browser/enterprise/browser_management/management_service_factory.h"
+ #include "chrome/browser/enterprise/util/managed_browser_utils.h"
+ #include "chrome/browser/profiles/batch_upload/batch_upload_service_factory.h"
+@@ -352,6 +354,70 @@ class IncognitoStateProvider : public Pr
+   }
+ };
+ 
++// Hydrogen: a wrench, Material's "build" icon.
++namespace hydrogen_wrench {
++using namespace gfx;
++constexpr PathElement kPath[] = {
++    CANVAS_DIMENSIONS, 24,
++    MOVE_TO, 22.7f, 19,
++    R_LINE_TO, -9.1f, -9.1f,
++    R_CUBIC_TO, 0.9f, -2.3f, 0.4f, -5, -1.5f, -6.9f,
++    R_CUBIC_TO, -2, -2, -5, -2.4f, -7.4f, -1.3f,
++    LINE_TO, 9, 6,
++    LINE_TO, 6, 9,
++    LINE_TO, 1.6f, 4.7f,
++    CUBIC_TO, 0.4f, 7.1f, 0.9f, 10.1f, 2.9f, 12.1f,
++    R_CUBIC_TO, 1.9f, 1.9f, 4.6f, 2.4f, 6.9f, 1.5f,
++    R_LINE_TO, 9.1f, 9.1f,
++    R_CUBIC_TO, 0.4f, 0.4f, 1, 0.4f, 1.4f, 0,
++    R_LINE_TO, 2.3f, -2.3f,
++    R_CUBIC_TO, 0.5f, -0.4f, 0.5f, -1.1f, 0.1f, -1.4f,
++    CLOSE};
++constexpr VectorIconRep kReps[] = {{kPath}};
++constexpr VectorIcon kIcon(kReps, 1, "hydrogen_wrench");
++}  // namespace hydrogen_wrench
++
++// Hydrogen: a Technical Browsing window (technical.h) says "Technical" with a
++// wrench, in red; it has no menu.
++class TechnicalStateProvider : public PrivateBaseStateProvider {
++ public:
++  explicit TechnicalStateProvider(Profile* profile,
++                                  StateObserver* state_observer)
++      : PrivateBaseStateProvider(profile, state_observer) {}
++
++  ~TechnicalStateProvider() override = default;
++
++  std::u16string GetText() const override { return u"Technical"; }
++
++  std::optional<SkColor> GetHighlightColor(
++      const ui::ColorProvider& color_provider) const override {
++    return SkColorSetRGB(0xDC, 0x26, 0x26);
++  }
++
++  std::optional<SkColor> GetHighlightTextColor(
++      const ui::ColorProvider& color_provider) const override {
++    return SK_ColorWHITE;
++  }
++
++  std::pair<ui::ImageModel, AvatarIconType> GetAvatarIcon(
++      int icon_size,
++      SkColor icon_color,
++      const ui::ColorProvider& /*color_provider*/) const override {
++    return {ui::ImageModel::FromVectorIcon(hydrogen_wrench::kIcon,
++                                           SK_ColorWHITE, icon_size),
++            AvatarIconType::kNonPlaceholder};
++  }
++
++  std::u16string GetAvatarTooltipText() const override {
++    return u"Technical Browsing: this window has its own sign-ins, forgotten "
++           u"when it closes. History is kept; passwords aren't saved.";
++  }
++
++  std::optional<ButtonAction> GetButtonActionOverride() override {
++    return ButtonAction(base::DoNothing());
++  }
++};
++
+ class EnterpriseIsolatedStateProvider : public PrivateBaseStateProvider {
+  public:
+   explicit EnterpriseIsolatedStateProvider(Profile* profile,
+@@ -2500,6 +2566,11 @@ void AvatarToolbarButtonStateManager::Cr
+     states_[ButtonState::kIncognitoProfile] =
+         std::make_unique<IncognitoStateProvider>(profile,
+                                                  /*state_observer=*/this);
++  } else if (hydrogen::IsTechnicalProfile(profile)) {
++    // Hydrogen: in Incognito's place, always active.
++    states_[ButtonState::kIncognitoProfile] =
++        std::make_unique<TechnicalStateProvider>(profile,
++                                                 /*state_observer=*/this);
+   }
+ 
+   // This state is always active.
+--- a/chrome/browser/ui/views/toolbar/avatar_toolbar_button_interface.cc
++++ b/chrome/browser/ui/views/toolbar/avatar_toolbar_button_interface.cc
+@@ -5,6 +5,7 @@
+ #include "chrome/browser/ui/views/toolbar/avatar_toolbar_button_interface.h"
+ 
+ #include "base/time/time.h"
++#include "chrome/browser/hydrogen/technical.h"
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/interaction/browser_elements.h"
+@@ -23,10 +24,11 @@ bool AvatarToolbarButtonInterface::CanSh
+          (profile->IsOffTheRecord() &&
+           profile->GetOTRProfileID().IsCaptivePortal());
+ #else
+-  // DevTools profiles are OffTheRecord, so hide it there.
++  // DevTools profiles are OffTheRecord, so hide it there. Hydrogen: Technical
++  // Browsing windows show "Technical".
+   return profile->IsIncognitoProfile() || profile->IsGuestSession() ||
+          profile->IsEnterpriseIsolatedModeProfile() ||
+-         profile->IsRegularProfile();
++         profile->IsRegularProfile() || hydrogen::IsTechnicalProfile(profile);
+ #endif
+ }
+ 
+--- a/chrome/browser/ui/webui/ntp/ntp_resource_cache.cc
++++ b/chrome/browser/ui/webui/ntp/ntp_resource_cache.cc
+@@ -186,8 +186,17 @@ base::RefCountedMemory* NTPResourceCache
+ 
+     case NON_PRIMARY_OTR:
+       if (!new_tab_non_primary_otr_html_) {
++        // Hydrogen: Technical windows (see hydrogen/technical.h) are the
++        // non-primary off-the-record profiles that open new tabs; an empty
++        // page there would be plain white even in dark mode.
+         new_tab_non_primary_otr_html_ =
+-            base::MakeRefCounted<base::RefCountedString>(std::string());
++            base::MakeRefCounted<base::RefCountedString>(std::string(
++                "<!doctype html><meta name=color-scheme content='light dark'>"
++                "<style>body{font:14px system-ui;display:grid;place-items:"
++                "center;height:90vh;margin:0;opacity:.6;text-align:center}"
++                "</style><p>Technical window<br>Sign-ins, cookies and cache "
++                "here are this window's own, and forgotten when it closes."
++                "</p>"));
+       }
+       return new_tab_non_primary_otr_html_.get();
+ 
+--- a/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
++++ b/chrome/browser/ui/views/tabs/common/vertical_tab_style_views.cc
+@@ -75,6 +75,44 @@ std::optional<SkColor> FaviconTint(const
+   return color;
+ }
+ 
++// Hydrogen: the three leading colours of a tile's favicon, for the ring
++// around the showing Essential; nullopt for a grey icon or a row.
++std::optional<hydrogen::Palette3> TileRingColors(const views::View* view) {
++  const TabView* const tab = views::AsViewClass<TabView>(view);
++  if (!tab || !tab->IsTile() || !tab->data().favicon.IsImage()) {
++    return std::nullopt;
++  }
++  const gfx::ImageSkia image = tab->data().favicon.GetImage().AsImageSkia();
++  const SkBitmap* const bitmap = image.bitmap();
++  if (!bitmap || bitmap->drawsNothing()) {
++    return std::nullopt;
++  }
++  static base::NoDestructor<
++      base::LRUCache<uint32_t, std::optional<hydrogen::Palette3>>>
++      cache(32);
++  const uint32_t id = bitmap->getGenerationID();
++  if (auto it = cache->Get(id); it != cache->end()) {
++    return it->second;
++  }
++  const int step = std::max(1, std::max(bitmap->width(), bitmap->height()) / 32);
++  std::vector<hydrogen::Argb> pixels;
++  for (int y = 0; y < bitmap->height(); y += step) {
++    for (int x = 0; x < bitmap->width(); x += step) {
++      pixels.push_back(bitmap->getColor(x, y));
++    }
++  }
++  std::optional<hydrogen::Palette3> colors = hydrogen::ThreeColors(pixels);
++  // A one-colour icon runs from a lighter to a deeper shade of its colour.
++  if (colors && (*colors)[1] == (*colors)[0]) {
++    (*colors)[1] = hydrogen::MixOklab((*colors)[0], SK_ColorWHITE, 0.45f);
++  }
++  if (colors && (*colors)[2] == (*colors)[0]) {
++    (*colors)[2] = hydrogen::MixOklab((*colors)[0], SK_ColorBLACK, 0.3f);
++  }
++  cache->Put(id, colors);
++  return colors;
++}
++
+ // How strongly site colours tint, from 0 to 1.
+ float TintAmount(const TabStyleViewDelegate& delegate) {
+   BrowserWindowInterface* const browser = delegate.GetBrowserWindowInterface();
+@@ -286,6 +324,27 @@ void VerticalTabStyleViews::PaintTabBack
+     canvas->DrawPath(fill_path, outline);
+   }
+ 
++  // Hydrogen: the showing Essential wears a ring that runs through its
++  // favicon's colours, whatever the tint amount.
++  if (showing && hydrogen_wash) {
++    if (const auto ring = TileRingColors(delegate_->GetView())) {
++      const gfx::RectF area(gfx::ScaleToEnclosingRect(
++          delegate_->GetView()->GetLocalBounds(), scale));
++      const SkColor4f stops[] = {
++          SkColor4f::FromColor((*ring)[0]), SkColor4f::FromColor((*ring)[1]),
++          SkColor4f::FromColor((*ring)[2]), SkColor4f::FromColor((*ring)[0])};
++      cc::PaintFlags flags;
++      flags.setAntiAlias(true);
++      flags.setStyle(cc::PaintFlags::kStroke_Style);
++      // Clipped to the tile, so half of it shows.
++      flags.setStrokeWidth(4 * scale);
++      flags.setShader(cc::PaintShader::MakeSweepGradient(
++          area.CenterPoint().x(), area.CenterPoint().y(), stops, nullptr, 4,
++          SkTileMode::kClamp, 0, 360));
++      canvas->DrawPath(fill_path, flags);
++    }
++  }
++
+   if (fill_id.has_value() &&
+       (!helium::ShouldUseNativeFrameMaterials(
+           delegate_->GetBrowserWindowInterface()) ||
