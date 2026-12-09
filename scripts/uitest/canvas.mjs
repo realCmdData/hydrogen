@@ -42,6 +42,9 @@ const width = await page.evaluate(`${app}.querySelector('#rhsContent').clientWid
 const cards = await page.evaluate(`[...${app}.querySelectorAll('.hydrogen-summary')].map(a => {
   const r = a.getBoundingClientRect(); return r.x + r.width / 2; })`);
 check('the cards are centred', cards.length && cards.every((x) => Math.abs(x - width / 2) < 2), { cards, width });
+const cited = await page.evaluate(`${app}.querySelector('[data-assistant="claude"] p')?.innerText || ''`);
+check('a citation chip left in an answer is not shown',
+      !cited.includes('bytebrief') && !cited.includes('') && cited.endsWith('record number of flaws.'), cited);
 
 await tap('#hydrogenArrange');
 await sleep(400);

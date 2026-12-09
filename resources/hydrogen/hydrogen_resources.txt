@@ -46,3 +46,9 @@ fonts/figtree-latin.woff2 chrome/browser/resources/new_tab_page/figtree-latin.wo
 fonts/figtree-latin-ext.woff2 chrome/browser/resources/new_tab_page/figtree-latin-ext.woff2
 fonts/sora-latin.woff2 chrome/browser/resources/new_tab_page/sora-latin.woff2
 fonts/sora-latin-ext.woff2 chrome/browser/resources/new_tab_page/sora-latin-ext.woff2
+# Sora for titles on every WebUI page (chrome://resources/roboto/, see
+# ui/webui/resources/css/text_defaults_md.css) and on the setup pages.
+fonts/sora-latin.woff2 ui/webui/resources/roboto/sora-latin.woff2
+fonts/sora-latin-ext.woff2 ui/webui/resources/roboto/sora-latin-ext.woff2
+fonts/sora-latin.woff2 components/helium_onboarding/public/sora-latin.woff2
+fonts/sora-latin-ext.woff2 components/helium_onboarding/public/sora-latin-ext.woff2

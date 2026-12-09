@@ -20,7 +20,9 @@ home = {
         f'08:00 claude, {question}': {
             'time': answered, 'url': 'https://claude.ai/chat/abc',
             'text': "Today's tech news: chip makers report record orders, a browser ships "
-                    'a new tab redesign, and EU regulators open a review of cloud contracts.'},
+                    'a new tab redesign, and EU regulators open a review of cloud contracts.\n'
+                    # A citation chip as answers read before bento.patch kept it.
+                    'bytebrief\n\nPatch Tuesday fixed a record number of flaws.'},
     },
 }
 if len(sys.argv) > 2:

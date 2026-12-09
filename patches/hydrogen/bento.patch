@@ -1,0 +1,2007 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -164,6 +164,28 @@ source_set("ai_services") {
+   ]
+ }
+ 
++source_set("tasks") {
++  sources = [
++    "tasks.cc",
++    "tasks.h",
++  ]
++  public_deps = [ "//base" ]
++  deps = [
++    ":prefs",
++    "//chrome/browser/profiles:profile",
++    "//chrome/browser/ui/navigator",
++    "//components/prefs",
++    "//content/public/browser",
++    "//crypto",
++    "//net",
++    "//services/network/public/cpp",
++    "//services/network/public/mojom",
++    "//ui/base",
++    "//ui/gfx/geometry",
++    "//url",
++  ]
++}
++
+ source_set("command_bar") {
+   sources = [
+     "ai_prompt.h",
+--- a/chrome/browser/hydrogen/ai_services.cc
++++ b/chrome/browser/hydrogen/ai_services.cc
+@@ -234,16 +234,31 @@ constexpr char kClickSendScript[] = R"JS
+   return false;
+ })())JS";
+ 
+-// The text of the last answer on the page. shortcut: the selectors follow the
+-// assistants' pages as of 2026-11 and break when those change; update them
+-// here.
++// The text of the last answer on the page, without its source chips: web
++// search citations are links or buttons drawn as pills (not inline), whose
++// text is the site's name beside an icon. They are hidden for the moment of
++// reading, and icon-font and object characters are dropped. shortcut: the
++// selectors follow the assistants' pages as of 2026-11 and break when those
++// change; update them here.
+ constexpr char kAnswerScript[] = R"JS((() => {
+   const selectors = ['[data-message-author-role="assistant"]',
+       '.font-claude-response', '.font-claude-message', 'model-response',
+       'message-content', '[id^="markdown-content"]', '.prose'];
+   for (const selector of selectors) {
+     const all = document.querySelectorAll(selector);
+-    if (all.length) return all[all.length - 1].innerText.trim();
++    if (!all.length) continue;
++    const answer = all[all.length - 1];
++    const chips = [...answer.querySelectorAll(
++        'a, button, [role="button"], source-inline-chip, sources-carousel, ' +
++        '[class*="citation" i], [data-testid*="citation" i]')]
++        .filter((chip) => chip.matches('a') ?
++            getComputedStyle(chip).display !== 'inline' : true);
++    const before = chips.map((chip) => chip.style.display);
++    chips.forEach((chip) => chip.style.display = 'none');
++    const text = answer.innerText;
++    chips.forEach((chip, i) => chip.style.display = before[i]);
++    return text.replace(/[\uE000-\uF8FF\uFFFC\uFFFD]/g, '')
++        .replace(/[ \t]+$/gm, '').replace(/\n{3,}/g, '\n\n').trim();
+   }
+   return '';
+ })())JS";
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -42,6 +42,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterBooleanPref(kHomeShortcutsPref, true);
+   registry->RegisterBooleanPref(kHomeWeatherPref, false);
+   registry->RegisterStringPref(kHomeWeatherPlacePref, std::string());
++  registry->RegisterBooleanPref(kHomeWeatherColourPref, false);
+   registry->RegisterIntegerPref(kHomeBackgroundPref,
+                                 std::to_underlying(HomeBackground::kWash));
+   registry->RegisterStringPref(kHomeBackgroundImagePref, std::string());
+@@ -55,6 +56,8 @@ void RegisterProfilePrefs(user_prefs::Pr
+                                 std::to_underlying(HomeClock::kAuto));
+   registry->RegisterBooleanPref(kHomeSuggestedShortcutsPref, false);
+   registry->RegisterStringPref(kHomeLayoutPref, std::string());
++  registry->RegisterStringPref(kHomeTasksPref, std::string());
++  registry->RegisterStringPref(kHomeTasksSecretPref, std::string());
+   registry->RegisterIntegerPref(kHomeCardsPref,
+                                 std::to_underlying(HomeCards::kStacked));
+   registry->RegisterStringPref(kHomeBackgroundUrlsPref, std::string());
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -89,6 +89,9 @@ inline constexpr char kHomeMessagePref[]
+ inline constexpr char kHomeShortcutsPref[] = "hydrogen.home.shortcuts";
+ inline constexpr char kHomeWeatherPref[] = "hydrogen.home.weather";
+ inline constexpr char kHomeWeatherPlacePref[] = "hydrogen.home.weather_place";
++// Weather icons in colour instead of the text colour.
++inline constexpr char kHomeWeatherColourPref[] =
++    "hydrogen.home.weather_colour";
+ // Its background (a HomeBackground), and the pictures as data: URLs, one per
+ // line (data: URLs have no line breaks).
+ inline constexpr char kHomeBackgroundPref[] = "hydrogen.home.background";
+@@ -120,6 +123,12 @@ inline constexpr char kHomeSuggestedShor
+ // with x the middle and y the top, as fractions of the page. Empty: the
+ // standard column.
+ inline constexpr char kHomeLayoutPref[] = "hydrogen.home.layout";
++// The New Tab page's task list (tasks.h): the service, and its token (Todoist,
++// Notion), refresh token (Google, Microsoft) or note path (Obsidian).
++// shortcut: the token is stored as other prefs are, not encrypted; move it to
++// OSCrypt if tokens with wider scopes are kept here.
++inline constexpr char kHomeTasksPref[] = "hydrogen.home.tasks";
++inline constexpr char kHomeTasksSecretPref[] = "hydrogen.home.tasks_secret";
+ // How the daily answer cards are laid out.
+ inline constexpr char kHomeCardsPref[] = "hydrogen.home.cards";
+ enum class HomeCards { kStacked = 0, kSideBySide = 1 };
+--- /dev/null
++++ b/chrome/browser/hydrogen/tasks.cc
+@@ -0,0 +1,570 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#include "chrome/browser/hydrogen/tasks.h"
++
++#include <memory>
++#include <optional>
++#include <string_view>
++#include <utility>
++#include <vector>
++
++#include "base/base64url.h"
++#include "base/files/file_path.h"
++#include "base/files/file_util.h"
++#include "base/files/important_file_writer.h"
++#include "base/functional/bind.h"
++#include "base/functional/callback.h"
++#include "base/json/json_reader.h"
++#include "base/memory/weak_ptr.h"
++#include "base/strings/escape.h"
++#include "base/strings/string_util.h"
++#include "base/supports_user_data.h"
++#include "base/task/sequenced_task_runner.h"
++#include "base/task/thread_pool.h"
++#include "base/time/time.h"
++#include "base/values.h"
++#include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/profiles/profile.h"
++#include "chrome/browser/ui/navigator/browser_navigator.h"
++#include "chrome/browser/ui/navigator/browser_navigator_params.h"
++#include "components/prefs/pref_service.h"
++#include "content/public/browser/navigation_handle.h"
++#include "content/public/browser/storage_partition.h"
++#include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_observer.h"
++#include "content/public/browser/web_contents_user_data.h"
++#include "crypto/random.h"
++#include "crypto/sha2.h"
++#include "net/base/url_util.h"
++#include "net/http/http_response_headers.h"
++#include "net/traffic_annotation/network_traffic_annotation.h"
++#include "services/network/public/cpp/resource_request.h"
++#include "services/network/public/cpp/simple_url_loader.h"
++#include "services/network/public/mojom/url_response_head.mojom.h"
++#include "ui/base/page_transition_types.h"
++#include "ui/base/window_open_disposition.h"
++#include "ui/gfx/geometry/rect.h"
++#include "url/gurl.h"
++
++namespace hydrogen {
++namespace {
++
++// OAuth clients for the sign-in services. shortcut: empty until registered,
++// and those services say they aren't set up in this build until then.
++// Google: a Google Cloud "Desktop app" client with the Tasks API on; its
++// secret isn't secret for desktop clients (Google's installed-app flow).
++// Microsoft: an Entra app, "Mobile and desktop" platform, redirect
++// http://localhost, personal and work accounts.
++constexpr char kGoogleClientId[] = "";
++constexpr char kGoogleClientSecret[] = "";
++constexpr char kMicrosoftClientId[] = "";
++
++// The sign-in pages send the code here; nothing listens, the pop-up is closed
++// as it starts to load.
++constexpr char kGoogleRedirect[] = "http://127.0.0.1:8/hydrogen-tasks";
++constexpr char kMicrosoftRedirect[] = "http://localhost/hydrogen-tasks";
++
++// Responses larger than this are refused.
++constexpr size_t kMaxBody = 4 * 1024 * 1024;
++
++constexpr net::NetworkTrafficAnnotationTag kTasksAnnotation =
++    net::DefineNetworkTrafficAnnotation("hydrogen_tasks", R"(
++      semantics {
++        sender: "Hydrogen task list"
++        description:
++          "Reads and updates the task list the user connected to the New Tab "
++          "page: Todoist, Notion, Google Tasks or Microsoft To Do."
++        trigger:
++          "The New Tab page shows, refreshes every few minutes while open, or "
++          "the user ticks or adds a task, or connects a service."
++        data: "The service's token and the tasks of the chosen list."
++        destination: OTHER
++        destination_other: "The task service the user connected."
++      }
++      policy {
++        cookies_allowed: NO
++        setting: "New Tab page, Tasks tile: Disconnect."
++        policy_exception_justification: "Not implemented."
++      })");
++
++const char* ApiBase(std::string_view provider) {
++  if (provider == "todoist") {
++    return "https://api.todoist.com/rest/v2/";
++  }
++  if (provider == "notion") {
++    return "https://api.notion.com/v1/";
++  }
++  if (provider == "google") {
++    return "https://tasks.googleapis.com/tasks/v1/";
++  }
++  if (provider == "microsoft") {
++    return "https://graph.microsoft.com/v1.0/me/todo/";
++  }
++  return nullptr;
++}
++
++bool SignsIn(std::string_view provider) {
++  return provider == "google" || provider == "microsoft";
++}
++
++using Done = base::OnceCallback<void(int status, const std::string& body)>;
++
++void Send(Profile& profile,
++          const std::string& method,
++          const GURL& url,
++          const std::string& content_type,
++          const std::string& body,
++          const std::vector<std::pair<std::string, std::string>>& headers,
++          Done done) {
++  auto request = std::make_unique<network::ResourceRequest>();
++  request->url = url;
++  request->method = method;
++  request->credentials_mode = network::mojom::CredentialsMode::kOmit;
++  for (const auto& [name, value] : headers) {
++    request->headers.SetHeader(name, value);
++  }
++  std::unique_ptr<network::SimpleURLLoader> loader =
++      network::SimpleURLLoader::Create(std::move(request), kTasksAnnotation);
++  if (method != "GET") {
++    loader->AttachStringForUpload(body, content_type);
++  }
++  loader->SetAllowHttpErrorResults(true);
++  network::SimpleURLLoader* const sending = loader.get();
++  sending->DownloadToString(
++      profile.GetDefaultStoragePartition()
++          ->GetURLLoaderFactoryForBrowserProcess()
++          .get(),
++      base::BindOnce(
++          [](std::unique_ptr<network::SimpleURLLoader> loader, Done done,
++             std::optional<std::string> body) {
++            const network::mojom::URLResponseHead* const head =
++                loader->ResponseInfo();
++            std::move(done).Run(head && head->headers
++                                    ? head->headers->response_code()
++                                    : 0,
++                                std::move(body).value_or(std::string()));
++          },
++          std::move(loader), std::move(done)),
++      kMaxBody);
++}
++
++std::string Form(
++    const std::vector<std::pair<std::string, std::string>>& fields) {
++  std::string form;
++  for (const auto& [name, value] : fields) {
++    form += (form.empty() ? "" : "&") + name + "=" +
++            base::EscapeUrlEncodedData(value, /*use_plus=*/true);
++  }
++  return form;
++}
++
++// A sign-in service's access token, kept for its lifetime.
++struct Access : base::SupportsUserData::Data {
++  std::string token;
++  base::Time expires;
++  static constexpr char kKey[] = "hydrogen_tasks_access";
++};
++
++// Asks the sign-in service for tokens with `fields` (a code or the refresh
++// token), keeps them, and runs `done` with the access token, empty if refused.
++void RequestTokens(Profile& profile,
++                   const std::string& provider,
++                   std::vector<std::pair<std::string, std::string>> fields,
++                   base::OnceCallback<void(std::string access)> done) {
++  const bool google = provider == "google";
++  fields.emplace_back("client_id",
++                      google ? kGoogleClientId : kMicrosoftClientId);
++  if (google) {
++    fields.emplace_back("client_secret", kGoogleClientSecret);
++  } else {
++    fields.emplace_back("scope", "Tasks.ReadWrite offline_access");
++  }
++  Send(profile, "POST",
++       GURL(google
++                ? "https://oauth2.googleapis.com/token"
++                : "https://login.microsoftonline.com/common/oauth2/v2.0/token"),
++       "application/x-www-form-urlencoded", Form(fields), {},
++       base::BindOnce(
++           [](base::WeakPtr<Profile> profile,
++              base::OnceCallback<void(std::string)> done, int status,
++              const std::string& body) {
++             const std::optional<base::DictValue> tokens =
++                 base::JSONReader::ReadDict(body, base::JSON_PARSE_RFC);
++             const std::string* const access =
++                 tokens ? tokens->FindString("access_token") : nullptr;
++             if (!profile || status != 200 || !access) {
++               std::move(done).Run(std::string());
++               return;
++             }
++             // Microsoft hands out a new refresh token each time.
++             if (const std::string* refresh =
++                     tokens->FindString("refresh_token")) {
++               profile->GetPrefs()->SetString(kHomeTasksSecretPref, *refresh);
++             }
++             auto kept = std::make_unique<Access>();
++             kept->token = *access;
++             kept->expires =
++                 base::Time::Now() +
++                 base::Seconds(tokens->FindInt("expires_in").value_or(600) -
++                               60);
++             profile->SetUserData(Access::kKey, std::move(kept));
++             std::move(done).Run(*access);
++           },
++           profile.GetWeakPtr(), std::move(done)));
++}
++
++// The token to send with a request: the kept one for Todoist and Notion, a
++// fresh access token for the sign-in services. Empty if there is none.
++void WithToken(Profile& profile,
++               base::OnceCallback<void(std::string token)> next) {
++  const std::string provider = profile.GetPrefs()->GetString(kHomeTasksPref);
++  const std::string secret =
++      profile.GetPrefs()->GetString(kHomeTasksSecretPref);
++  if (!SignsIn(provider)) {
++    std::move(next).Run(secret);
++    return;
++  }
++  if (const auto* kept = static_cast<Access*>(profile.GetUserData(Access::kKey));
++      kept && base::Time::Now() < kept->expires) {
++    std::move(next).Run(kept->token);
++    return;
++  }
++  if (secret.empty()) {
++    std::move(next).Run(std::string());
++    return;
++  }
++  RequestTokens(profile, provider,
++                {{"grant_type", "refresh_token"}, {"refresh_token", secret}},
++                std::move(next));
++}
++
++std::vector<std::pair<std::string, std::string>> Headers(
++    const std::string& provider,
++    const std::string& token) {
++  std::vector<std::pair<std::string, std::string>> headers = {
++      {"Authorization", "Bearer " + token}};
++  if (provider == "notion") {
++    headers.emplace_back("Notion-Version", "2022-06-28");
++  }
++  return headers;
++}
++
++void Connected(Profile& profile,
++               const std::string& provider,
++               const std::string& secret) {
++  profile.GetPrefs()->SetString(kHomeTasksPref, provider);
++  profile.GetPrefs()->SetString(kHomeTasksSecretPref, secret);
++}
++
++base::FilePath NotePath(const std::string& path) {
++  std::string trimmed;
++  base::TrimString(path, " \"'", &trimmed);
++  return base::FilePath::FromUTF8Unsafe(trimmed);
++}
++
++// Only an existing Markdown file by its full path.
++bool IsNote(const base::FilePath& path) {
++  return path.IsAbsolute() &&
++         path.MatchesFinalExtension(FILE_PATH_LITERAL(".md")) &&
++         base::PathExists(path) && !base::DirectoryExists(path);
++}
++
++// Watches a sign-in pop-up for the redirect that carries the code.
++class SignInWatch : public content::WebContentsObserver,
++                    public content::WebContentsUserData<SignInWatch> {
++ public:
++  ~SignInWatch() override {
++    if (done_) {
++      std::move(done_).Run("Sign-in was closed before it finished.");
++    }
++  }
++
++  // content::WebContentsObserver:
++  void DidStartNavigation(content::NavigationHandle* handle) override {
++    Check(handle->GetURL());
++  }
++  void DidRedirectNavigation(content::NavigationHandle* handle) override {
++    Check(handle->GetURL());
++  }
++
++ private:
++  friend WebContentsUserData;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++
++  SignInWatch(content::WebContents* contents,
++              std::string provider,
++              std::string verifier,
++              std::string state,
++              base::OnceCallback<void(const std::string&)> done)
++      : content::WebContentsObserver(contents),
++        content::WebContentsUserData<SignInWatch>(*contents),
++        provider_(std::move(provider)),
++        verifier_(std::move(verifier)),
++        state_(std::move(state)),
++        done_(std::move(done)) {}
++
++  void Check(const GURL& url) {
++    const GURL redirect(provider_ == "google" ? kGoogleRedirect
++                                              : kMicrosoftRedirect);
++    if (!done_ || url.host() != redirect.host() ||
++        url.path() != redirect.path()) {
++      return;
++    }
++    std::string code;
++    std::string state;
++    net::GetValueForKeyInQuery(url, "code", &code);
++    net::GetValueForKeyInQuery(url, "state", &state);
++    Profile* const profile =
++        Profile::FromBrowserContext(web_contents()->GetBrowserContext());
++    base::OnceCallback<void(const std::string&)> done = std::move(done_);
++    // Closing destroys this; after the navigation's callbacks are done.
++    base::SequencedTaskRunner::GetCurrentDefault()->PostTask(
++        FROM_HERE, base::BindOnce(
++                       [](base::WeakPtr<content::WebContents> popup) {
++                         if (popup) {
++                           popup->ClosePage();
++                         }
++                       },
++                       web_contents()->GetWeakPtr()));
++    if (code.empty() || state != state_) {
++      std::move(done).Run("Sign-in didn't finish. Try again.");
++      return;
++    }
++    RequestTokens(
++        *profile, provider_,
++        {{"grant_type", "authorization_code"},
++         {"code", code},
++         {"redirect_uri", redirect.spec()},
++         {"code_verifier", verifier_}},
++        base::BindOnce(
++            [](base::WeakPtr<Profile> profile, std::string provider,
++               base::OnceCallback<void(const std::string&)> done,
++               std::string access) {
++              if (!profile || access.empty()) {
++                std::move(done).Run("The sign-in wasn't accepted.");
++                return;
++              }
++              // RequestTokens kept the refresh token.
++              profile->GetPrefs()->SetString(kHomeTasksPref, provider);
++              std::move(done).Run(std::string());
++            },
++            profile->GetWeakPtr(), provider_, std::move(done)));
++  }
++
++  const std::string provider_;
++  const std::string verifier_;
++  const std::string state_;
++  base::OnceCallback<void(const std::string&)> done_;
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(SignInWatch);
++
++std::string RandomUrlSafe() {
++  std::string encoded;
++  base::Base64UrlEncode(crypto::RandBytesAsVector(32),
++                        base::Base64UrlEncodePolicy::OMIT_PADDING, &encoded);
++  return encoded;
++}
++
++void SignIn(content::WebContents& opener,
++            const std::string& provider,
++            base::OnceCallback<void(const std::string&)> done) {
++  Profile* const profile =
++      Profile::FromBrowserContext(opener.GetBrowserContext());
++  // PKCE: the code is only good with the verifier, which never leaves here.
++  const std::string verifier = RandomUrlSafe();
++  std::string challenge;
++  base::Base64UrlEncode(crypto::SHA256HashString(verifier),
++                        base::Base64UrlEncodePolicy::OMIT_PADDING, &challenge);
++  const std::string state = RandomUrlSafe();
++  const bool google = provider == "google";
++  GURL url(google
++               ? "https://accounts.google.com/o/oauth2/v2/auth"
++               : "https://login.microsoftonline.com/common/oauth2/v2.0/"
++                 "authorize");
++  for (const auto& [name, value] :
++       std::vector<std::pair<std::string, std::string>>{
++           {"client_id", google ? kGoogleClientId : kMicrosoftClientId},
++           {"redirect_uri", google ? kGoogleRedirect : kMicrosoftRedirect},
++           {"response_type", "code"},
++           {"scope", google ? "https://www.googleapis.com/auth/tasks"
++                            : "Tasks.ReadWrite offline_access"},
++           {"code_challenge", challenge},
++           {"code_challenge_method", "S256"},
++           {"state", state}}) {
++    url = net::AppendQueryParameter(url, name, value);
++  }
++  if (google) {
++    url = net::AppendQueryParameter(url, "access_type", "offline");
++    url = net::AppendQueryParameter(url, "prompt", "consent");
++  }
++  NavigateParams params(profile, url, ui::PAGE_TRANSITION_LINK);
++  params.disposition = WindowOpenDisposition::kNewPopup;
++  params.window_action = NavigateParams::WindowAction::kShowWindow;
++  params.window_features.bounds = gfx::Rect(0, 0, 520, 720);
++  params.window_features.has_width = params.window_features.has_height = true;
++  Navigate(&params);
++  if (!params.navigated_or_inserted_contents) {
++    std::move(done).Run("The sign-in window couldn't open.");
++    return;
++  }
++  SignInWatch::CreateForWebContents(params.navigated_or_inserted_contents,
++                                    provider, verifier, state,
++                                    std::move(done));
++}
++
++}  // namespace
++
++bool TasksProviderAvailable(const std::string& provider) {
++  if (provider == "google") {
++    return *kGoogleClientId != '\0';
++  }
++  if (provider == "microsoft") {
++    return *kMicrosoftClientId != '\0';
++  }
++  return provider == "obsidian" || ApiBase(provider);
++}
++
++void ConnectTasks(content::WebContents& opener,
++                  const std::string& provider,
++                  const std::string& secret,
++                  base::OnceCallback<void(const std::string& error)> done) {
++  Profile& profile = *Profile::FromBrowserContext(opener.GetBrowserContext());
++  if (!TasksProviderAvailable(provider)) {
++    std::move(done).Run("This build of Hydrogen can't sign in there yet.");
++    return;
++  }
++  profile.RemoveUserData(Access::kKey);
++  if (SignsIn(provider)) {
++    SignIn(opener, provider, std::move(done));
++    return;
++  }
++  if (provider == "obsidian") {
++    const base::FilePath path = NotePath(secret);
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock()}, base::BindOnce(&IsNote, path),
++        base::BindOnce(
++            [](base::WeakPtr<Profile> profile, std::string path,
++               base::OnceCallback<void(const std::string&)> done, bool note) {
++              if (!note) {
++                std::move(done).Run(
++                    "No Markdown (.md) note there. Paste the note's full "
++                    "path.");
++                return;
++              }
++              if (profile) {
++                Connected(*profile, "obsidian", path);
++              }
++              std::move(done).Run(std::string());
++            },
++            profile.GetWeakPtr(), path.AsUTF8Unsafe(), std::move(done)));
++    return;
++  }
++  // Todoist and Notion: one request that needs the token.
++  const std::string token(base::TrimWhitespaceASCII(secret, base::TRIM_ALL));
++  Send(profile, "GET",
++       GURL(std::string(ApiBase(provider)) +
++            (provider == "todoist" ? "projects" : "users/me")),
++       std::string(), std::string(), Headers(provider, token),
++       base::BindOnce(
++           [](base::WeakPtr<Profile> profile, std::string provider,
++              std::string token, base::OnceCallback<void(const std::string&)> done,
++              int status, const std::string&) {
++             if (status != 200) {
++               std::move(done).Run(status ? "That token wasn't accepted."
++                                          : "The service didn't answer.");
++               return;
++             }
++             if (profile) {
++               Connected(*profile, provider, token);
++             }
++             std::move(done).Run(std::string());
++           },
++           profile.GetWeakPtr(), provider, token, std::move(done)));
++}
++
++void DisconnectTasks(Profile& profile) {
++  profile.GetPrefs()->ClearPref(kHomeTasksPref);
++  profile.GetPrefs()->ClearPref(kHomeTasksSecretPref);
++  profile.RemoveUserData(Access::kKey);
++}
++
++void TasksRequest(Profile& profile,
++                  const std::string& method,
++                  const std::string& path,
++                  const std::string& body,
++                  Done done) {
++  const std::string provider = profile.GetPrefs()->GetString(kHomeTasksPref);
++  if (provider == "obsidian") {
++    const base::FilePath note =
++        NotePath(profile.GetPrefs()->GetString(kHomeTasksSecretPref));
++    if (method == "GET") {
++      base::ThreadPool::PostTaskAndReplyWithResult(
++          FROM_HERE, {base::MayBlock()},
++          base::BindOnce(
++              [](base::FilePath note) {
++                std::string text;
++                return IsNote(note) &&
++                               base::ReadFileToStringWithMaxSize(note, &text,
++                                                                 kMaxBody)
++                           ? std::optional<std::string>(std::move(text))
++                           : std::nullopt;
++              },
++              note),
++          base::BindOnce(
++              [](Done done, std::optional<std::string> text) {
++                std::move(done).Run(text ? 200 : 404,
++                                    std::move(text).value_or(std::string()));
++              },
++              std::move(done)));
++    } else if (method == "PUT" && body.size() <= kMaxBody) {
++      base::ThreadPool::PostTaskAndReplyWithResult(
++          FROM_HERE, {base::MayBlock()},
++          base::BindOnce(
++              [](base::FilePath note, std::string text) {
++                return IsNote(note) &&
++                       base::ImportantFileWriter::WriteFileAtomically(note,
++                                                                      text);
++              },
++              note, body),
++          base::BindOnce(
++              [](Done done, bool written) {
++                std::move(done).Run(written ? 200 : 500, std::string());
++              },
++              std::move(done)));
++    } else {
++      std::move(done).Run(0, std::string());
++    }
++    return;
++  }
++  // A path under the service's API only: this is reachable from the page.
++  const char* const base = ApiBase(provider);
++  const GURL url = base ? GURL(base + path) : GURL();
++  if (!base || path.find("..") != std::string::npos ||
++      path.find("//") != std::string::npos ||
++      path.find('\\') != std::string::npos || !url.is_valid() ||
++      !base::StartsWith(url.spec(), base) ||
++      (method != "GET" && method != "POST" && method != "PATCH" &&
++       method != "DELETE")) {
++    std::move(done).Run(0, std::string());
++    return;
++  }
++  WithToken(profile,
++            base::BindOnce(
++                [](base::WeakPtr<Profile> profile, std::string provider,
++                   std::string method, GURL url, std::string body, Done done,
++                   std::string token) {
++                  if (!profile || token.empty()) {
++                    std::move(done).Run(401, std::string());
++                    return;
++                  }
++                  Send(*profile, method, url, "application/json", body,
++                       Headers(provider, token), std::move(done));
++                },
++                profile.GetWeakPtr(), provider, method, url, body,
++                std::move(done)));
++}
++
++}  // namespace hydrogen
+--- /dev/null
++++ b/chrome/browser/hydrogen/tasks.h
+@@ -0,0 +1,53 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++#ifndef CHROME_BROWSER_HYDROGEN_TASKS_H_
++#define CHROME_BROWSER_HYDROGEN_TASKS_H_
++
++#include <string>
++
++#include "base/functional/callback_forward.h"
++
++class Profile;
++
++namespace content {
++class WebContents;
++}
++
++namespace hydrogen {
++
++// The task list on the New Tab page comes from one service (kHomeTasksPref):
++// "obsidian" (the "- [ ]" lines of a Markdown note), "todoist", "notion",
++// "google" (Google Tasks) or "microsoft" (Microsoft To Do). The page speaks
++// each service's API through TasksRequest(); the browser keeps the token, so
++// the page never sees it.
++
++// Whether `provider` can be connected in this build: the sign-in services
++// need an OAuth client, set in tasks.cc.
++bool TasksProviderAvailable(const std::string& provider);
++
++// Connects `provider` and runs `done` with an error to show, empty once
++// connected. Todoist and Notion: `secret` is a token, checked with the
++// service. Obsidian: `secret` is the note's full path. Google and Microsoft:
++// a sign-in pop-up opens from `opener`'s window.
++void ConnectTasks(content::WebContents& opener,
++                  const std::string& provider,
++                  const std::string& secret,
++                  base::OnceCallback<void(const std::string& error)> done);
++
++void DisconnectTasks(Profile& profile);
++
++// `method` on `path` under the connected service's API (for example
++// "projects" for Todoist), with `body` as JSON. For Obsidian, GET reads the
++// note and PUT replaces it with `body`. `done` gets the HTTP status (0 when
++// nothing was sent) and the response.
++void TasksRequest(Profile& profile,
++                  const std::string& method,
++                  const std::string& path,
++                  const std::string& body,
++                  base::OnceCallback<void(int status, const std::string& body)> done);
++
++}  // namespace hydrogen
++
++#endif  // CHROME_BROWSER_HYDROGEN_TASKS_H_
+--- a/components/helium_onboarding/src/app.css
++++ b/components/helium_onboarding/src/app.css
+@@ -74,6 +74,29 @@ h1, h2, p {
+     white-space: pre-line;
+ }
+ 
++@font-face {
++  font-display: swap;
++  font-family: Sora;
++  font-style: normal;
++  font-weight: 300 700;
++  src: url(/sora-latin-ext.woff2) format('woff2');
++  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
++}
++
++@font-face {
++  font-display: swap;
++  font-family: Sora;
++  font-style: normal;
++  font-weight: 300 700;
++  src: url(/sora-latin.woff2) format('woff2');
++  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
++}
++
++/* Hydrogen: titles in Sora, as across the browser. */
++h1, h2 {
++    font-family: Sora, system-ui, sans-serif;
++}
++
+ h1 {
+     font-size: 38px;
+ }
+--- a/ui/webui/resources/BUILD.gn
++++ b/ui/webui/resources/BUILD.gn
+@@ -16,7 +16,12 @@ generate_grd("build_grd") {
+   grd_prefix = "webui"
+   out_grd = "$target_gen_dir/${grd_prefix}_resources.grd"
+ 
+-  input_files = [ "test_loader.html" ]
++  # Hydrogen: Sora, the font of titles (css/text_defaults_md.css).
++  input_files = [
++    "roboto/sora-latin-ext.woff2",
++    "roboto/sora-latin.woff2",
++    "test_loader.html",
++  ]
+   input_files_base_dir = rebase_path(".", "//")
+ 
+   if (is_linux) {
+--- a/chrome/browser/resources/new_tab_page/app.css
++++ b/chrome/browser/resources/new_tab_page/app.css
+@@ -569,6 +569,7 @@ ntp-lens-upload-dialog {
+   --hydrogen-edge: rgba(22, 32, 61, 0.14);
+   --hydrogen-hairline: rgba(255, 255, 255, 0.9);
+   --hydrogen-card: rgba(255, 255, 255, 0.62);
++  --hydrogen-pin-fill: rgba(244, 247, 255, 0.94);
+   --hydrogen-text: #16203d;
+   --hydrogen-muted: #4a5880;
+   --hydrogen-accent: #3b5bdb;
+@@ -661,16 +662,20 @@ ntp-lens-upload-dialog {
+   }
+ }
+ 
+-/* The bento: six columns of glass tiles. Placed by the user, the grid gives
+- * way and each part stands on its own. */
++/* The bento: six columns of glass tiles, each as tall as its content. The rows
++ * are 4 pixels, and each tile spans as many as it needs, plus the 16-pixel gap
++ * (hydrogenFitTiles_), so shorter tiles stack beside taller ones. Placed by
++ * the user, the grid gives way and each part stands on its own. */
+ #hydrogenBento {
++  align-items: start;
+   box-sizing: border-box;
+   color: var(--hydrogen-text);
++  column-gap: 16px;
+   display: grid;
+   flex-shrink: 0;
+   font-family: Figtree, system-ui, sans-serif;
+-  gap: 16px;
+   grid-auto-flow: dense;
++  grid-auto-rows: 4px;
+   grid-template-columns: repeat(6, minmax(0, 1fr));
+   max-width: 1320px;
+   padding: 72px 32px 32px;
+@@ -724,6 +729,7 @@ ntp-lens-upload-dialog {
+ 
+ .hydrogen-tile-title {
+   color: var(--hydrogen-muted);
++  font-family: var(--hydrogen-display);
+   font-size: 15px;
+   font-weight: 600;
+   margin: 0 0 12px;
+@@ -745,8 +751,7 @@ ntp-lens-upload-dialog {
+   justify-content: space-between;
+ }
+ 
+-.hydrogen-weather-temp,
+-.hydrogen-patch-days {
++.hydrogen-weather-temp {
+   font-family: var(--hydrogen-display);
+   font-size: 72px;
+   font-weight: 300;
+@@ -788,6 +793,34 @@ ntp-lens-upload-dialog {
+   --hydrogen-sky: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M7 17a4 4 0 0 1-.6-7.95A5.5 5.5 0 0 1 17 8.5 4.3 4.3 0 0 1 17.5 17z'/><path d='M8 20.5h.01M12 21.5h.01M16 20.5h.01' stroke-width='2.6'/></svg>");
+ }
+ 
++/* Colourful weather icons (Settings), drawn as pictures instead of masks. */
++@media not (forced-colors: active) {
++  #hydrogenWeather[data-colour] .hydrogen-sky {
++    background: var(--hydrogen-sky-colour) center / contain no-repeat;
++    mask: none;
++  }
++}
++
++#hydrogenWeather[data-colour] [data-sky='clear'] {
++  --hydrogen-sky-colour: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'><circle cx='12' cy='12' r='4.2' fill='%23ffc53d'/><path d='M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M18.7 5.3l-1.4 1.4M6.7 17.3l-1.4 1.4' stroke='%23ffa928' stroke-width='1.8' stroke-linecap='round'/></svg>");
++}
++
++#hydrogenWeather[data-colour] [data-sky='part'] {
++  --hydrogen-sky-colour: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'><circle cx='8.5' cy='8' r='3.4' fill='%23ffc53d'/><path d='M8.5 2v1.4M2.5 8h1.4M4.3 3.8l1 1M12.7 3.8l-1 1' stroke='%23ffa928' stroke-width='1.6' stroke-linecap='round'/><path d='M9 21a3.6 3.6 0 0 1-.5-7.1A5 5 0 0 1 18 14.5 3.8 3.8 0 0 1 18.5 21z' fill='%23e3ebfb' stroke='%238ea0c8' stroke-width='1.2'/></svg>");
++}
++
++#hydrogenWeather[data-colour] [data-sky='cloud'] {
++  --hydrogen-sky-colour: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'><path d='M7 17a4 4 0 0 1-.6-7.95A5.5 5.5 0 0 1 17 8.5 4.3 4.3 0 0 1 17.5 17z' fill='%23e3ebfb' stroke='%238ea0c8' stroke-width='1.2'/></svg>");
++}
++
++#hydrogenWeather[data-colour] [data-sky='rain'] {
++  --hydrogen-sky-colour: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'><path d='M7 17a4 4 0 0 1-.6-7.95A5.5 5.5 0 0 1 17 8.5 4.3 4.3 0 0 1 17.5 17z' fill='%23e3ebfb' stroke='%238ea0c8' stroke-width='1.2'/><path d='M8 19.5l-1 2.2M12 19.5l-1 2.2M16 19.5l-1 2.2' stroke='%233b8cff' stroke-width='1.9' stroke-linecap='round'/></svg>");
++}
++
++#hydrogenWeather[data-colour] [data-sky='snow'] {
++  --hydrogen-sky-colour: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'><path d='M7 17a4 4 0 0 1-.6-7.95A5.5 5.5 0 0 1 17 8.5 4.3 4.3 0 0 1 17.5 17z' fill='%23e3ebfb' stroke='%238ea0c8' stroke-width='1.2'/><path d='M8 20.5h.01M12 21.6h.01M16 20.5h.01' stroke='%2366c8ff' stroke-width='2.8' stroke-linecap='round'/></svg>");
++}
++
+ .hydrogen-forecast {
+   display: grid;
+   gap: 4px;
+@@ -843,15 +876,94 @@ ntp-lens-upload-dialog {
+   margin: 0;
+ }
+ 
+-.hydrogen-patch {
+-  align-items: baseline;
++.hydrogen-task-services,
++.hydrogen-task-row,
++.hydrogen-task-links {
+   display: flex;
+   flex-wrap: wrap;
++  gap: 8px;
++}
++
++.hydrogen-task-button {
++  background: var(--hydrogen-card);
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 999px;
++  color: inherit;
++  cursor: pointer;
++  font: inherit;
++  font-size: 13px;
++  font-weight: 600;
++  padding: 7px 14px;
++}
++
++.hydrogen-task-button:hover {
++  border-color: var(--hydrogen-accent);
++}
++
++.hydrogen-task-field {
++  background: transparent;
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 12px;
++  box-sizing: border-box;
++  color: inherit;
++  flex: 1;
++  font: inherit;
++  font-size: 14px;
++  min-width: 0;
++  padding: 8px 12px;
++}
++
++.hydrogen-task-field::placeholder {
++  color: var(--hydrogen-muted);
++}
++
++.hydrogen-task-list {
++  display: flex;
++  flex-direction: column;
++  gap: 4px;
++  list-style: none;
++  margin: 0;
++  max-height: 260px;
++  overflow: auto;
++  padding: 0;
++}
++
++.hydrogen-task-list label {
++  align-items: flex-start;
++  border-radius: 10px;
++  cursor: pointer;
++  display: flex;
++  font-size: 15px;
+   gap: 10px;
++  line-height: 1.35;
++  padding: 5px 4px;
+ }
+ 
+-.hydrogen-patch-days {
+-  font-size: 52px;
++.hydrogen-task-list label:hover {
++  background: var(--hydrogen-card);
++}
++
++.hydrogen-task-list input {
++  accent-color: var(--hydrogen-accent);
++  flex-shrink: 0;
++  height: 18px;
++  margin: 0;
++  width: 18px;
++}
++
++.hydrogen-task-links button {
++  background: none;
++  border: 0;
++  color: var(--hydrogen-muted);
++  cursor: pointer;
++  font: inherit;
++  padding: 0;
++  text-decoration: underline;
++}
++
++.hydrogen-task-error {
++  color: #e5484d;
++  margin: 0;
+ }
+ 
+ #hydrogenNote {
+@@ -871,7 +983,9 @@ ntp-lens-upload-dialog {
+   color: var(--hydrogen-muted);
+ }
+ 
+-:is(.hydrogen-forecast-day, #hydrogenNote):focus-visible {
++:is(.hydrogen-forecast-day, #hydrogenNote, .hydrogen-task-button,
++    .hydrogen-task-field, .hydrogen-task-list input,
++    .hydrogen-task-links button):focus-visible {
+   outline: 3px solid #1593c4;
+   outline-offset: 2px;
+ }
+@@ -1334,7 +1448,10 @@ ntp-lens-upload-dialog {
+   grid-column: span 4;
+   justify-content: center;
+   padding: 36px 24px;
++  /* Above the tiles the pinned search box passes over. */
++  position: relative;
+   text-align: center;
++  z-index: 1;
+ }
+ 
+ #hydrogenClock {
+@@ -1361,8 +1478,17 @@ ntp-lens-upload-dialog {
+   margin: 0;
+ }
+ 
++/* The search box stays in view, 16 pixels from the top, while the page
++ * scrolls. On the compositor: from the scroll at which it reaches the top
++ * (--hydrogen-pin-from, from hydrogenPinFrom_()), it moves down as far as the
++ * page scrolls, and it turns opaque over the tiles it then covers. */
+ #hydrogenSearch {
++  --hydrogen-pin-at: var(--hydrogen-pin-from, 100000px);
+   align-items: center;
++  animation: hydrogen-pin linear both, hydrogen-pin-fill linear both;
++  animation-range: var(--hydrogen-pin-at) calc(var(--hydrogen-pin-at) + 10000px),
++      var(--hydrogen-pin-at) calc(var(--hydrogen-pin-at) + 24px);
++  animation-timeline: scroll(nearest block);
+   background: var(--hydrogen-card);
+   border: 2px solid #0b7ba8;
+   border-radius: 30px;
+@@ -1380,6 +1506,27 @@ ntp-lens-upload-dialog {
+   width: min(640px, 100%);
+ }
+ 
++@keyframes hydrogen-pin {
++  to {
++    translate: 0 calc(10000px / var(--hydrogen-scale, 1));
++  }
++}
++
++@keyframes hydrogen-pin-fill {
++  to {
++    background-color: var(--hydrogen-pin-fill);
++  }
++}
++
++#rhsContent[data-editing] #hydrogenSearch {
++  animation: none;
++}
++
++/* Above the tiles it passes over (the hero too: see #hydrogenHome). */
++#rhsContent[data-placed] .hydrogen-part[data-part='search'] {
++  z-index: 1;
++}
++
+ /* The command bar lies here: only one box shows. */
+ #hydrogenSearch[data-covered] {
+   visibility: hidden;
+@@ -1427,9 +1574,10 @@ ntp-lens-upload-dialog {
+   margin: 0;
+ }
+ 
+-/* Out of the hero, the clock has no tile to size against. */
++/* Out of the hero, the clock has no tile to size against: a fixed size that
++ * the user scales. Keep in step with HYDROGEN_PLACED_CLOCK_PX. */
+ #rhsContent[data-placed] #hydrogenClock {
+-  font-size: clamp(96px, 14vw, 200px);
++  font-size: 160px;
+ }
+ 
+ #rhsContent[data-placed] #hydrogenSearch {
+@@ -1637,6 +1785,7 @@ ntp-lens-upload-dialog {
+     --hydrogen-edge: rgba(255, 255, 255, 0.17);
+     --hydrogen-hairline: rgba(255, 255, 255, 0.16);
+     --hydrogen-card: rgba(255, 255, 255, 0.07);
++    --hydrogen-pin-fill: rgba(18, 24, 52, 0.94);
+     --hydrogen-text: #f1f5ff;
+     --hydrogen-muted: #b4c0e2;
+     --hydrogen-accent: #7fe3ff;
+--- a/chrome/browser/resources/new_tab_page/app.html
++++ b/chrome/browser/resources/new_tab_page/app.html
+@@ -104,7 +104,7 @@
+             ?data-hide="${this.hydrogenHidden_('weather')}"
+             ?data-at="${!!this.hydrogenLayout_?.['weather']}">
+           <section id="hydrogenWeather" class="hydrogen-tile"
+-              aria-label="Weather">
++              ?data-colour="${this.hydrogenWeatherColour_}" aria-label="Weather">
+             ${this.hydrogenWeather_ ? html`
+               <div class="hydrogen-weather-now">
+                 <div>
+@@ -168,19 +168,87 @@
+             ?data-hide="${this.hydrogenHidden_('notes')}"
+             ?data-at="${!!this.hydrogenLayout_?.['notes']}">
+           <section id="hydrogenNotes" class="hydrogen-tile"
+-              aria-labelledby="hydrogenPatchTitle">
+-            <h2 id="hydrogenPatchTitle" class="hydrogen-tile-title">
+-              Next Patch Tuesday
++              aria-labelledby="hydrogenTasksTitle">
++            <h2 id="hydrogenTasksTitle" class="hydrogen-tile-title">
++              ${this.hydrogenTaskList_ && this.hydrogenTaskList_.id !== 'note' ?
++                  this.hydrogenTaskList_.name :
++                  this.hydrogenTaskService_()?.name || 'Tasks'}
+             </h2>
+-            <div class="hydrogen-patch">
+-              <span class="hydrogen-patch-days">
+-                ${this.hydrogenPatchTuesday_().days}
+-              </span>
+-              <span class="hydrogen-mute hydrogen-small">
+-                ${this.hydrogenPatchTuesday_().days === 1 ? 'day' : 'days'}
+-                · ${this.hydrogenPatchTuesday_().date}
+-              </span>
+-            </div>
++            ${!this.hydrogenTasks_ ? html`
++              ${this.hydrogenTaskAsk_ ? html`
++                <label for="hydrogenTaskSecret"
++                    class="hydrogen-mute hydrogen-small">
++                  ${this.hydrogenTaskService_(this.hydrogenTaskAsk_)!.name}:
++                  ${this.hydrogenTaskService_(this.hydrogenTaskAsk_)!.ask}
++                </label>
++                <div class="hydrogen-task-row">
++                  <input id="hydrogenTaskSecret" class="hydrogen-task-field"
++                      autocomplete="off" spellcheck="false"
++                      type="${this.hydrogenTaskAsk_ === 'obsidian' ?
++                          'text' : 'password'}"
++                      @keydown="${this.onHydrogenTaskSecretKeydown_}">
++                  <button class="hydrogen-task-button"
++                      @click="${this.onHydrogenTaskConnectClick_}">
++                    Connect
++                  </button>
++                </div>
++              ` : html`
++                <p class="hydrogen-mute hydrogen-small">
++                  Show a task list here, kept in sync with the app.
++                </p>
++                <div class="hydrogen-task-services" role="group"
++                    aria-label="Connect a task app">
++                  ${this.hydrogenTasksServices_.map(provider => html`
++                    <button class="hydrogen-task-button"
++                        data-provider="${provider}"
++                        @click="${this.onHydrogenTaskServiceClick_}">
++                      ${this.hydrogenTaskService_(provider)!.name}
++                    </button>
++                  `)}
++                </div>
++              `}
++            ` : html`${this.hydrogenTaskLists_ ? html`
++              <select class="hydrogen-task-field" aria-label="Task list"
++                  @change="${this.onHydrogenTaskListChange_}">
++                <option value="" selected disabled>Choose a list</option>
++                ${this.hydrogenTaskLists_.map(list => html`
++                  <option value="${list.id}">${list.name}</option>
++                `)}
++              </select>
++            ` : html`
++              <ul class="hydrogen-task-list">
++                ${this.hydrogenTaskItems_.map(task => html`
++                  <li>
++                    <label>
++                      <input type="checkbox" data-task="${task.id}"
++                          @change="${this.onHydrogenTaskChange_}">
++                      <span>${task.title}</span>
++                    </label>
++                  </li>
++                `)}
++              </ul>
++              ${this.hydrogenTaskList_ && !this.hydrogenTaskItems_.length ? html`
++                <p class="hydrogen-mute hydrogen-small">Nothing left to do.</p>
++              ` : ''}
++              <input class="hydrogen-task-field" placeholder="Add a task"
++                  aria-label="Add a task" autocomplete="off"
++                  @keydown="${this.onHydrogenTaskAddKeydown_}">
++              <div class="hydrogen-task-links hydrogen-small">
++                ${this.hydrogenTaskList_?.id !== 'note' ? html`
++                  <button @click="${this.onHydrogenChangeTaskListClick_}">
++                    Change list
++                  </button>
++                ` : ''}
++                <button @click="${this.onHydrogenDisconnectTasksClick_}">
++                  Disconnect
++                </button>
++              </div>
++            `}`}
++            ${this.hydrogenTaskError_ ? html`
++              <p class="hydrogen-task-error hydrogen-small" role="alert">
++                ${this.hydrogenTaskError_}
++              </p>
++            ` : ''}
+             <label for="hydrogenNote" class="hydrogen-mute hydrogen-small">
+               Quick note
+             </label>
+@@ -189,11 +257,11 @@
+                 .value="${this.hydrogenNote_}"
+                 @input="${this.onHydrogenNoteInput_}"></textarea>
+           </section>
+-          <div class="hydrogen-frame" data-frame="notes" data-name="Notes"
++          <div class="hydrogen-frame" data-frame="notes" data-name="Tasks"
+               tabindex="0" role="group"
+-              aria-label="Notes. Arrow keys move it, plus and minus resize it.">
++              aria-label="Tasks. Arrow keys move it, plus and minus resize it.">
+             <button class="hydrogen-frame-hide" data-part="notes"
+-                aria-label="Hide Notes"
++                aria-label="Hide Tasks"
+                 aria-pressed="${this.hydrogenHidden_('notes')}"
+                 @click="${this.onHydrogenHideClick_}"></button>
+           </div>
+@@ -245,14 +313,13 @@
+             Shortcuts
+           </h2>
+           <cr-most-visited id="mostVisited" .theme="${this.theme_?.mostVisited || null}"
+-              ?single-row="${!!this.hydrogenLayout_}" reflow-on-overflow
++              reflow-on-overflow
+               ?expandable-tiles-enabled="${this.ntpNextFeaturesEnabled_}"
+               max-tiles-in-collapsed-state="${this.maxTilesInCollapsedState_}"
+               max-shortcuts-in-expanded-state="${this.maxShortcutsInExpandedState_}"
+               max-most-visited-tiles-in-expanded-state="${this.maxMostVisitedTilesInExpandedState_}"
+               max-enterprise-shortcuts="${this.maxEnterpriseShortcuts_}"
+-              ?shortcuts-reorder-enabled="${this.shortcutsReorderEnabled_}"
+-              .containerWidth="${this.hydrogenLayout_ ? this.rhsWidth_ : 0}">
++              ?shortcuts-reorder-enabled="${this.shortcutsReorderEnabled_}">
+           </cr-most-visited>
+           </section>
+           <div class="hydrogen-frame" data-frame="shortcuts" data-name="Shortcuts"
+--- a/chrome/browser/resources/new_tab_page/app.ts
++++ b/chrome/browser/resources/new_tab_page/app.ts
+@@ -172,6 +172,8 @@ type HydrogenLayout = Record<string, Hyd
+ 
+ // Keep in step with kMinWidth and the 4 * kMaxWidth cap in command_bar.cc.
+ const HYDROGEN_SEARCH_WIDTH = {min: 280, standard: 680, max: 2720};
++// Keep in step with #hydrogenClock placed, in app.css.
++const HYDROGEN_PLACED_CLOCK_PX = 160;
+ 
+ function hydrogenClamp(value: number, min: number, max: number): number {
+   return Math.min(max, Math.max(min, value));
+@@ -185,18 +187,226 @@ interface HydrogenForecast {
+   set: string;
+ }
+ 
+-// The second Tuesday of the month, when Microsoft ships its updates.
+-function nextPatchTuesday(today: Date): Date {
+-  for (let month = 0;; month++) {
+-    const first = new Date(today.getFullYear(), today.getMonth() + month, 1);
+-    const tuesday = new Date(first.getFullYear(), first.getMonth(),
+-                             1 + (2 - first.getDay() + 7) % 7 + 7);
+-    if (tuesday >= today) {
+-      return tuesday;
++// The task list (hydrogen/tasks.h): one list of open tasks from a service.
++interface HydrogenTask {
++  id: string;
++  title: string;
++}
++
++interface HydrogenTaskList {
++  id: string;
++  name: string;
++}
++
++// The services' replies, read field by field below as each documents them.
++// eslint-disable-next-line @typescript-eslint/no-explicit-any
++type HydrogenJson = any;
++
++type HydrogenTasksCall = (method: string, path: string, body?: object|string) =>
++    Promise<{ok: boolean, text: string, json: HydrogenJson}>;
++
++interface HydrogenTaskService {
++  name: string;
++  // What to paste to connect, or '' for a sign-in pop-up.
++  ask: string;
++  lists(call: HydrogenTasksCall): Promise<HydrogenTaskList[]|null>;
++  tasks(call: HydrogenTasksCall, list: string): Promise<HydrogenTask[]|null>;
++  done(call: HydrogenTasksCall, list: string, task: HydrogenTask):
++      Promise<boolean>;
++  add(call: HydrogenTasksCall, list: string, title: string): Promise<boolean>;
++}
++
++// An open task in a Markdown note: "- [ ] Title" (or "*").
++const HYDROGEN_NOTE_TASK = /^(\s*[-*] \[) (\] )(.+)$/;
++
++// Notion: a database's title and checkbox properties, by database.
++const hydrogenNotionColumns = new Map<string, {title: string, done: string}>();
++
++async function hydrogenNotionColumnsOf(
++    call: HydrogenTasksCall, list: string) {
++  if (!hydrogenNotionColumns.has(list)) {
++    const reply = await call('GET', `databases/${list}`);
++    const properties: Record<string, {type: string}> =
++        reply.ok ? reply.json?.properties || {} : {};
++    const named = (type: string) =>
++        Object.keys(properties).find(name => properties[name]!.type === type);
++    const title = named('title');
++    const done = named('checkbox');
++    if (!title || !done) {
++      return null;
+     }
++    hydrogenNotionColumns.set(list, {title, done});
+   }
++  return hydrogenNotionColumns.get(list)!;
+ }
+ 
++const HYDROGEN_TASK_SERVICES: Record<string, HydrogenTaskService> = {
++  obsidian: {
++    name: 'Obsidian',
++    ask: 'Full path of a Markdown note, e.g. C:\\Vault\\Tasks.md',
++    lists: () => Promise.resolve([{id: 'note', name: 'Note'}]),
++    tasks: async (call) => {
++      const note = await call('GET', '');
++      return note.ok ?
++          note.text.split('\n').flatMap((line, index) => {
++            const task = line.match(HYDROGEN_NOTE_TASK);
++            return task ? [{id: String(index), title: task[3]!.trim()}] : [];
++          }) :
++          null;
++    },
++    // By its text, as the note may have changed since it was read.
++    done: async (call, _list, task) => {
++      const note = await call('GET', '');
++      if (!note.ok) {
++        return false;
++      }
++      const lines = note.text.split('\n');
++      const at = lines.findIndex(
++          line => line.match(HYDROGEN_NOTE_TASK)?.[3]?.trim() === task.title);
++      if (at < 0) {
++        return true;
++      }
++      lines[at] = lines[at]!.replace(HYDROGEN_NOTE_TASK, '$1x$2$3');
++      return (await call('PUT', '', lines.join('\n'))).ok;
++    },
++    add: async (call, _list, title) => {
++      const note = await call('GET', '');
++      if (!note.ok) {
++        return false;
++      }
++      const text = note.text.replace(/\s*$/, '');
++      return (await call('PUT', '', `${text}${text ? '\n' : ''}- [ ] ${
++                  title.replace(/\s+/g, ' ')}\n`)).ok;
++    },
++  },
++  todoist: {
++    name: 'Todoist',
++    ask: 'API token (Todoist: Settings, Integrations, Developer)',
++    lists: async (call) => {
++      const reply = await call('GET', 'projects');
++      return reply.ok ?
++          reply.json.map((p: HydrogenJson) => ({id: String(p.id), name: p.name})) :
++          null;
++    },
++    tasks: async (call, list) => {
++      const reply =
++          await call('GET', `tasks?project_id=${encodeURIComponent(list)}`);
++      return reply.ok ?
++          reply.json.map((t: HydrogenJson) => ({id: String(t.id), title: t.content})) :
++          null;
++    },
++    done: async (call, _list, task) =>
++        (await call('POST', `tasks/${encodeURIComponent(task.id)}/close`)).ok,
++    add: async (call, list, title) =>
++        (await call('POST', 'tasks', {content: title, project_id: list})).ok,
++  },
++  notion: {
++    name: 'Notion',
++    ask: 'Integration secret (notion.so/my-integrations); share the ' +
++        'database with it',
++    lists: async (call) => {
++      const reply = await call(
++          'POST', 'search', {filter: {property: 'object', value: 'database'}});
++      return reply.ok ? reply.json.results.map((d: HydrogenJson) => ({
++        id: d.id,
++        name: (d.title || []).map((t: HydrogenJson) => t.plain_text).join('') ||
++            'Untitled',
++      })) :
++                        null;
++    },
++    tasks: async (call, list) => {
++      const columns = await hydrogenNotionColumnsOf(call, list);
++      if (!columns) {
++        return null;
++      }
++      const reply = await call('POST', `databases/${list}/query`, {
++        filter: {property: columns.done, checkbox: {equals: false}},
++      });
++      return reply.ok ? reply.json.results.map((page: HydrogenJson) => ({
++        id: page.id,
++        title: (page.properties[columns.title]?.title || [])
++                   .map((t: HydrogenJson) => t.plain_text)
++                   .join(''),
++      })) :
++                        null;
++    },
++    done: async (call, list, task) => {
++      const columns = await hydrogenNotionColumnsOf(call, list);
++      return !!columns &&
++          (await call('PATCH', `pages/${task.id}`, {
++            properties: {[columns.done]: {checkbox: true}},
++          })).ok;
++    },
++    add: async (call, list, title) => {
++      const columns = await hydrogenNotionColumnsOf(call, list);
++      return !!columns &&
++          (await call('POST', 'pages', {
++            parent: {database_id: list},
++            properties: {[columns.title]: {title: [{text: {content: title}}]}},
++          })).ok;
++    },
++  },
++  google: {
++    name: 'Google Tasks',
++    ask: '',
++    lists: async (call) => {
++      const reply = await call('GET', 'users/@me/lists');
++      return reply.ok ?
++          (reply.json.items || []).map((l: HydrogenJson) => ({id: l.id, name: l.title})) :
++          null;
++    },
++    tasks: async (call, list) => {
++      const reply = await call(
++          'GET',
++          `lists/${encodeURIComponent(list)}/tasks?showCompleted=false&maxResults=100`);
++      return reply.ok ? (reply.json.items || [])
++                            .filter((t: HydrogenJson) => t.title)
++                            .map((t: HydrogenJson) => ({id: t.id, title: t.title})) :
++                        null;
++    },
++    done: async (call, list, task) =>
++        (await call('PATCH',
++                    `lists/${encodeURIComponent(list)}/tasks/${
++                        encodeURIComponent(task.id)}`,
++                    {status: 'completed'}))
++            .ok,
++    add: async (call, list, title) =>
++        (await call('POST', `lists/${encodeURIComponent(list)}/tasks`, {title}))
++            .ok,
++  },
++  microsoft: {
++    name: 'Microsoft To Do',
++    ask: '',
++    lists: async (call) => {
++      const reply = await call('GET', 'lists');
++      return reply.ok ? reply.json.value.map(
++                            (l: HydrogenJson) => ({id: l.id, name: l.displayName})) :
++                        null;
++    },
++    tasks: async (call, list) => {
++      const reply = await call(
++          'GET',
++          `lists/${encodeURIComponent(list)}/tasks?$filter=${
++              encodeURIComponent('status ne \'completed\'')}&$top=100`);
++      return reply.ok ? reply.json.value.map(
++                            (t: HydrogenJson) => ({id: t.id, title: t.title})) :
++                        null;
++    },
++    done: async (call, list, task) =>
++        (await call('PATCH',
++                    `lists/${encodeURIComponent(list)}/tasks/${
++                        encodeURIComponent(task.id)}`,
++                    {status: 'completed'}))
++            .ok,
++    add: async (call, list, title) =>
++        (await call('POST', `lists/${encodeURIComponent(list)}/tasks`, {title}))
++            .ok,
++  },
++};
++
++// How often the list is read again while the page shows.
++const HYDROGEN_TASKS_REFRESH_MS = 5 * 60 * 1000;
++
+ function parseHydrogenLayout(json: string): HydrogenLayout|null {
+   try {
+     const layout = JSON.parse(json);
+@@ -262,7 +472,15 @@ export class AppElement extends AppEleme
+       hydrogenForecast_: {type: Object},
+       hydrogenForecastDay_: {type: Number},
+       hydrogenNote_: {type: String},
++      hydrogenTasks_: {type: String},
++      hydrogenTasksServices_: {type: Array},
++      hydrogenTaskAsk_: {type: String},
++      hydrogenTaskError_: {type: String},
++      hydrogenTaskLists_: {type: Array},
++      hydrogenTaskList_: {type: Object},
++      hydrogenTaskItems_: {type: Array},
+       hydrogenFont_: {type: Number},
++      hydrogenWeatherColour_: {type: Boolean},
+       hydrogenMessage_: {type: String},
+       hydrogenBackground_: {type: Number},
+       hydrogenAssistants_: {type: Array},
+@@ -537,9 +755,15 @@ export class AppElement extends AppEleme
+   // frame request that report it.
+   private hydrogenBoxReported_: string = '';
+   private hydrogenBoxObserver_: ResizeObserver|null = null;
++  private hydrogenTileObserver_ = new ResizeObserver(
++      entries => entries.forEach(
++          entry => (entry.target as HTMLElement).style.gridRowEnd = `span ${
++              Math.ceil((entry.borderBoxSize[0]!.blockSize + 16) / 4)}`));
+   private hydrogenBoxFrame_: number = 0;
+   // Hydrogen: the home screen's settings (Settings > Appearance).
+   protected accessor hydrogenFont_: number = loadTimeData.getInteger('hydrogenFont');
++  protected accessor hydrogenWeatherColour_: boolean =
++      loadTimeData.getBoolean('hydrogenWeatherColour');
+   protected accessor hydrogenMessage_: string =
+       loadTimeData.getString('hydrogenMessage');
+   protected accessor hydrogenBackground_: number =
+@@ -553,6 +777,19 @@ export class AppElement extends AppEleme
+   protected accessor hydrogenForecastDay_: number = 0;
+   protected accessor hydrogenNote_: string =
+       localStorage.getItem('hydrogenNote') || '';
++  // The task list: the connected service ('' for none), the services this
++  // build can connect, the one whose token or path is being asked for, the
++  // lists to choose from (null once chosen), the chosen list and its tasks.
++  protected accessor hydrogenTasks_: string =
++      loadTimeData.getString('hydrogenTasks');
++  protected accessor hydrogenTasksServices_: string[] =
++      loadTimeData.getValue('hydrogenTasksServices');
++  protected accessor hydrogenTaskAsk_: string = '';
++  protected accessor hydrogenTaskError_: string = '';
++  protected accessor hydrogenTaskLists_: HydrogenTaskList[]|null = null;
++  protected accessor hydrogenTaskList_: HydrogenTaskList|null = null;
++  protected accessor hydrogenTaskItems_: HydrogenTask[] = [];
++  private hydrogenTasksTimer_: number = 0;
+   private hydrogenCommandBarListenerId_: number|null = null;
+   // Hydrogen: the parts as the user placed them, or null for the standard
+   // column; whether they are being arranged, and the layout before that.
+@@ -692,6 +929,7 @@ export class AppElement extends AppEleme
+ 
+   override connectedCallback() {
+     super.connectedCallback();
++    this.hydrogenStartTasks_();
+     if (!this.enableThreadsRail_) {
+       realboxCanShowSecondarySideMediaQueryList.addEventListener(
+           'change', this.onRealboxCanShowSecondarySideChanged_);
+@@ -827,8 +1065,10 @@ export class AppElement extends AppEleme
+     this.callbackRouter_.removeListener(this.footerVisibilityUpdatedListener_!);
+     this.eventTracker_.removeAll();
+     window.clearInterval(this.hydrogenClockTimer_);
++    window.clearInterval(this.hydrogenTasksTimer_);
+     window.clearTimeout(this.hydrogenBackdropTimer_);
+     this.hydrogenBoxObserver_?.disconnect();
++    this.hydrogenTileObserver_.disconnect();
+     window.cancelAnimationFrame(this.hydrogenBoxFrame_);
+     this.callbackRouter_.removeListener(this.hydrogenCommandBarListenerId_!);
+   }
+@@ -851,6 +1091,9 @@ export class AppElement extends AppEleme
+     this.hydrogenBoxFrame_ = window.requestAnimationFrame(() => {
+       this.hydrogenBoxFrame_ = 0;
+       const box = this.shadowRoot.querySelector<HTMLElement>('#hydrogenSearch');
++      if (box) {
++        this.hydrogenPinFrom_(box);
++      }
+       const rect = box && box.getClientRects().length ?
+           box.getBoundingClientRect() :
+           null;
+@@ -866,6 +1109,21 @@ export class AppElement extends AppEleme
+     });
+   }
+ 
++  // The scroll at which the search box reaches 16 pixels from the top of the
++  // page and stays there (app.css). offsetTop ignores the pin's own move.
++  private hydrogenPinFrom_(box: HTMLElement) {
++    let top = 0;
++    let at: Element|null = box;
++    while (at instanceof HTMLElement && at !== this.$.rhsContent) {
++      top += at.offsetTop;
++      at = at.offsetParent;
++    }
++    const from = at === this.$.rhsContent ? `${Math.max(0, top - 16)}px` : '';
++    if (box.style.getPropertyValue('--hydrogen-pin-from') !== from) {
++      box.style.setProperty('--hydrogen-pin-from', from);
++    }
++  }
++
+   protected hydrogenLongDate_(): string {
+     return new Date().toLocaleDateString(
+         [], {weekday: 'long', day: 'numeric', month: 'long'});
+@@ -898,15 +1156,183 @@ export class AppElement extends AppEleme
+                                                                'cloud';
+   }
+ 
+-  protected hydrogenPatchTuesday_(): {days: number, date: string} {
+-    const today = new Date();
+-    today.setHours(0, 0, 0, 0);
+-    const tuesday = nextPatchTuesday(today);
+-    return {
+-      days: Math.round((tuesday.getTime() - today.getTime()) / 86400000),
+-      date: tuesday.toLocaleDateString(
+-          [], {weekday: 'short', day: 'numeric', month: 'short'}),
+-    };
++  // ----- The task list.
++
++  private hydrogenTasksCall_: HydrogenTasksCall =
++      async (method, path, body) => {
++    const sent = await this.pageHandler_.tasksRequest(
++        method, path,
++        body === undefined ? '' :
++            typeof body === 'string' ? body : JSON.stringify(body));
++    let json = null;
++    try {
++      json = JSON.parse(sent.body);
++    } catch {
++      // Not JSON: an Obsidian note, or an empty reply.
++    }
++    return {ok: sent.status >= 200 && sent.status < 300, text: sent.body, json};
++  };
++
++  protected hydrogenTaskService_(provider = this.hydrogenTasks_):
++      HydrogenTaskService|undefined {
++    return HYDROGEN_TASK_SERVICES[provider];
++  }
++
++  // The list as last read shows at once; then it is read again.
++  private hydrogenStartTasks_() {
++    const kept = JSON.parse(localStorage.getItem('hydrogenTasks') || '{}');
++    if (kept.provider === this.hydrogenTasks_ && kept.list) {
++      this.hydrogenTaskList_ = kept.list;
++      this.hydrogenTaskItems_ = kept.items || [];
++    }
++    this.hydrogenRefreshTasks_();
++    this.hydrogenTasksTimer_ = window.setInterval(() => {
++      if (document.visibilityState === 'visible') {
++        this.hydrogenRefreshTasks_();
++      }
++    }, HYDROGEN_TASKS_REFRESH_MS);
++    this.eventTracker_.add(document, 'visibilitychange', () => {
++      if (document.visibilityState === 'visible') {
++        this.hydrogenRefreshTasks_();
++      }
++    });
++  }
++
++  private hydrogenKeepTasks_() {
++    localStorage.setItem('hydrogenTasks', JSON.stringify({
++      provider: this.hydrogenTasks_,
++      list: this.hydrogenTaskList_,
++      items: this.hydrogenTaskItems_,
++    }));
++  }
++
++  private async hydrogenRefreshTasks_() {
++    const service = this.hydrogenTaskService_();
++    if (!service) {
++      return;
++    }
++    if (!this.hydrogenTaskList_) {
++      const lists = await service.lists(this.hydrogenTasksCall_);
++      if (!lists) {
++        this.hydrogenTaskError_ = `${service.name} didn't answer.`;
++        return;
++      }
++      if (lists.length === 1) {
++        this.hydrogenTaskList_ = lists[0]!;
++      } else {
++        this.hydrogenTaskLists_ = lists;
++        return;
++      }
++    }
++    const items =
++        await service.tasks(this.hydrogenTasksCall_, this.hydrogenTaskList_.id);
++    this.hydrogenTaskError_ =
++        items ? '' : `${service.name} didn't answer; showing the last list.`;
++    if (items) {
++      this.hydrogenTaskItems_ = items;
++      this.hydrogenKeepTasks_();
++    }
++  }
++
++  protected onHydrogenTaskServiceClick_(e: Event) {
++    const provider = (e.currentTarget as HTMLElement).dataset['provider']!;
++    this.hydrogenTaskError_ = '';
++    if (this.hydrogenTaskService_(provider)!.ask) {
++      this.hydrogenTaskAsk_ = provider;
++    } else {
++      this.hydrogenConnectTasks_(provider, '');
++    }
++  }
++
++  protected onHydrogenTaskSecretKeydown_(e: KeyboardEvent) {
++    const field = e.target as HTMLInputElement;
++    if (e.key === 'Enter' && field.value.trim()) {
++      this.hydrogenConnectTasks_(this.hydrogenTaskAsk_, field.value.trim());
++    } else if (e.key === 'Escape') {
++      this.hydrogenTaskAsk_ = '';
++    }
++  }
++
++  protected onHydrogenTaskConnectClick_() {
++    const field =
++        this.shadowRoot.querySelector<HTMLInputElement>('#hydrogenTaskSecret');
++    if (field?.value.trim()) {
++      this.hydrogenConnectTasks_(this.hydrogenTaskAsk_, field.value.trim());
++    }
++  }
++
++  private async hydrogenConnectTasks_(provider: string, secret: string) {
++    const {error} = await this.pageHandler_.connectTasks(provider, secret);
++    this.hydrogenTaskError_ = error;
++    if (error) {
++      return;
++    }
++    this.hydrogenTasks_ = provider;
++    this.hydrogenTaskAsk_ = '';
++    this.hydrogenTaskList_ = null;
++    this.hydrogenTaskLists_ = null;
++    this.hydrogenTaskItems_ = [];
++    this.hydrogenRefreshTasks_();
++  }
++
++  protected onHydrogenTaskListChange_(e: Event) {
++    const id = (e.target as HTMLSelectElement).value;
++    this.hydrogenTaskList_ =
++        this.hydrogenTaskLists_?.find(list => list.id === id) || null;
++    this.hydrogenTaskLists_ = null;
++    this.hydrogenTaskItems_ = [];
++    this.hydrogenRefreshTasks_();
++  }
++
++  protected onHydrogenChangeTaskListClick_() {
++    this.hydrogenTaskList_ = null;
++    this.hydrogenRefreshTasks_();
++  }
++
++  protected onHydrogenDisconnectTasksClick_() {
++    this.pageHandler_.disconnectTasks();
++    localStorage.removeItem('hydrogenTasks');
++    this.hydrogenTasks_ = '';
++    this.hydrogenTaskList_ = null;
++    this.hydrogenTaskLists_ = null;
++    this.hydrogenTaskItems_ = [];
++    this.hydrogenTaskError_ = '';
++  }
++
++  // Ticked tasks leave the list at once, and come back if the service refused.
++  protected async onHydrogenTaskChange_(e: Event) {
++    const box = e.target as HTMLInputElement;
++    const id = box.dataset['task'];
++    const task = this.hydrogenTaskItems_.find(each => each.id === id);
++    // The box stays for the next task in the list.
++    box.checked = false;
++    const service = this.hydrogenTaskService_();
++    if (!task || !service || !this.hydrogenTaskList_) {
++      return;
++    }
++    this.hydrogenTaskItems_ = this.hydrogenTaskItems_.filter(t => t !== task);
++    if (!await service.done(
++            this.hydrogenTasksCall_, this.hydrogenTaskList_.id, task)) {
++      this.hydrogenTaskError_ = `${service.name} didn't take that.`;
++    }
++    this.hydrogenRefreshTasks_();
++  }
++
++  protected async onHydrogenTaskAddKeydown_(e: KeyboardEvent) {
++    const field = e.target as HTMLInputElement;
++    const title = field.value.trim();
++    const service = this.hydrogenTaskService_();
++    if (e.key !== 'Enter' || !title || !service || !this.hydrogenTaskList_) {
++      return;
++    }
++    field.value = '';
++    this.hydrogenTaskItems_ =
++        [...this.hydrogenTaskItems_, {id: `new-${Date.now()}`, title}];
++    if (!await service.add(
++            this.hydrogenTasksCall_, this.hydrogenTaskList_.id, title)) {
++      this.hydrogenTaskError_ = `${service.name} didn't take that.`;
++    }
++    this.hydrogenRefreshTasks_();
+   }
+ 
+   protected onHydrogenNoteInput_(e: Event) {
+@@ -1029,17 +1455,23 @@ export class AppElement extends AppEleme
+     for (const wrapper of content.querySelectorAll<HTMLElement>(
+              '.hydrogen-part')) {
+       const part = wrapper.dataset['part']!;
+-      const shown = wrapper.firstElementChild?.getBoundingClientRect();
+-      if (layout[part] || !shown || !shown.width) {
++      const first = wrapper.firstElementChild as HTMLElement | null;
++      const shown = first?.getBoundingClientRect();
++      if (layout[part] || !first || !shown || !shown.width) {
+         continue;
+       }
++      // Placed, the clock has a fixed size (app.css): scale it to what shows.
++      const scale = part === 'clock' ?
++          parseFloat(getComputedStyle(first).fontSize) /
++              HYDROGEN_PLACED_CLOCK_PX :
++          1;
+       layout[part] = {
+         x: (shown.left + shown.width / 2 - box.left) / content.clientWidth,
+         y: (shown.top - box.top + content.scrollTop) / content.clientHeight,
+-        s: 1,
++        s: Math.round(scale * 100) / 100,
+       };
+       if (part === 'search') {
+-        layout[part].w = HYDROGEN_SEARCH_WIDTH.standard;
++        layout[part].w = Math.round(shown.width);
+       }
+     }
+     return layout;
+@@ -1203,8 +1635,11 @@ export class AppElement extends AppEleme
+ 
+   // "Gemini said" and the like, as some pages start their answer.
+   protected hydrogenAnswer_(summary: HydrogenSummary): string {
++    // Answers read before citation chips were left out (ai_services.cc) end a
++    // cited sentence with the site's name and a line holding just its icon.
+     return (summary.text || '')
+         .replace(/^\s*[\p{L} .-]{1,24} said\s*:?\s*\n+/u, '')
++        .replace(/\n[^\n]{1,40}\n\s*[^\p{L}\p{N}\p{P}\s]\s*(?=\n|$)/gu, '')
+         .trim();
+   }
+ 
+@@ -1464,6 +1899,11 @@ export class AppElement extends AppEleme
+   override updated(changedProperties: PropertyValues<this>) {
+     super.updated(changedProperties);
+     this.scheduleHydrogenBoxReport_();
++    // The bento's tiles, as they come and go; observing one twice is harmless.
++    this.shadowRoot
++        .querySelectorAll<HTMLElement>(
++            '#hydrogenBento > .hydrogen-tile, #hydrogenBento > .hydrogen-part > :first-child')
++        .forEach(tile => this.hydrogenTileObserver_.observe(tile));
+ 
+     const changedPrivateProperties =
+         changedProperties as Map<PropertyKey, unknown>;
+--- a/ui/webui/resources/css/text_defaults_md.css
++++ b/ui/webui/resources/css/text_defaults_md.css
+@@ -36,6 +36,30 @@
+ }
+ </if>
+ 
++/* Hydrogen: titles are in Sora (cr-toolbar, Settings' sections and pages);
++ * --hydrogen-title-font carries it into their shadow trees. */
++@font-face {
++  font-display: swap;
++  font-family: Sora;
++  font-style: normal;
++  font-weight: 300 700;
++  src: url(//resources/roboto/sora-latin-ext.woff2) format('woff2');
++  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
++}
++
++@font-face {
++  font-display: swap;
++  font-family: Sora;
++  font-style: normal;
++  font-weight: 300 700;
++  src: url(//resources/roboto/sora-latin.woff2) format('woff2');
++  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
++}
++
++html {
++  --hydrogen-title-font: Sora, $i18nRaw{fontfamilyMd};
++}
++
+ body {
+   font-family: $i18nRaw{fontfamilyMd};
+   font-size: 81.25%;
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -271,6 +271,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kHomeWeatherPlacePref] =
+       settings_api::PrefType::kString;
++  (*s_allowlist)[::hydrogen::kHomeWeatherColourPref] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kHomeBackgroundPref] =
+       settings_api::PrefType::kNumber;
+   (*s_allowlist)[::hydrogen::kHomeBackgroundImagePref] =
+--- a/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.html.ts
++++ b/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.html.ts
+@@ -208,6 +208,10 @@ export function getHtml(this: SettingsHy
+           .value="${this.hydrogenHomePlacePref_?.value ?? ''}"
+           @change="${this.onHydrogenTextChange_}">
+     </div>
++    <settings-toggle-button pref-key="hydrogen.home.weather_colour"
++        label="Colourful weather icons"
++        ?hidden="${!this.hydrogenHomeWeatherPref_?.value}">
++    </settings-toggle-button>
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">Background</div>
+       <settings-dropdown-menu id="hydrogenHomeBackground"
+--- a/chrome/browser/resources/settings/settings_page/settings_section.css
++++ b/chrome/browser/resources/settings/settings_page/settings_section.css
+@@ -25,6 +25,7 @@
+   /* Hydrogen: titles as on the setup pages, large with tight letters. */
+   #title {
+     color: var(--hydrogen-text, inherit);
++    font-family: var(--hydrogen-title-font, inherit);
+     font-size: 22px;
+     font-weight: 600;
+     letter-spacing: -0.02em;
+@@ -70,6 +71,7 @@
+ /* Hydrogen: titles as on the setup pages, large with tight letters. */
+ #header .title {
+   color: var(--hydrogen-text, var(--cr-primary-text-color));
++  font-family: var(--hydrogen-title-font, inherit);
+   font-size: 22px;
+   font-weight: 600;
+   letter-spacing: -0.02em;
+--- a/chrome/browser/resources/settings/settings_page/settings_subpage.css
++++ b/chrome/browser/resources/settings/settings_page/settings_subpage.css
+@@ -117,6 +117,8 @@
+ }
+ 
+ .cr-title-text {
++  /* Hydrogen: Sora (text_defaults_md.css). */
++  font-family: var(--hydrogen-title-font, inherit);
+   /* Title should stay on one line. */
+   white-space: nowrap;
+   /* Show ellipsis if title would overflow. */
+--- a/chrome/browser/ui/webui/new_tab_page/BUILD.gn
++++ b/chrome/browser/ui/webui/new_tab_page/BUILD.gn
+@@ -85,6 +85,7 @@ source_set("impl") {
+     "//chrome/app:generated_resources_grit",
+     "//chrome/browser/hydrogen:ai_services",
+     "//chrome/browser/hydrogen:prefs",
++    "//chrome/browser/hydrogen:tasks",
+     "//chrome/browser/hydrogen:window_features",
+     "//chrome/app/theme:theme_resources",
+     "//chrome/browser:browser_features",
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
+@@ -234,6 +234,15 @@ interface PageHandler {
+   // Hydrogen: the hosts of the profile's open tabs, one per tab, not counting
+   // Essentials and pinned rows; for the greeting.
+   GetOpenTabHosts() => (array<string> hosts);
++  // Hydrogen: the task list (see hydrogen/tasks.h). Connects `provider` with
++  // `secret` (a token or a note's path) or a sign-in pop-up; `error` is empty
++  // once connected.
++  ConnectTasks(string provider, string secret) => (string error);
++  DisconnectTasks();
++  // `method` on `path` under the connected service's API, with a JSON body.
++  // `status` is 0 when nothing was sent.
++  TasksRequest(string method, string path, string body)
++      => (int32 status, string body);
+ 
+   // ======= METRICS =======
+   // Logs that the One Google Bar was added to the DOM / loaded in an iframe at
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
+@@ -44,6 +44,7 @@
+ #include "chrome/browser/desktop_to_mobile_promos/promos_utils.h"
+ #include "chrome/browser/enterprise/util/managed_browser_utils.h"
+ #include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/hydrogen/tasks.h"
+ #include "chrome/browser/hydrogen/window_features.h"
+ #include "content/public/browser/render_widget_host_view.h"
+ #include "ui/gfx/geometry/rect_f.h"
+@@ -939,6 +940,23 @@ void NewTabPageHandler::ReportSearchBox(
+       gfx::RectF(x * zoom, y * zoom, width * zoom, height * zoom));
+ }
+ 
++void NewTabPageHandler::ConnectTasks(const std::string& provider,
++                                     const std::string& secret,
++                                     ConnectTasksCallback callback) {
++  hydrogen::ConnectTasks(*web_contents_, provider, secret, std::move(callback));
++}
++
++void NewTabPageHandler::DisconnectTasks() {
++  hydrogen::DisconnectTasks(*profile_);
++}
++
++void NewTabPageHandler::TasksRequest(const std::string& method,
++                                     const std::string& path,
++                                     const std::string& body,
++                                     TasksRequestCallback callback) {
++  hydrogen::TasksRequest(*profile_, method, path, body, std::move(callback));
++}
++
+ void NewTabPageHandler::GetOpenTabHosts(GetOpenTabHostsCallback callback) {
+   std::move(callback).Run(hydrogen::GetOpenTabHosts(profile_));
+ }
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
+@@ -139,6 +139,14 @@ class NewTabPageHandler
+   void FetchWeather(const std::string& url,
+                     FetchWeatherCallback callback) override;
+   void SaveHomeLayout(const std::string& layout) override;
++  void ConnectTasks(const std::string& provider,
++                    const std::string& secret,
++                    ConnectTasksCallback callback) override;
++  void DisconnectTasks() override;
++  void TasksRequest(const std::string& method,
++                    const std::string& path,
++                    const std::string& body,
++                    TasksRequestCallback callback) override;
+   void GetBackgroundPicture(uint32_t index,
+                             GetBackgroundPictureCallback callback) override;
+   void ReportSearchBox(double x,
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
+@@ -33,6 +33,7 @@
+ #include "chrome/browser/hydrogen/ai_prompt.h"
+ #include "chrome/browser/hydrogen/ai_services.h"
+ #include "chrome/browser/hydrogen/prefs.h"
++#include "chrome/browser/hydrogen/tasks.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/buildflags.h"
+ #include "chrome/browser/contextual_search/contextual_search_service_factory.h"
+@@ -286,6 +287,18 @@ void AddHydrogenHomeData(Profile& profil
+            prefs->GetBoolean(hydrogen::kHomeWeatherPref)
+                ? prefs->GetString(hydrogen::kHomeWeatherPlacePref)
+                : std::string());
++  // The task list's service, and the services this build can connect.
++  dict.Set("hydrogenTasks", prefs->GetString(hydrogen::kHomeTasksPref));
++  base::ListValue tasks_services;
++  for (const char* provider :
++       {"obsidian", "todoist", "notion", "google", "microsoft"}) {
++    if (hydrogen::TasksProviderAvailable(provider)) {
++      tasks_services.Append(provider);
++    }
++  }
++  dict.Set("hydrogenTasksServices", std::move(tasks_services));
++  dict.Set("hydrogenWeatherColour",
++           prefs->GetBoolean(hydrogen::kHomeWeatherColourPref));
+   dict.Set("hydrogenBackground",
+            prefs->GetInteger(hydrogen::kHomeBackgroundPref));
+   dict.Set("hydrogenBackgroundImage",
+--- a/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar.css
++++ b/ui/webui/resources/cr_elements/cr_toolbar/cr_toolbar.css
+@@ -27,6 +27,8 @@
+ 
+ h1 {
+   flex: 1;
++  /* Hydrogen: Sora where the page has it (text_defaults_md.css). */
++  font-family: var(--hydrogen-title-font, inherit);
+   font-size: 170%;
+   font-weight: var(--cr-toolbar-header-font-weight, 500);
+   letter-spacing: .25px;
