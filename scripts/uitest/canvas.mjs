@@ -49,15 +49,18 @@ check('arranging shows a frame per part',
       await page.evaluate(`${app}.querySelectorAll('.hydrogen-frame').length`) >= 5);
 shot('arrange');
 
-// Clock: 200 pixels right; search box: 100 pixels down and wider; greeting hidden.
+// Clock: 200 pixels away from the page's middle (where it would snap);
+// search box: wider, then 100 pixels down (widened first, as the tiles below
+// would take a drag on its corner); greeting hidden.
 const clock = await rect('[data-frame="clock"]');
-await drag(clock.cx, clock.y + 20, clock.cx + 200, clock.y + 20);
+const dx = clock.cx < width / 2 ? -200 : 200;
+await drag(clock.cx, clock.y + 20, clock.cx + dx, clock.y + 20);
 const clockAfter = await rect('#hydrogenClock');
-check('the clock follows the pointer', Math.abs(clockAfter.cx - (clock.cx + 200)) < 3, { clock, clockAfter });
+check('the clock follows the pointer', Math.abs(clockAfter.cx - (clock.cx + dx)) < 3, { clock, clockAfter });
 const search = await rect('[data-frame="search"]');
-await drag(search.cx, search.y + 30, search.cx, search.y + 130);
-const corner = await rect('[data-frame="search"]');
-await drag(corner.x + corner.w - 4, corner.y + corner.h - 4, corner.x + corner.w + 96, corner.y + corner.h - 4);
+await drag(search.x + search.w - 4, search.y + search.h - 4, search.x + search.w + 96, search.y + search.h - 4);
+const widened = await rect('[data-frame="search"]');
+await drag(widened.cx, widened.y + 30, widened.cx, widened.y + 130);
 const searchAfter = await rect('#hydrogenSearch');
 check('the search box moved down and widened',
       Math.abs(searchAfter.y - (search.y + 8 + 100)) < 3 && searchAfter.w > search.w, { search, searchAfter });

@@ -1,0 +1,2256 @@
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -355,8 +355,11 @@ source_set("window_features") {
+     "//chrome/browser/sessions",
+     "//chrome/browser/tab_group_sync:factories",
+     "//chrome/browser/ui/browser_window",
++    "//chrome/app:command_ids",
++    "//chrome/browser/ui:browser_commands",
+     "//chrome/browser/ui/tabs:tab_strip",
+     "//chrome/browser/ui/views/frame:browser_view_header",
++    "//chrome/browser/ui/views/frame:toolbar_button_provider",
+     "//chrome/common:constants",
+     "//components/content_settings/core/browser",
+     "//components/content_settings/core/common",
+@@ -373,6 +376,7 @@ source_set("window_features") {
+     "//ui/aura",
+     "//ui/base",
+     "//ui/gfx",
++    "//ui/views",
+     "//url",
+   ]
+ }
+--- a/chrome/browser/hydrogen/ai_services.cc
++++ b/chrome/browser/hydrogen/ai_services.cc
+@@ -8,10 +8,12 @@
+ #include <map>
+ #include <memory>
+ #include <optional>
++#include <set>
+ #include <utility>
+ #include <vector>
+ 
+ #include "base/barrier_closure.h"
++#include "base/callback_list.h"
+ #include "base/functional/bind.h"
+ #include "base/functional/callback_helpers.h"
+ #include "base/json/json_writer.h"
+@@ -42,6 +44,7 @@
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "components/search_engines/template_url.h"
+ #include "components/search_engines/template_url_service.h"
++#include "content/public/browser/navigation_handle.h"
+ #include "content/public/browser/render_frame_host.h"
+ #include "content/public/browser/render_widget_host.h"
+ #include "content/public/browser/storage_partition.h"
+@@ -75,6 +78,79 @@ std::map<std::u16string, base::WeakPtr<c
+   return *popups;
+ }
+ 
++// Told when a sign-in may have changed, e.g. the setup page.
++base::RepeatingClosureList& AiLoginObservers() {
++  static base::NoDestructor<base::RepeatingClosureList> observers;
++  return *observers;
++}
++
++// The assistants that no cookie tells about, that the user signed in to in a
++// pop-up during this run.
++// shortcut: forgotten on restart and not cleared on sign-out; keep it in a
++// pref if the setup page needs it after a restart.
++std::set<std::u16string>& SignedInHere() {
++  static base::NoDestructor<std::set<std::u16string>> keywords;
++  return *keywords;
++}
++
++void ClosePopup(const std::u16string& keyword) {
++  auto popup = LoginPopups().find(keyword);
++  if (popup == LoginPopups().end()) {
++    return;
++  }
++  if (popup->second) {
++    popup->second->ClosePage();
++  }
++  LoginPopups().erase(popup);
++}
++
++// Watches a sign-in pop-up, so that it closes and the setup page updates as
++// soon as the user is signed in, not only when the page looks again.
++class LoginWatch : public content::WebContentsObserver,
++                   public content::WebContentsUserData<LoginWatch> {
++ public:
++  ~LoginWatch() override = default;
++
++ private:
++  LoginWatch(content::WebContents* contents, std::u16string keyword)
++      : content::WebContentsObserver(contents),
++        content::WebContentsUserData<LoginWatch>(*contents),
++        keyword_(std::move(keyword)) {}
++  friend content::WebContentsUserData<LoginWatch>;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++
++  void DidFinishNavigation(content::NavigationHandle* navigation) override {
++    const AiService* const service = FindAiService(keyword_);
++    if (!service || service->site || !navigation->IsInPrimaryMainFrame() ||
++        !navigation->HasCommitted()) {
++      return;
++    }
++    // shortcut: with no cookie to tell, coming back to the assistant's page
++    // after signing in on another site (Microsoft, Google) counts as signed
++    // in; a sign-in that stays on one page isn't seen. Find a cookie for
++    // each if users miss it.
++    if (navigation->GetURL().host() != GURL(service->login_url).host()) {
++      left_ = true;
++    } else if (left_) {
++      SignedInHere().insert(keyword_);
++      ClosePopup(keyword_);
++    }
++  }
++
++  void DidStopLoading() override {
++    GetAiLoginStatus(
++        *Profile::FromBrowserContext(web_contents()->GetBrowserContext()),
++        base::BindOnce([](base::DictValue) { AiLoginObservers().Notify(); }));
++  }
++
++  void WebContentsDestroyed() override { AiLoginObservers().Notify(); }
++
++  const std::u16string keyword_;
++  bool left_ = false;
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(LoginWatch);
++
+ // The page that asks `prompt` of the assistant with `keyword`: its site
+ // search's, which the user may have edited, else Hydrogen's own.
+ GURL PromptUrl(Profile& profile,
+@@ -469,21 +545,43 @@ void OpenAiLogin(Profile& profile, std::
+   if (!service) {
+     return;
+   }
+-  base::WeakPtr<content::WebContents>& popup =
+-      LoginPopups()[service->keyword];
+-  if (popup) {
++  if (const auto open = LoginPopups().find(service->keyword);
++      open != LoginPopups().end() && open->second) {
+     return;
+   }
+-  NavigateParams params(&profile, GURL(service->login_url),
+-                        ui::PAGE_TRANSITION_LINK);
+-  params.disposition = WindowOpenDisposition::kNewPopup;
+-  params.window_action = NavigateParams::WindowAction::kShowWindow;
+-  params.window_features.bounds = gfx::Rect(0, 0, 520, 720);
+-  params.window_features.has_width = params.window_features.has_height = true;
+-  Navigate(&params);
+-  if (params.navigated_or_inserted_contents) {
+-    popup = params.navigated_or_inserted_contents->GetWeakPtr();
+-  }
++  // Signed in already, the pop-up shows the account and stays open.
++  GetAiLoginStatus(
++      profile,
++      base::BindOnce(
++          [](base::WeakPtr<Profile> profile, const AiService* service,
++             base::DictValue status) {
++            if (!profile) {
++              return;
++            }
++            const std::u16string keyword = service->keyword;
++            const bool signed_in =
++                status.FindBool(base::UTF16ToUTF8(keyword)).value_or(false);
++            NavigateParams params(profile.get(), GURL(service->login_url),
++                                  ui::PAGE_TRANSITION_LINK);
++            params.disposition = WindowOpenDisposition::kNewPopup;
++            params.window_action = NavigateParams::WindowAction::kShowWindow;
++            params.window_features.bounds = gfx::Rect(0, 0, 520, 720);
++            params.window_features.has_width =
++                params.window_features.has_height = true;
++            Navigate(&params);
++            content::WebContents* const popup =
++                params.navigated_or_inserted_contents;
++            if (popup && !signed_in) {
++              LoginPopups()[keyword] = popup->GetWeakPtr();
++              LoginWatch::CreateForWebContents(popup, keyword);
++            }
++          },
++          profile.GetWeakPtr(), service));
++}
++
++base::CallbackListSubscription AddAiLoginObserver(
++    base::RepeatingClosure observer) {
++  return AiLoginObservers().Add(std::move(observer));
+ }
+ 
+ void GetAiLoginStatus(Profile& profile,
+@@ -498,6 +596,9 @@ void GetAiLoginStatus(Profile& profile,
+                    std::move(callback).Run(std::move(status->data));
+                  },
+                  status, std::move(callback)));
++  for (const std::u16string& keyword : SignedInHere()) {
++    status->data.Set(base::UTF16ToUTF8(keyword), true);
++  }
+   network::mojom::CookieManager* const cookies =
+       profile.GetDefaultStoragePartition()->GetCookieManagerForBrowserProcess();
+   for (const AiService& service : AiServices()) {
+@@ -524,12 +625,8 @@ void GetAiLoginStatus(Profile& profile,
+                   });
+               status->data.Set(base::UTF16ToUTF8(service->keyword), signed_in);
+               // Signed in: the pop-up has done its job.
+-              auto popup = LoginPopups().find(service->keyword);
+-              if (signed_in && popup != LoginPopups().end()) {
+-                if (popup->second) {
+-                  popup->second->ClosePage();
+-                }
+-                LoginPopups().erase(popup);
++              if (signed_in) {
++                ClosePopup(service->keyword);
+               }
+               done.Run();
+             },
+--- a/chrome/browser/hydrogen/ai_services.h
++++ b/chrome/browser/hydrogen/ai_services.h
+@@ -8,6 +8,7 @@
+ #include <string>
+ #include <string_view>
+ 
++#include "base/callback_list.h"
+ #include "base/functional/callback_forward.h"
+ #include "base/values.h"
+ 
+@@ -20,9 +21,15 @@ class WebContents;
+ namespace hydrogen {
+ 
+ // Opens the sign-in page of the assistant with `keyword` in a pop-up window.
+-// The pop-up closes once GetAiLoginStatus() finds the user signed in.
++// The pop-up closes once the user is signed in; if they already are, it shows
++// their account and stays.
+ void OpenAiLogin(Profile& profile, std::u16string_view keyword);
+ 
++// Runs `observer` when a sign-in pop-up has loaded a page or closed, as the
++// sign-ins may have changed.
++base::CallbackListSubscription AddAiLoginObserver(
++    base::RepeatingClosure observer);
++
+ // Whether the user is signed in to each assistant whose cookie tells, by
+ // keyword. Assistants that can't be told are missing.
+ void GetAiLoginStatus(Profile& profile,
+--- a/chrome/browser/hydrogen/folder_sync.cc
++++ b/chrome/browser/hydrogen/folder_sync.cc
+@@ -407,7 +407,8 @@ std::optional<base::Time> TimeAt(const b
+ }
+ 
+ // The hash of what workspaces hold, without what changes by itself: page
+-// titles, such as an unread count, and when they were written.
++// titles, such as an unread count, when tabs were last used, and when they
++// were written.
+ std::string WorkspacesHash(const base::DictValue& workspaces) {
+   base::DictValue shape = workspaces.Clone();
+   shape.Remove("at");
+@@ -421,6 +422,7 @@ std::string WorkspacesHash(const base::D
+       for (base::Value& tab : *tabs) {
+         if (tab.is_dict()) {
+           tab.GetDict().Remove("title");
++          tab.GetDict().Remove("last_active");
+         }
+       }
+     }
+--- a/chrome/browser/hydrogen/tab_housekeeper.cc
++++ b/chrome/browser/hydrogen/tab_housekeeper.cc
+@@ -18,6 +18,7 @@
+ #include "chrome/browser/hydrogen/prefs.h"
+ #include "chrome/browser/hydrogen/site.h"
+ #include "chrome/browser/hydrogen/tint_controller.h"
++#include "chrome/browser/hydrogen/workspaces.h"
+ #include "ui/gfx/range/range.h"
+ #include "chrome/browser/performance_manager/policies/discard_eligibility_policy.h"
+ #include "chrome/browser/resource_coordinator/lifecycle_unit_state.mojom-shared.h"
+@@ -196,7 +197,7 @@ bool TabHousekeeper::MayClose(int index,
+     return false;
+   }
+   content::WebContents* const contents = model_->GetWebContentsAt(index);
+-  const base::Time last_active = contents->GetLastActiveTime();
++  const base::Time last_active = TabLastUsed(contents);
+   if (last_active.is_null() ||
+       base::Time::Now() - last_active < unused_for) {
+     return false;
+--- a/chrome/browser/hydrogen/window_features.cc
++++ b/chrome/browser/hydrogen/window_features.cc
+@@ -15,6 +15,7 @@
+ 
+ #include "base/command_line.h"
+ #include "base/functional/bind.h"
++#include "base/functional/callback_helpers.h"
+ #include "base/location.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/no_destructor.h"
+@@ -33,7 +34,9 @@
+ #include "chrome/browser/hydrogen/tint_controller.h"
+ #include "chrome/browser/hydrogen/ai_keywords.h"
+ #include "chrome/browser/profiles/profile.h"
++#include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/sessions/exit_type_service.h"
++#include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface_iterator.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+@@ -41,6 +44,7 @@
+ #include "chrome/browser/ui/tabs/tab_strip_model_observer.h"
+ #include "content/public/browser/web_contents.h"
+ #include "chrome/browser/ui/views/frame/browser_view.h"
++#include "chrome/browser/ui/views/frame/toolbar_button_provider.h"
+ #include "chrome/common/pref_names.h"
+ #include "components/content_settings/core/browser/host_content_settings_map.h"
+ #include "components/content_settings/core/common/content_settings_pattern.h"
+@@ -48,7 +52,10 @@
+ #include "components/prefs/scoped_user_pref_update.h"
+ #include "ui/actions/actions.h"
+ #include "ui/base/class_property.h"
++#include "ui/base/models/dialog_model.h"
+ #include "ui/gfx/geometry/rect_f.h"
++#include "ui/views/bubble/bubble_dialog_delegate_view.h"
++#include "ui/views/bubble/bubble_dialog_model_host.h"
+ #include "url/gurl.h"
+ 
+ namespace hydrogen {
+@@ -347,4 +354,41 @@ void DetachWindowFeatures(BrowserView& b
+   browser_view.ClearProperty(kWindowFeaturesKey);
+ }
+ 
++void ShowUpdateReadyNotice() {
++  static bool shown = false;
++  BrowserWindowInterface* const browser =
++      GetLastActiveBrowserWindowInterfaceWithAnyProfile();
++  ToolbarButtonProvider* const toolbar =
++      browser ? ToolbarButtonProvider::From(browser) : nullptr;
++  if (shown || !toolbar) {
++    return;
++  }
++  shown = true;
++  // Relaunches the way the app menu's "Relaunch to update" does.
++  auto relaunch = base::BindOnce(
++      [](base::WeakPtr<BrowserWindowInterface> browser) {
++        if (browser) {
++          chrome::ExecuteCommand(browser.get(), IDC_UPGRADE_DIALOG);
++        }
++      },
++      browser->GetWeakPtr());
++  views::BubbleDialogDelegate::CreateBubbleDeprecated(
++      std::make_unique<views::BubbleDialogModelHost>(
++          ui::DialogModel::Builder()
++              .SetTitle(u"Hydrogen is ready to update")
++              .AddParagraph(ui::DialogModelLabel(
++                  u"Relaunch to finish. Your tabs come back as they were."))
++              .AddOkButton(std::move(relaunch),
++                           ui::DialogModel::Button::Params().SetLabel(
++                               u"Relaunch"))
++              .AddCancelButton(base::DoNothing(),
++                               ui::DialogModel::Button::Params().SetLabel(
++                                   u"Later"))
++              .Build(),
++          toolbar->GetBubbleAnchor(std::nullopt),
++          views::BubbleBorder::TOP_RIGHT),
++      views::Widget::InitParams::NATIVE_WIDGET_OWNS_WIDGET)
++      ->Show();
++}
++
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/window_features.h
++++ b/chrome/browser/hydrogen/window_features.h
+@@ -52,6 +52,10 @@ using NewTabPageCoveredCallback =
+ base::CallbackListSubscription AddNewTabPageCoveredCallback(
+     NewTabPageCoveredCallback callback);
+ 
++// A pop-up below the toolbar of the last used window, once per run, that the
++// downloaded update needs a relaunch.
++void ShowUpdateReadyNotice();
++
+ }  // namespace hydrogen
+ 
+ #endif  // CHROME_BROWSER_HYDROGEN_WINDOW_FEATURES_H_
+--- a/chrome/browser/hydrogen/workspaces.cc
++++ b/chrome/browser/hydrogen/workspaces.cc
+@@ -34,6 +34,7 @@
+ #include "content/public/browser/navigation_entry.h"
+ #include "content/public/browser/visibility.h"
+ #include "content/public/browser/web_contents.h"
++#include "content/public/browser/web_contents_user_data.h"
+ #include "url/gurl.h"
+ 
+ namespace hydrogen {
+@@ -51,6 +52,9 @@ constexpr char kActive[] = "active";
+ constexpr char kToken[] = "token";
+ constexpr char kGroup[] = "group";
+ constexpr char kColor[] = "color";
++// When the tab was last used, in milliseconds since 1970, on whichever
++// computer used it last; auto-close goes by it.
++constexpr char kLastActive[] = "last_active";
+ constexpr char kSyncEssentials[] = "sync_essentials";
+ constexpr char kSyncPinned[] = "sync_pinned";
+ constexpr char kSpaces[] = "spaces";
+@@ -140,6 +144,39 @@ void Freeze(content::WebContents* conten
+   contents->SetPageFrozen(true);
+ }
+ 
++// When another computer last used a tab that is open here too, if later
++// than here: such a tab isn't unused while the other computer uses it.
++class SyncedUse : public content::WebContentsUserData<SyncedUse> {
++ public:
++  base::Time time;
++
++ private:
++  explicit SyncedUse(content::WebContents* contents)
++      : content::WebContentsUserData<SyncedUse>(*contents) {}
++  friend content::WebContentsUserData<SyncedUse>;
++  WEB_CONTENTS_USER_DATA_KEY_DECL();
++};
++
++WEB_CONTENTS_USER_DATA_KEY_IMPL(SyncedUse);
++
++// The last use a record carries; null without one. Never in the future, so
++// that a computer with a clock ahead can't keep a tab open.
++base::Time RecordLastActive(const base::DictValue& record) {
++  const std::optional<double> ms = record.FindDouble(kLastActive);
++  return ms ? std::min(base::Time::FromMillisecondsSinceUnixEpoch(*ms),
++                       base::Time::Now())
++            : base::Time();
++}
++
++// When the tab at index was last used, as records carry it: the showing tab
++// is in use now.
++double LastActiveMs(TabStripModel* model, int index) {
++  return (model->IsTabInForeground(index)
++              ? base::Time::Now()
++              : TabLastUsed(model->GetWebContentsAt(index)))
++      .InMillisecondsFSinceUnixEpoch();
++}
++
+ // The page a tab shows, also while it's unloaded.
+ GURL PageUrl(content::WebContents* contents) {
+   const content::NavigationEntry* const entry =
+@@ -237,7 +274,8 @@ void Regroup(TabStripModel* model,
+ // What sync carries of a page record: a web page with its title and group.
+ std::optional<base::DictValue> SyncedPage(const GURL& url,
+                                           const std::string& title,
+-                                          const base::DictValue& group) {
++                                          const base::DictValue& group,
++                                          std::optional<double> last_active) {
+   if (!url.SchemeIsHTTPOrHTTPS()) {
+     return std::nullopt;
+   }
+@@ -246,6 +284,9 @@ std::optional<base::DictValue> SyncedPag
+   if (!group.empty()) {
+     page.Set(kGroup, group.Clone());
+   }
++  if (last_active) {
++    page.Set(kLastActive, *last_active);
++  }
+   return page;
+ }
+ 
+@@ -354,16 +395,23 @@ void MirrorPages(Profile* profile,
+     const auto match = std::ranges::find_if(open, [&](const Open& tab) {
+       return !tab.matched && tab.url == page_url.spec();
+     });
++    const base::Time last_active = RecordLastActive(page);
+     if (match != open.end()) {
+       match->matched = true;
++      if (tabs::TabInterface* const tab = match->handle.Get();
++          tab && last_active > TabLastUsed(tab->GetContents())) {
++        SyncedUse::CreateForWebContents(tab->GetContents());
++        SyncedUse::FromWebContents(tab->GetContents())->time = last_active;
++      }
+       wanted.emplace_back(match->handle,
+                           group ? group->Clone() : base::DictValue());
+       continue;
+     }
++    // A tab that comes from another computer is as old there as here.
+     content::WebContents* const contents = chrome::AddDeferredTab(
+         browser, page_url,
+         title ? base::UTF8ToUTF16(*title) : std::u16string(), model->count(),
+-        /*pin=*/false);
++        /*pin=*/false, /*extra_data=*/{}, last_active);
+     if (tabs::TabInterface* const tab =
+             tabs::TabInterface::MaybeGetFromContents(contents)) {
+       wanted.emplace_back(tab->GetHandle(),
+@@ -407,6 +455,12 @@ void MirrorPages(Profile* profile,
+ 
+ }  // namespace
+ 
++base::Time TabLastUsed(content::WebContents* contents) {
++  const SyncedUse* const synced = SyncedUse::FromWebContents(contents);
++  const base::Time here = contents->GetLastActiveTime();
++  return synced ? std::max(here, synced->time) : here;
++}
++
+ std::vector<WorkspaceInfo> GetWorkspaces(Profile* profile) {
+   std::vector<WorkspaceInfo> workspaces;
+   for (const base::Value& space : Load(profile->GetPrefs())) {
+@@ -670,7 +724,7 @@ base::DictValue SnapshotWorkspaces(Profi
+           content::WebContents* const contents = model->GetWebContentsAt(i);
+           if (std::optional<base::DictValue> page = SyncedPage(
+                   PageUrl(contents), base::UTF16ToUTF8(contents->GetTitle()),
+-                  GroupRecord(model, i))) {
++                  GroupRecord(model, i), LastActiveMs(model, i))) {
+             tabs.Append(std::move(*page));
+           }
+         }
+@@ -686,7 +740,8 @@ base::DictValue SnapshotWorkspaces(Profi
+         if (std::optional<base::DictValue> page =
+                 SyncedPage(GURL(url ? *url : std::string()),
+                            title ? *title : std::string(),
+-                           group ? group->Clone() : base::DictValue())) {
++                           group ? group->Clone() : base::DictValue(),
++                           record.GetDict().FindDouble(kLastActive))) {
+           tabs.Append(std::move(*page));
+         }
+       }
+@@ -897,7 +952,7 @@ int WorkspaceController::Bring(const std
+       content::WebContents* const contents = chrome::AddDeferredTab(
+           &browser_.get(), page_url,
+           title ? base::UTF8ToUTF16(*title) : std::u16string(), model->count(),
+-          /*pin=*/false);
++          /*pin=*/false, /*extra_data=*/{}, RecordLastActive(record));
+       *brought = true;
+       if (record.FindBool(kActive).value_or(false)) {
+         activate = model->GetIndexOfWebContents(contents);
+@@ -951,7 +1006,8 @@ void WorkspaceController::Swap(const std
+                                    .Set(kUrl, url.spec())
+                                    .Set(kTitle, contents->GetTitle())
+                                    .Set(kActive, tab_leaving.active)
+-                                   .Set(kToken, tab_leaving.token);
++                                   .Set(kToken, tab_leaving.token)
++                                   .Set(kLastActive, LastActiveMs(model, i));
+       if (!tab_leaving.group.empty()) {
+         record.Set(kGroup, tab_leaving.group.Clone());
+       }
+--- a/chrome/browser/hydrogen/workspaces.h
++++ b/chrome/browser/hydrogen/workspaces.h
+@@ -96,7 +96,7 @@ void SetWorkspacePinSync(Profile* profil
+ 
+ // The profile's workspaces as folder sync writes them: {"spaces": [{"id",
+ // "name", "emoji", "sync_essentials", "sync_pinned", "tabs": [{"url", "title",
+-// "group"}], "pins": [...]}]}, the showing one's tabs from all its windows.
++// "group", "last_active"}], "pins": [...]}]}, the showing one's tabs from all its windows.
+ // Only web pages; Essentials and pinned lists only where the workspace syncs
+ // them.
+ base::DictValue SnapshotWorkspaces(Profile* profile);
+@@ -110,6 +110,11 @@ base::DictValue SnapshotWorkspaces(Profi
+ // applied, e.g. without a window.
+ bool ApplyWorkspaces(Profile* profile, const base::DictValue& synced);
+ 
++// When the tab was last used here, or on another computer that synced it
++// later. Auto-close goes by this, so that a tab doesn't start over as new
++// each time sync brings it back.
++base::Time TabLastUsed(content::WebContents* contents);
++
+ // The row of workspaces at the very bottom of the sidebar.
+ std::unique_ptr<views::View> CreateWorkspaceSwitcher(
+     BrowserWindowInterface* browser);
+--- a/chrome/browser/ui/browser_tabrestore.cc
++++ b/chrome/browser/ui/browser_tabrestore.cc
+@@ -329,7 +329,8 @@ WebContents* AddDeferredTab(
+     const std::u16string& title,
+     int tab_index,
+     bool pin,
+-    const std::map<std::string, std::string>& extra_data) {
++    const std::map<std::string, std::string>& extra_data,
++    base::Time last_active_time) {
+   SerializedNavigationEntry navigation;
+   navigation.set_index(0);
+   navigation.set_virtual_url(url);
+@@ -338,8 +339,8 @@ WebContents* AddDeferredTab(
+       browser, base::span_from_ref(navigation), tab_index,
+       /*selected_navigation=*/0, /*extension_app_id=*/std::string(),
+       /*group=*/std::nullopt, /*select=*/false, pin,
+-      /*last_active_time_ticks=*/base::TimeTicks(),
+-      /*last_active_time=*/base::Time(), /*storage_namespace=*/nullptr,
++      /*last_active_time_ticks=*/base::TimeTicks(), last_active_time,
++      /*storage_namespace=*/nullptr,
+       /*user_agent_override=*/sessions::SerializedUserAgentOverride(),
+       extra_data, /*from_session_restore=*/false,
+       /*is_active_browser=*/std::nullopt,
+--- a/chrome/browser/ui/browser_tabrestore.h
++++ b/chrome/browser/ui/browser_tabrestore.h
+@@ -74,14 +74,16 @@ content::WebContents* AddRestoredTab(
+ // Adds a background tab at tab_index that shows url, with title unless
+ // it's empty, and isn't loaded until it's activated. If pin is true, the tab
+ // is pinned. extra_data is as for AddRestoredTab(). Returns the WebContents of
+-// the tab.
++// the tab. A null last_active_time means now; Hydrogen passes the time a
++// synced tab was last used on another computer, so that it isn't new here.
+ content::WebContents* AddDeferredTab(
+     BrowserWindowInterface* browser,
+     const GURL& url,
+     const std::u16string& title,
+     int tab_index,
+     bool pin,
+-    const std::map<std::string, std::string>& extra_data = {});
++    const std::map<std::string, std::string>& extra_data = {},
++    base::Time last_active_time = base::Time());
+ 
+ // Hydrogen: replaces the page of the tab at tab_index with one at url that has
+ // no history and loads once the tab is shown. The tab itself stays.
+--- a/chrome/browser/win/winsparkle_glue.cc
++++ b/chrome/browser/win/winsparkle_glue.cc
+@@ -39,6 +39,7 @@
+ #include "base/version_info/version_info.h"
+ #include "chrome/browser/browser_process.h"
+ #include "chrome/browser/buildflags.h"
++#include "chrome/browser/hydrogen/window_features.h"  // nogncheck
+ #include "chrome/browser/profiles/profile.h"
+ #include "chrome/browser/profiles/profile_manager.h"
+ #include "chrome/browser/profiles/profile_manager_observer.h"
+@@ -225,6 +226,7 @@ void StorePendingSystemUpdate(const std:
+   g_nearly_updated.store(true, std::memory_order_release);
+   WinSparkleStatusBroadcaster::GetInstance().Notify(
+       VersionUpdater::NEARLY_UPDATED, /*progress=*/0, std::u16string());
++  hydrogen::ShowUpdateReadyNotice();
+ }
+ 
+ // Invoked by WinSparkle once the update payload is downloaded and verified.
+@@ -260,6 +262,8 @@ int __cdecl OnRunInstaller(const wchar_t
+ 
+   g_nearly_updated.store(true, std::memory_order_release);
+   PostStatus(VersionUpdater::NEARLY_UPDATED);
++  content::GetUIThreadTaskRunner({})->PostTask(
++      FROM_HERE, base::BindOnce(&hydrogen::ShowUpdateReadyNotice));
+   return 1;
+ }
+ 
+--- a/chrome/installer/setup/setup_main.cc
++++ b/chrome/installer/setup/setup_main.cc
+@@ -1736,6 +1736,35 @@ int SetupMain() {
+     install_status = InstallProducts(original_state, setup_exe, cmd_line, prefs,
+                                      &installer_state);
+     DoLegacyCleanups(installer_state, install_status);
++
++    // A first install that can't be done for this user alone, e.g. where
++    // policy keeps programs out of the profile, is done for all users
++    // instead, once Windows has asked for an administrator.
++    if (!system_install && !::IsUserAnAdmin() &&
++        !cmd_line.HasSwitch(installer::switches::kRunAsAdmin) &&
++        InstallUtil::GetInstallReturnCode(install_status) != 0 &&
++        !original_state.GetProductState(false) &&
++        !original_state.GetProductState(true)) {
++      setup_singleton.reset();
++      base::CommandLine new_cmd(base::CommandLine::NO_PROGRAM);
++      new_cmd.AppendArguments(cmd_line, true);
++      new_cmd.AppendSwitch(installer::switches::kRunAsAdmin);
++      new_cmd.AppendSwitch(installer::switches::kSystemLevel);
++      DWORD exe_exit_code = installer::UNKNOWN_STATUS;
++      if (InstallUtil::ExecuteExeAsAdmin(new_cmd, &exe_exit_code) &&
++          exe_exit_code == 0) {
++        // The elevated setup never starts the browser, which would run as
++        // administrator; start it from here.
++        bool do_not_launch_chrome = false;
++        prefs.GetBool(installer::initial_preferences::kDoNotLaunchChrome,
++                      &do_not_launch_chrome);
++        if (!do_not_launch_chrome) {
++          installer::LaunchChromeBrowser(
++              installer::GetDefaultChromeInstallPath(true));
++        }
++      }
++      return exe_exit_code;
++    }
+   }
+ 
+   UMA_HISTOGRAM_ENUMERATION("Setup.Install.Result", install_status,
+--- a/chrome/browser/resources/new_tab_page/BUILD.gn
++++ b/chrome/browser/resources/new_tab_page/BUILD.gn
+@@ -48,6 +48,12 @@ build_webui("build") {
+   static_files = [
+     "new_tab_page.html",
+     "shared_vars.css",
++
++    # Hydrogen: the Aurora home's fonts, copied in from resources/hydrogen.
++    "figtree-latin-ext.woff2",
++    "figtree-latin.woff2",
++    "sora-latin-ext.woff2",
++    "sora-latin.woff2",
+   ]
+ 
+   extra_grdp_files = [
+--- a/chrome/browser/resources/new_tab_page/app.css
++++ b/chrome/browser/resources/new_tab_page/app.css
+@@ -564,14 +564,19 @@ ntp-lens-upload-dialog {
+  * top, so that the box is where the bar expects it. The wash and pictures sit
+  * on #rhsWrapper, so they stay put while the page scrolls. */
+ #rhsWrapper[data-hydrogen-background] {
+-  --hydrogen-canvas: #f8fafc;
++  --hydrogen-canvas: #eef3ff;
+   --hydrogen-box: #fff;
+-  --hydrogen-edge: rgba(0, 0, 0, 0.12);
+-  --hydrogen-hairline: rgba(15, 23, 42, 0.08);
+-  --hydrogen-card: rgba(255, 255, 255, 0.74);
+-  --hydrogen-text: #0f172a;
+-  --hydrogen-muted: #475569;
+-  --hydrogen-accent: #1e3a8a;
++  --hydrogen-edge: rgba(22, 32, 61, 0.14);
++  --hydrogen-hairline: rgba(255, 255, 255, 0.9);
++  --hydrogen-card: rgba(255, 255, 255, 0.62);
++  --hydrogen-text: #16203d;
++  --hydrogen-muted: #4a5880;
++  --hydrogen-accent: #3b5bdb;
++  --hydrogen-blob-1: #7fb0ff;
++  --hydrogen-blob-2: #ffb1e6;
++  --hydrogen-blob-3: #9ff0d8;
++  --hydrogen-glass: blur(22px) saturate(1.4);
++  --hydrogen-display: Sora, Figtree, system-ui, sans-serif;
+   position: relative;
+ }
+ 
+@@ -590,14 +595,313 @@ ntp-lens-upload-dialog {
+ }
+ 
+ :host(:not([show-background-image_])) #rhsWrapper {
+-  background:
+-      radial-gradient(ellipse 60% 52% at 18% 18%, rgba(6, 182, 212, 0.22),
+-          transparent 70%),
+-      radial-gradient(ellipse 56% 48% at 84% 48%, rgba(30, 58, 138, 0.3),
+-          transparent 70%),
+-      radial-gradient(ellipse 58% 48% at 50% 90%, rgba(224, 242, 254, 0.1),
+-          transparent 68%),
+-      var(--hydrogen-canvas);
++  background: var(--hydrogen-canvas);
++}
++
++/* Hydrogen Aurora: three slow blurred lights, and one that follows the
++ * pointer. Pictures cover it; the plain background has none. */
++.hydrogen-aurora {
++  display: none;
++  inset: 0;
++  overflow: hidden;
++  pointer-events: none;
++  position: absolute;
++}
++
++:host(:not([show-background-image_]))
++    #rhsWrapper:not([data-hydrogen-background='1']) .hydrogen-aurora {
++  display: block;
++}
++
++.hydrogen-aurora span {
++  animation: hydrogen-drift 22s ease-in-out infinite alternate;
++  border-radius: 50%;
++  filter: blur(70px);
++  opacity: 0.75;
++  position: absolute;
++}
++
++.hydrogen-aurora span:nth-child(1) {
++  background: var(--hydrogen-blob-1);
++  height: 46vw;
++  left: -8%;
++  top: -12%;
++  width: 46vw;
++}
++
++.hydrogen-aurora span:nth-child(2) {
++  animation-delay: -8s;
++  background: var(--hydrogen-blob-2);
++  height: 40vw;
++  right: -10%;
++  top: 10%;
++  width: 40vw;
++}
++
++.hydrogen-aurora span:nth-child(3) {
++  animation-delay: -14s;
++  background: var(--hydrogen-blob-3);
++  bottom: -22%;
++  height: 44vw;
++  left: 30%;
++  width: 44vw;
++}
++
++.hydrogen-aurora::after {
++  background: radial-gradient(420px circle at var(--hydrogen-spot-x, 50%)
++      var(--hydrogen-spot-y, 20%), rgba(255, 255, 255, 0.14), transparent 70%);
++  content: '';
++  inset: 0;
++  position: absolute;
++}
++
++@keyframes hydrogen-drift {
++  to {
++    transform: translate(90px, 60px) scale(1.2);
++  }
++}
++
++/* The bento: six columns of glass tiles. Placed by the user, the grid gives
++ * way and each part stands on its own. */
++#hydrogenBento {
++  box-sizing: border-box;
++  color: var(--hydrogen-text);
++  display: grid;
++  flex-shrink: 0;
++  font-family: Figtree, system-ui, sans-serif;
++  gap: 16px;
++  grid-auto-flow: dense;
++  grid-template-columns: repeat(6, minmax(0, 1fr));
++  max-width: 1320px;
++  padding: 72px 32px 32px;
++  width: 100%;
++}
++
++#rhsContent[data-placed] #hydrogenBento {
++  display: contents;
++}
++
++.hydrogen-tile {
++  animation: hydrogen-rise 700ms cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
++  backdrop-filter: var(--hydrogen-glass);
++  background: var(--hydrogen-card);
++  border: 1px solid var(--hydrogen-hairline);
++  border-radius: 30px;
++  box-sizing: border-box;
++  grid-column: span 2;
++  min-width: 0;
++  padding: 22px;
++  transition: transform 350ms, border-color 300ms;
++}
++
++.hydrogen-tile:hover {
++  border-color: var(--hydrogen-accent);
++  transform: translateY(-4px);
++}
++
++/* The command bar lies on the search box: the hero keeps still. */
++#hydrogenHome,
++#hydrogenHome:hover,
++#rhsContent[data-editing] .hydrogen-tile {
++  animation: none;
++  transform: none;
++}
++
++#rhsContent[data-placed] .hydrogen-tile:not(#hydrogenHome) {
++  width: 380px;
++}
++
++@keyframes hydrogen-rise {
++  from {
++    opacity: 0;
++    transform: translateY(16px);
++  }
++}
++
++#hydrogenAssistants {
++  animation-delay: 140ms;
++}
++
++.hydrogen-tile-title {
++  color: var(--hydrogen-muted);
++  font-size: 15px;
++  font-weight: 600;
++  margin: 0 0 12px;
++}
++
++.hydrogen-mute {
++  color: var(--hydrogen-muted);
++}
++
++.hydrogen-small {
++  font-size: 14px;
++  margin: 0;
++}
++
++.hydrogen-weather-now {
++  align-items: flex-start;
++  display: flex;
++  gap: 12px;
++  justify-content: space-between;
++}
++
++.hydrogen-weather-temp,
++.hydrogen-patch-days {
++  font-family: var(--hydrogen-display);
++  font-size: 72px;
++  font-weight: 300;
++  letter-spacing: -0.03em;
++  line-height: 1;
++}
++
++/* The weather's skies, as masks in the text colour. */
++.hydrogen-sky {
++  background: currentColor;
++  flex-shrink: 0;
++  height: 22px;
++  mask: var(--hydrogen-sky) center / contain no-repeat;
++  width: 22px;
++}
++
++.hydrogen-sky[data-size='large'] {
++  height: 56px;
++  width: 56px;
++}
++
++.hydrogen-sky[data-sky='clear'] {
++  --hydrogen-sky: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><circle cx='12' cy='12' r='4'/><path d='M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19'/></svg>");
++}
++
++.hydrogen-sky[data-sky='part'] {
++  --hydrogen-sky: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><circle cx='8' cy='8' r='3'/><path d='M8 2v1.5M2 8h1.5M3.8 3.8l1 1M12.2 3.8l-1 1'/><path d='M9 21a3.6 3.6 0 0 1-.5-7.1A5 5 0 0 1 18 14.5 3.8 3.8 0 0 1 18.5 21z'/></svg>");
++}
++
++.hydrogen-sky[data-sky='cloud'] {
++  --hydrogen-sky: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M7 17a4 4 0 0 1-.6-7.95A5.5 5.5 0 0 1 17 8.5 4.3 4.3 0 0 1 17.5 17z'/></svg>");
++}
++
++.hydrogen-sky[data-sky='rain'] {
++  --hydrogen-sky: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M7 17a4 4 0 0 1-.6-7.95A5.5 5.5 0 0 1 17 8.5 4.3 4.3 0 0 1 17.5 17z'/><path d='M8 19.5l-1 2M12 19.5l-1 2M16 19.5l-1 2'/></svg>");
++}
++
++.hydrogen-sky[data-sky='snow'] {
++  --hydrogen-sky: url("data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M7 17a4 4 0 0 1-.6-7.95A5.5 5.5 0 0 1 17 8.5 4.3 4.3 0 0 1 17.5 17z'/><path d='M8 20.5h.01M12 21.5h.01M16 20.5h.01' stroke-width='2.6'/></svg>");
++}
++
++.hydrogen-forecast {
++  display: grid;
++  gap: 4px;
++  grid-template-columns: repeat(4, minmax(0, 1fr));
++}
++
++.hydrogen-forecast-day {
++  align-items: center;
++  background: transparent;
++  border: 0;
++  border-radius: 14px;
++  color: inherit;
++  cursor: pointer;
++  display: flex;
++  flex-direction: column;
++  font: inherit;
++  gap: 4px;
++  justify-content: center;
++  min-height: 84px;
++  padding: 6px 2px;
++}
++
++.hydrogen-forecast-day:hover {
++  background: color-mix(in srgb, var(--hydrogen-text) 6%, transparent);
++}
++
++.hydrogen-forecast-day[aria-pressed='true'] {
++  box-shadow: inset 0 0 0 2px var(--hydrogen-accent);
++}
++
++.hydrogen-forecast-name {
++  font-size: 12px;
++  font-weight: 700;
++}
++
++.hydrogen-forecast-hi {
++  font-size: 14px;
++  font-weight: 700;
++}
++
++.hydrogen-forecast-day .hydrogen-mute {
++  font-size: 12px;
++}
++
++#hydrogenNotes {
++  animation-delay: 100ms;
++  display: flex;
++  flex-direction: column;
++  gap: 10px;
++}
++
++#hydrogenNotes .hydrogen-tile-title {
++  margin: 0;
++}
++
++.hydrogen-patch {
++  align-items: baseline;
++  display: flex;
++  flex-wrap: wrap;
++  gap: 10px;
++}
++
++.hydrogen-patch-days {
++  font-size: 52px;
++}
++
++#hydrogenNote {
++  background: transparent;
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 14px;
++  box-sizing: border-box;
++  color: inherit;
++  font: inherit;
++  font-size: 14px;
++  padding: 10px 12px;
++  resize: none;
++  width: 100%;
++}
++
++#hydrogenNote::placeholder {
++  color: var(--hydrogen-muted);
++}
++
++:is(.hydrogen-forecast-day, #hydrogenNote):focus-visible {
++  outline: 3px solid #1593c4;
++  outline-offset: 2px;
++}
++
++.hydrogen-tile-grid {
++  display: grid;
++  gap: 10px;
++  grid-template-columns: repeat(4, minmax(0, 1fr));
++}
++
++#hydrogenShortcuts {
++  align-items: center;
++  animation-delay: 180ms;
++  display: flex;
++  flex-direction: column;
++}
++
++#hydrogenShortcuts .hydrogen-tile-title {
++  align-self: stretch;
++}
++
++@media (max-width: 1000px) {
++  #hydrogenBento {
++    grid-template-columns: minmax(0, 1fr);
++  }
++
++  #hydrogenBento .hydrogen-tile,
++  #hydrogenSummaries {
++    grid-column: auto;
++  }
+ }
+ 
+ /* Hydrogen: a plain background. :host outranks the wash above. */
+@@ -634,17 +938,20 @@ ntp-lens-upload-dialog {
+   }
+ }
+ 
+-#rhsContent[data-hydrogen-picture] :is(#hydrogenClock, #hydrogenGreeting,
+-    #hydrogenWeather) {
++#rhsContent[data-hydrogen-picture][data-placed]
++    :is(#hydrogenClock, #hydrogenGreeting) {
++  background: none;
+   color: #fff;
+   text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
+ }
+ 
+-[data-font='1'] {
++#rhsContent [data-font='1'] {
++  --hydrogen-display: Georgia, 'Times New Roman', serif;
+   font-family: Georgia, 'Times New Roman', serif;
+ }
+ 
+-[data-font='2'] {
++#rhsContent [data-font='2'] {
++  --hydrogen-display: 'Cascadia Mono', Consolas, monospace;
+   font-family: 'Cascadia Mono', Consolas, monospace;
+ }
+ 
+@@ -653,37 +960,55 @@ ntp-lens-upload-dialog {
+ }
+ 
+ #hydrogenWeather {
+-  color: var(--hydrogen-muted);
+-  font-size: 14px;
+-  margin-bottom: 12px;
++  animation-delay: 60ms;
++  display: flex;
++  flex-direction: column;
++  gap: 14px;
++  justify-content: space-between;
+ }
+ 
+-#hydrogenAssistants {
++.hydrogen-assistant {
++  align-items: center;
++  background: transparent;
++  border: 0;
++  border-radius: 16px;
++  color: inherit;
++  cursor: pointer;
+   display: flex;
+-  flex-wrap: wrap;
+-  gap: 8px;
++  flex-direction: column;
++  font: inherit;
++  font-size: 12px;
++  font-weight: 600;
++  gap: 6px;
+   justify-content: center;
+-  margin: -24px 0 32px;
+-  max-width: 680px;
++  min-height: 76px;
++  min-width: 0;
++  padding: 4px;
++  text-align: center;
++  transition: transform 250ms cubic-bezier(0.3, 1.7, 0.5, 1),
++      box-shadow 250ms;
+ }
+ 
+-.hydrogen-assistant {
++.hydrogen-assistant:hover {
++  box-shadow: 0 0 0 2px var(--hydrogen-accent),
++      0 0 28px color-mix(in srgb, var(--hydrogen-accent) 55%, transparent);
++  transform: translateY(-4px);
++}
++
++.hydrogen-assistant-mark {
+   align-items: center;
+   background: var(--hydrogen-box);
+   border: 1px solid var(--hydrogen-edge);
+-  border-radius: 999px;
+-  color: var(--hydrogen-text);
+-  cursor: pointer;
+-  display: inline-flex;
+-  font: inherit;
+-  font-size: 13px;
+-  gap: 7px;
+-  padding: 6px 14px 6px 10px;
+-  transition: border-color 150ms ease-out, transform 100ms ease-out;
++  border-radius: 12px;
++  display: flex;
++  height: 40px;
++  justify-content: center;
++  width: 40px;
+ }
+ 
+-.hydrogen-assistant:hover {
+-  border-color: var(--hydrogen-accent);
++.hydrogen-assistant-mark .hydrogen-assistant-logo {
++  height: 22px;
++  width: 22px;
+ }
+ 
+ /* Feedback on press, not on release. */
+@@ -693,7 +1018,7 @@ ntp-lens-upload-dialog {
+ }
+ 
+ .hydrogen-assistant:focus-visible {
+-  outline: 2px solid var(--hydrogen-accent);
++  outline: 3px solid #1593c4;
+   outline-offset: 2px;
+ }
+ 
+@@ -762,24 +1087,22 @@ ntp-lens-upload-dialog {
+ /* The daily answers: stacked in a column, or side by side in rows that stay
+  * centred, however many there are. */
+ #hydrogenSummaries {
+-  align-items: center;
+-  display: flex;
+-  flex-direction: column;
+-  gap: 12px;
+-  margin-bottom: 32px;
+-  width: min(560px, 100vw - 64px);
++  display: grid;
++  gap: 16px;
++  grid-column: 1 / -1;
++  grid-template-columns: minmax(0, 1fr);
+ }
+ 
+ #hydrogenSummaries[data-cards='1'] {
+-  align-items: stretch;
+-  flex-direction: row;
+-  flex-wrap: wrap;
+-  justify-content: center;
+-  width: min(1040px, 100vw - 64px);
++  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+ }
+ 
+-#hydrogenSummaries[data-cards='1'] .hydrogen-summary {
+-  width: 320px;
++#rhsContent[data-placed] #hydrogenSummaries {
++  width: min(560px, 100vw - 64px);
++}
++
++#rhsContent[data-placed] #hydrogenSummaries[data-cards='1'] {
++  width: min(1040px, 100vw - 64px);
+ }
+ 
+ /* Each assistant's own colour, from its brand. */
+@@ -819,23 +1142,29 @@ ntp-lens-upload-dialog {
+  * the badge, a faint tint at the top and the link. */
+ .hydrogen-summary {
+   --brand: var(--hydrogen-accent);
+-  backdrop-filter: blur(24px) saturate(180%);
++  animation: hydrogen-rise 700ms 220ms cubic-bezier(0.2, 0.8, 0.2, 1)
++      backwards;
++  backdrop-filter: var(--hydrogen-glass);
+   background:
+       linear-gradient(color-mix(in srgb, var(--brand) 10%, transparent),
+           transparent 88px),
+       var(--hydrogen-card);
+   border: 1px solid var(--hydrogen-hairline);
+-  border-radius: 18px;
+-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06),
+-      0 1px 2px rgba(0, 0, 0, 0.1), 0 14px 36px -18px rgba(0, 0, 0, 0.4);
++  border-radius: 30px;
+   box-sizing: border-box;
+   color: var(--hydrogen-text);
+   display: flex;
+   flex-direction: column;
+-  gap: 6px;
+-  padding: 14px 18px 12px;
++  gap: 10px;
++  min-width: 0;
++  padding: 22px;
+   text-align: start;
+-  width: 100%;
++  transition: transform 350ms, border-color 300ms;
++}
++
++.hydrogen-summary:hover {
++  border-color: var(--hydrogen-accent);
++  transform: translateY(-4px);
+ }
+ 
+ .hydrogen-summary header {
+@@ -895,9 +1224,9 @@ ntp-lens-upload-dialog {
+   -webkit-box-orient: vertical;
+   -webkit-line-clamp: 8;
+   display: -webkit-box;
+-  font-size: 14px;
+-  letter-spacing: -0.003em;
+-  line-height: 1.5;
++  font-size: 20px;
++  font-weight: 300;
++  line-height: 1.45;
+   margin: 2px 0 0;
+   overflow: hidden;
+   white-space: pre-line;
+@@ -963,15 +1292,17 @@ ntp-lens-upload-dialog {
+ .hydrogen-summary-go {
+   align-items: center;
+   border-radius: 8px;
+-  color: var(--brand);
++  color: var(--hydrogen-text);
+   display: inline-flex;
+   flex-shrink: 0;
+-  font-size: 12.5px;
+-  font-weight: 600;
++  font-size: 14px;
++  font-weight: 700;
+   gap: 4px;
+   margin: -4px -8px;
+-  padding: 4px 8px;
+-  text-decoration: none;
++  min-height: 44px;
++  padding: 0 8px;
++  text-decoration: underline;
++  text-underline-offset: 4px;
+   transition: background-color 150ms ease-out, transform 100ms ease-out;
+ }
+ 
+@@ -996,49 +1327,57 @@ ntp-lens-upload-dialog {
+ /* The box's top and size match CommandBar::Position(). */
+ #hydrogenHome {
+   align-items: center;
+-  color: var(--hydrogen-text);
++  container-type: inline-size;
+   display: flex;
+   flex-direction: column;
+-  flex-shrink: 0;
+-  height: calc(max(180px, 34vh) + 68px);
+-  justify-content: flex-end;
+-  margin-bottom: 40px;
+-  width: 100%;
++  gap: 14px;
++  grid-column: span 4;
++  justify-content: center;
++  padding: 36px 24px;
++  text-align: center;
+ }
+ 
+ #hydrogenClock {
+-  font-size: 72px;
++  -webkit-background-clip: text;
++  background: linear-gradient(90deg, var(--hydrogen-text),
++      var(--hydrogen-accent));
++  background-clip: text;
++  color: transparent;
++  font-family: var(--hydrogen-display);
++  /* As wide as the hero allows, "07:19 PM" included. */
++  font-size: clamp(56px, 16cqi, 200px);
+   font-variant-numeric: tabular-nums;
+-  font-weight: 600;
++  font-weight: 300;
+   letter-spacing: -0.03em;
+   line-height: 1;
++  white-space: nowrap;
+ }
+ 
+ #hydrogenGreeting {
+-  color: var(--hydrogen-muted);
+-  font-size: 18px;
+-  font-weight: 500;
+-  margin: 8px 0 32px;
++  font-family: var(--hydrogen-display);
++  font-size: 22px;
++  font-weight: 300;
++  letter-spacing: -0.03em;
++  margin: 0;
+ }
+ 
+ #hydrogenSearch {
+   align-items: center;
+-  background: var(--hydrogen-box);
+-  border: 1px solid var(--hydrogen-edge);
+-  border-radius: 16px;
+-  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.2);
++  background: var(--hydrogen-card);
++  border: 2px solid #0b7ba8;
++  border-radius: 30px;
+   box-sizing: border-box;
+   color: var(--hydrogen-muted);
+   cursor: text;
+   display: flex;
+   flex-shrink: 0;
+   font: inherit;
+-  font-size: 16px;
++  font-size: 17px;
+   gap: 10px;
+-  height: 68px;
++  height: 64px;
+   padding: 0 20px;
+   text-align: start;
+-  width: clamp(280px, 100vw - 64px, 680px);
++  width: min(640px, 100%);
+ }
+ 
+ /* The command bar lies here: only one box shows. */
+@@ -1047,7 +1386,7 @@ ntp-lens-upload-dialog {
+ }
+ 
+ #hydrogenSearch:focus-visible {
+-  outline: 2px solid var(--hydrogen-accent);
++  outline: 3px solid #1593c4;
+   outline-offset: 2px;
+ }
+ 
+@@ -1288,14 +1627,17 @@ ntp-lens-upload-dialog {
+ 
+ @media (prefers-color-scheme: dark) {
+   #rhsWrapper[data-hydrogen-background] {
+-    --hydrogen-canvas: #090b10;
+-    --hydrogen-box: #161b28;
++    --hydrogen-canvas: #0b1026;
++    --hydrogen-box: #161d3a;
+     --hydrogen-edge: rgba(255, 255, 255, 0.17);
+-    --hydrogen-hairline: rgba(255, 255, 255, 0.08);
+-    --hydrogen-card: rgba(22, 27, 40, 0.74);
+-    --hydrogen-text: #f8fafc;
+-    --hydrogen-muted: #94a3b8;
+-    --hydrogen-accent: #06b6d4;
++    --hydrogen-hairline: rgba(255, 255, 255, 0.16);
++    --hydrogen-card: rgba(255, 255, 255, 0.07);
++    --hydrogen-text: #f1f5ff;
++    --hydrogen-muted: #b4c0e2;
++    --hydrogen-accent: #7fe3ff;
++    --hydrogen-blob-1: #2f6bff;
++    --hydrogen-blob-2: #9b5cff;
++    --hydrogen-blob-3: #17d1c1;
+   }
+ 
+   /* Grok's grey would vanish on the dark page. */
+@@ -1306,10 +1648,18 @@ ntp-lens-upload-dialog {
+ 
+ @media (prefers-reduced-motion: reduce) {
+   .hydrogen-summary-go,
+-  .hydrogen-edit-action {
++  .hydrogen-edit-action,
++  .hydrogen-tile,
++  .hydrogen-summary,
++  .hydrogen-assistant {
++    animation: none;
+     transition: none;
+   }
+ 
++  .hydrogen-aurora span {
++    animation: none;
++  }
++
+   .hydrogen-summary-wait span {
+     animation: none;
+   }
+@@ -1330,10 +1680,15 @@ ntp-lens-upload-dialog {
+     background: var(--hydrogen-box);
+   }
+ 
+-  .hydrogen-summary {
++  .hydrogen-summary,
++  .hydrogen-tile {
+     backdrop-filter: none;
+     background: var(--hydrogen-box);
+   }
++
++  .hydrogen-aurora span {
++    opacity: 0.35;
++  }
+ }
+ 
+ @media (forced-colors: active) {
+@@ -1350,7 +1705,23 @@ ntp-lens-upload-dialog {
+     border-color: Highlight;
+   }
+ 
++  .hydrogen-tile {
++    backdrop-filter: none;
++    background: Canvas;
++    border-color: CanvasText;
++  }
++
++  #hydrogenClock {
++    background: none;
++    color: CanvasText;
++  }
++
++  .hydrogen-aurora {
++    display: none !important;
++  }
++
+   #hydrogenSearchIcon,
++  .hydrogen-sky,
+   .hydrogen-corner-button span,
+   .hydrogen-frame-hide::before,
+   .hydrogen-assistant-logo[data-mono] {
+--- a/chrome/browser/resources/new_tab_page/app.html
++++ b/chrome/browser/resources/new_tab_page/app.html
+@@ -1,6 +1,10 @@
+ <div id="content">
+   <div id="rhsWrapper"
+-      data-hydrogen-background="${this.hydrogenBackground_}">
++      data-hydrogen-background="${this.hydrogenBackground_}"
++      @pointermove="${this.onHydrogenPointermove_}">
++    <div class="hydrogen-aurora" aria-hidden="true">
++      <span></span><span></span><span></span>
++    </div>
+     ${this.hydrogenBackdrops_.map((url, index) => html`
+       <div class="hydrogen-backdrop" aria-hidden="true"
+           ?data-enter="${index > 0}"
+@@ -43,43 +47,15 @@
+           </button>
+         </div>
+       `}
+-      <div id="hydrogenHome" data-font="${this.hydrogenFont_}">
+-        ${this.hydrogenWeather_ ? html`
+-          <div class="hydrogen-part" data-part="weather"
+-            style="${this.hydrogenPlaceStyle_('weather')}"
+-            ?data-hide="${this.hydrogenHidden_('weather')}"
+-            ?data-at="${!!this.hydrogenLayout_?.['weather']}">
+-            <div id="hydrogenWeather">${this.hydrogenWeather_}</div>
+-            <div class="hydrogen-frame" data-frame="weather" data-name="Weather"
+-                tabindex="0" role="group"
+-                aria-label="Weather. Arrow keys move it, plus and minus resize it.">
+-              <button class="hydrogen-frame-hide" data-part="weather"
+-                  aria-label="Hide Weather"
+-                  aria-pressed="${this.hydrogenHidden_('weather')}"
+-                  @click="${this.onHydrogenHideClick_}"></button>
+-            </div>
+-          </div>
+-        ` : ''}
+-        <div class="hydrogen-part" data-part="clock"
+-            style="${this.hydrogenPlaceStyle_('clock')}"
+-            ?data-hide="${this.hydrogenHidden_('clock')}"
+-            ?data-at="${!!this.hydrogenLayout_?.['clock']}">
+-          <div id="hydrogenClock">${this.hydrogenTime_}</div>
+-          <div class="hydrogen-frame" data-frame="clock" data-name="Clock"
+-              tabindex="0" role="group"
+-              aria-label="Clock. Arrow keys move it, plus and minus resize it.">
+-            <button class="hydrogen-frame-hide" data-part="clock"
+-                aria-label="Hide Clock"
+-                aria-pressed="${this.hydrogenHidden_('clock')}"
+-                @click="${this.onHydrogenHideClick_}"></button>
+-          </div>
+-        </div>
++      <div id="hydrogenBento" data-font="${this.hydrogenFont_}">
++      <div id="hydrogenHome" class="hydrogen-tile">
+         <div class="hydrogen-part" data-part="greeting"
+             style="${this.hydrogenPlaceStyle_('greeting')}"
+             ?data-hide="${this.hydrogenHidden_('greeting')}"
+             ?data-at="${!!this.hydrogenLayout_?.['greeting']}">
+           <h1 id="hydrogenGreeting">
+             ${this.hydrogenMessage_ || this.hydrogenGreeting_}
++            · ${this.hydrogenLongDate_()}
+           </h1>
+           <div class="hydrogen-frame" data-frame="greeting" data-name="Greeting"
+               tabindex="0" role="group"
+@@ -90,6 +66,20 @@
+                 @click="${this.onHydrogenHideClick_}"></button>
+           </div>
+         </div>
++        <div class="hydrogen-part" data-part="clock"
++            style="${this.hydrogenPlaceStyle_('clock')}"
++            ?data-hide="${this.hydrogenHidden_('clock')}"
++            ?data-at="${!!this.hydrogenLayout_?.['clock']}">
++          <div id="hydrogenClock">${this.hydrogenTime_}</div>
++          <div class="hydrogen-frame" data-frame="clock" data-name="Clock"
++              tabindex="0" role="group"
++              aria-label="Clock. Arrow keys move it, plus and minus resize it.">
++            <button class="hydrogen-frame-hide" data-part="clock"
++                aria-label="Hide Clock"
++                aria-pressed="${this.hydrogenHidden_('clock')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
++        </div>
+         <div class="hydrogen-part" data-part="search"
+             style="${this.hydrogenPlaceStyle_('search')}"
+             ?data-hide="${this.hydrogenHidden_('search')}"
+@@ -109,24 +99,131 @@
+           </div>
+         </div>
+       </div>
++        <div class="hydrogen-part" data-part="weather"
++            style="${this.hydrogenPlaceStyle_('weather')}"
++            ?data-hide="${this.hydrogenHidden_('weather')}"
++            ?data-at="${!!this.hydrogenLayout_?.['weather']}">
++          <section id="hydrogenWeather" class="hydrogen-tile"
++              aria-label="Weather">
++            ${this.hydrogenWeather_ ? html`
++              <div class="hydrogen-weather-now">
++                <div>
++                  ${this.hydrogenSky_ ? html`
++                    <div class="hydrogen-weather-temp">
++                      ${Math.round(this.hydrogenSky_.celsius)}°
++                    </div>
++                  ` : ''}
++                  <div class="hydrogen-mute">${this.hydrogenWeather_}</div>
++                </div>
++                ${this.hydrogenSky_ ? html`
++                  <span class="hydrogen-sky" data-size="large"
++                      data-sky="${this.hydrogenSkyKind_(this.hydrogenSky_.code)}">
++                  </span>
++                ` : ''}
++              </div>
++              ${this.hydrogenForecast_ ? html`
++                <div class="hydrogen-forecast">
++                  ${this.hydrogenForecast_.days.map((day, index) => html`
++                    <button class="hydrogen-forecast-day" data-index="${index}"
++                        aria-pressed="${index === this.hydrogenForecastDay_}"
++                        aria-label="${this.hydrogenDayName_(day.date, 'long')}, ${
++                            day.hi} to ${day.lo} degrees"
++                        @click="${this.onHydrogenForecastDayClick_}">
++                      <span class="hydrogen-forecast-name">
++                        ${this.hydrogenDayName_(day.date, 'short')}
++                      </span>
++                      <span class="hydrogen-sky"
++                          data-sky="${this.hydrogenSkyKind_(day.code)}"></span>
++                      <span class="hydrogen-forecast-hi">${day.hi}°</span>
++                      <span class="hydrogen-mute">${day.lo}°</span>
++                    </button>
++                  `)}
++                </div>
++                <div class="hydrogen-mute hydrogen-small" aria-live="polite">
++                  ${this.hydrogenForecastLine_()}
++                </div>
++                <div class="hydrogen-mute hydrogen-small">
++                  Daylight ↑ ${this.hydrogenForecast_.rise}
++                  · ↓ ${this.hydrogenForecast_.set}
++                </div>
++              ` : ''}
++            ` : html`
++              <h2 class="hydrogen-tile-title">Weather</h2>
++              <p class="hydrogen-mute hydrogen-small">
++                Set a place in Home screen settings to see its weather here.
++              </p>
++            `}
++          </section>
++          <div class="hydrogen-frame" data-frame="weather" data-name="Weather"
++              tabindex="0" role="group"
++              aria-label="Weather. Arrow keys move it, plus and minus resize it.">
++            <button class="hydrogen-frame-hide" data-part="weather"
++                aria-label="Hide Weather"
++                aria-pressed="${this.hydrogenHidden_('weather')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
++        </div>
++        <div class="hydrogen-part" data-part="notes"
++            style="${this.hydrogenPlaceStyle_('notes')}"
++            ?data-hide="${this.hydrogenHidden_('notes')}"
++            ?data-at="${!!this.hydrogenLayout_?.['notes']}">
++          <section id="hydrogenNotes" class="hydrogen-tile"
++              aria-labelledby="hydrogenPatchTitle">
++            <h2 id="hydrogenPatchTitle" class="hydrogen-tile-title">
++              Next Patch Tuesday
++            </h2>
++            <div class="hydrogen-patch">
++              <span class="hydrogen-patch-days">
++                ${this.hydrogenPatchTuesday_().days}
++              </span>
++              <span class="hydrogen-mute hydrogen-small">
++                ${this.hydrogenPatchTuesday_().days === 1 ? 'day' : 'days'}
++                · ${this.hydrogenPatchTuesday_().date}
++              </span>
++            </div>
++            <label for="hydrogenNote" class="hydrogen-mute hydrogen-small">
++              Quick note
++            </label>
++            <textarea id="hydrogenNote" rows="3"
++                placeholder="Jot something down…"
++                .value="${this.hydrogenNote_}"
++                @input="${this.onHydrogenNoteInput_}"></textarea>
++          </section>
++          <div class="hydrogen-frame" data-frame="notes" data-name="Notes"
++              tabindex="0" role="group"
++              aria-label="Notes. Arrow keys move it, plus and minus resize it.">
++            <button class="hydrogen-frame-hide" data-part="notes"
++                aria-label="Hide Notes"
++                aria-pressed="${this.hydrogenHidden_('notes')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
++        </div>
+       ${this.hydrogenAssistants_.length ? html`
+         <div class="hydrogen-part" data-part="assistants"
+             style="${this.hydrogenPlaceStyle_('assistants')}"
+             ?data-hide="${this.hydrogenHidden_('assistants')}"
+             ?data-at="${!!this.hydrogenLayout_?.['assistants']}">
+-          <div id="hydrogenAssistants" role="group"
+-              aria-label="Ask an assistant">
++          <section id="hydrogenAssistants" class="hydrogen-tile"
++              aria-labelledby="hydrogenAssistantsTitle">
++            <h2 id="hydrogenAssistantsTitle" class="hydrogen-tile-title">
++              Assistants
++            </h2>
++            <div class="hydrogen-tile-grid" role="group"
++                aria-label="Ask an assistant">
+             ${this.hydrogenAssistants_.map(assistant => html`
+               <button class="hydrogen-assistant"
+                   data-keyword="${assistant.keyword}"
+                   @click="${this.onHydrogenAssistantClick_}">
+-                <span class="hydrogen-assistant-logo" aria-hidden="true"
+-                    ?data-mono="${this.hydrogenLogoMono_(assistant.keyword)}"
+-                    style="${this.hydrogenLogoStyle_(assistant.keyword)}"></span>
++                <span class="hydrogen-assistant-mark" aria-hidden="true">
++                  <span class="hydrogen-assistant-logo"
++                      ?data-mono="${this.hydrogenLogoMono_(assistant.keyword)}"
++                      style="${this.hydrogenLogoStyle_(assistant.keyword)}"></span>
++                </span>
+                 ${assistant.name}
+               </button>
+             `)}
+-          </div>
++            </div>
++          </section>
+           <div class="hydrogen-frame" data-frame="assistants" data-name="Assistants"
+               tabindex="0" role="group"
+               aria-label="Assistants. Arrow keys move it, plus and minus resize it.">
+@@ -137,12 +234,43 @@
+           </div>
+         </div>
+       ` : ''}
++      ${this.lazyRender_ && this.shortcutsEnabled_ ? html`
++        <div class="hydrogen-part" data-part="shortcuts"
++            style="${this.hydrogenPlaceStyle_('shortcuts')}"
++            ?data-hide="${this.hydrogenHidden_('shortcuts')}"
++            ?data-at="${!!this.hydrogenLayout_?.['shortcuts']}">
++          <section id="hydrogenShortcuts" class="hydrogen-tile"
++              aria-labelledby="hydrogenShortcutsTitle">
++          <h2 id="hydrogenShortcutsTitle" class="hydrogen-tile-title">
++            Shortcuts
++          </h2>
++          <cr-most-visited id="mostVisited" .theme="${this.theme_?.mostVisited || null}"
++              ?single-row="${!!this.hydrogenLayout_}" reflow-on-overflow
++              ?expandable-tiles-enabled="${this.ntpNextFeaturesEnabled_}"
++              max-tiles-in-collapsed-state="${this.maxTilesInCollapsedState_}"
++              max-shortcuts-in-expanded-state="${this.maxShortcutsInExpandedState_}"
++              max-most-visited-tiles-in-expanded-state="${this.maxMostVisitedTilesInExpandedState_}"
++              max-enterprise-shortcuts="${this.maxEnterpriseShortcuts_}"
++              ?shortcuts-reorder-enabled="${this.shortcutsReorderEnabled_}"
++              .containerWidth="${this.hydrogenLayout_ ? this.rhsWidth_ : 0}">
++          </cr-most-visited>
++          </section>
++          <div class="hydrogen-frame" data-frame="shortcuts" data-name="Shortcuts"
++              tabindex="0" role="group"
++              aria-label="Shortcuts. Arrow keys move it, plus and minus resize it.">
++            <button class="hydrogen-frame-hide" data-part="shortcuts"
++                aria-label="Hide Shortcuts"
++                aria-pressed="${this.hydrogenHidden_('shortcuts')}"
++                @click="${this.onHydrogenHideClick_}"></button>
++          </div>
++        </div>
++      ` : ''}
+       ${this.hydrogenSummaries_.length ? html`
+         <div class="hydrogen-part" data-part="cards"
+             style="${this.hydrogenPlaceStyle_('cards')}"
+             ?data-hide="${this.hydrogenHidden_('cards')}"
+             ?data-at="${!!this.hydrogenLayout_?.['cards']}">
+-          <section id="hydrogenSummaries" data-font="${this.hydrogenFont_}"
++          <section id="hydrogenSummaries"
+               data-cards="${this.hydrogenCards_}" aria-label="Daily answers">
+             ${this.hydrogenSummaries_.map(summary => html`
+               <article class="hydrogen-summary"
+@@ -202,32 +330,8 @@
+           </div>
+         </div>
+       ` : ''}
++      </div>
+       ${this.lazyRender_ ? html`
+-        ${this.shortcutsEnabled_ ? html`
+-        <div class="hydrogen-part" data-part="shortcuts"
+-            style="${this.hydrogenPlaceStyle_('shortcuts')}"
+-            ?data-hide="${this.hydrogenHidden_('shortcuts')}"
+-            ?data-at="${!!this.hydrogenLayout_?.['shortcuts']}">
+-          <cr-most-visited id="mostVisited" .theme="${this.theme_?.mostVisited || null}"
+-              single-row reflow-on-overflow
+-              ?expandable-tiles-enabled="${this.ntpNextFeaturesEnabled_}"
+-              max-tiles-in-collapsed-state="${this.maxTilesInCollapsedState_}"
+-              max-shortcuts-in-expanded-state="${this.maxShortcutsInExpandedState_}"
+-              max-most-visited-tiles-in-expanded-state="${this.maxMostVisitedTilesInExpandedState_}"
+-              max-enterprise-shortcuts="${this.maxEnterpriseShortcuts_}"
+-              ?shortcuts-reorder-enabled="${this.shortcutsReorderEnabled_}"
+-              .containerWidth="${this.rhsWidth_}">
+-          </cr-most-visited>
+-          <div class="hydrogen-frame" data-frame="shortcuts" data-name="Shortcuts"
+-              tabindex="0" role="group"
+-              aria-label="Shortcuts. Arrow keys move it, plus and minus resize it.">
+-            <button class="hydrogen-frame-hide" data-part="shortcuts"
+-                aria-label="Hide Shortcuts"
+-                aria-pressed="${this.hydrogenHidden_('shortcuts')}"
+-                @click="${this.onHydrogenHideClick_}"></button>
+-          </div>
+-        </div>
+-        ` : ''}
+       ${!this.isFooterVisible_ ? html`
+           ${this.showCustomizeButton_ ? html`
+             <ntp-customize-buttons id="customizeButtons"
+--- a/chrome/browser/resources/new_tab_page/app.ts
++++ b/chrome/browser/resources/new_tab_page/app.ts
+@@ -177,6 +177,26 @@ function hydrogenClamp(value: number, mi
+   return Math.min(max, Math.max(min, value));
+ }
+ 
++// The next eight days of the weather tile, and today's sun, as local times.
++interface HydrogenForecast {
++  days: Array<{date: string, code: number, hi: number, lo: number,
++               pop: number, gust: number}>;
++  rise: string;
++  set: string;
++}
++
++// The second Tuesday of the month, when Microsoft ships its updates.
++function nextPatchTuesday(today: Date): Date {
++  for (let month = 0;; month++) {
++    const first = new Date(today.getFullYear(), today.getMonth() + month, 1);
++    const tuesday = new Date(first.getFullYear(), first.getMonth(),
++                             1 + (2 - first.getDay() + 7) % 7 + 7);
++    if (tuesday >= today) {
++      return tuesday;
++    }
++  }
++}
++
+ function parseHydrogenLayout(json: string): HydrogenLayout|null {
+   try {
+     const layout = JSON.parse(json);
+@@ -234,6 +254,10 @@ export class AppElement extends AppEleme
+       hydrogenGreeting_: {type: String},
+       hydrogenSearchCovered_: {type: Boolean},
+       hydrogenWeather_: {type: String},
++      hydrogenSky_: {type: Object},
++      hydrogenForecast_: {type: Object},
++      hydrogenForecastDay_: {type: Number},
++      hydrogenNote_: {type: String},
+       hydrogenFont_: {type: Number},
+       hydrogenMessage_: {type: String},
+       hydrogenBackground_: {type: Number},
+@@ -504,7 +528,7 @@ export class AppElement extends AppEleme
+   private hydrogenClockTimer_: number = 0;
+   // Hydrogen: what the greeting goes by besides the time.
+   private hydrogenTabHosts_: string[] = [];
+-  private hydrogenSky_: HydrogenSky|null = null;
++  protected accessor hydrogenSky_: HydrogenSky|null = null;
+   // Hydrogen: the search box's place as last reported, and the observer and
+   // frame request that report it.
+   private hydrogenBoxReported_: string = '';
+@@ -521,6 +545,10 @@ export class AppElement extends AppEleme
+   protected accessor hydrogenSummaries_: HydrogenSummary[] =
+       JSON.parse(loadTimeData.getString('hydrogenSummaries'));
+   protected accessor hydrogenWeather_: string = '';
++  protected accessor hydrogenForecast_: HydrogenForecast|null = null;
++  protected accessor hydrogenForecastDay_: number = 0;
++  protected accessor hydrogenNote_: string =
++      localStorage.getItem('hydrogenNote') || '';
+   private hydrogenCommandBarListenerId_: number|null = null;
+   // Hydrogen: the parts as the user placed them, or null for the standard
+   // column; whether they are being arranged, and the layout before that.
+@@ -834,6 +862,65 @@ export class AppElement extends AppEleme
+     });
+   }
+ 
++  protected hydrogenLongDate_(): string {
++    return new Date().toLocaleDateString(
++        [], {weekday: 'long', day: 'numeric', month: 'long'});
++  }
++
++  // `date` is the forecast's own day, YYYY-MM-DD.
++  protected hydrogenDayName_(date: string, length: 'short'|'long'): string {
++    return new Date(`${date}T12:00`).toLocaleDateString(
++        [], {weekday: length});
++  }
++
++  protected hydrogenForecastLine_(): string {
++    const day = this.hydrogenForecast_?.days[this.hydrogenForecastDay_];
++    return day ? `${this.hydrogenDayName_(day.date, 'long')} · ${
++                     day.pop}% precipitation · gusts ${day.gust} km/h` :
++                 '';
++  }
++
++  protected onHydrogenForecastDayClick_(e: Event) {
++    this.hydrogenForecastDay_ =
++        Number((e.currentTarget as HTMLElement).dataset['index']);
++  }
++
++  // Open-Meteo's WMO weather codes as one of five skies, drawn in app.css.
++  protected hydrogenSkyKind_(code: number): string {
++    return code <= 1                                         ? 'clear' :
++        code <= 3                                            ? 'part' :
++        (code >= 71 && code <= 77) || code === 85 || code === 86 ? 'snow' :
++        code >= 51                                           ? 'rain' :
++                                                               'cloud';
++  }
++
++  protected hydrogenPatchTuesday_(): {days: number, date: string} {
++    const today = new Date();
++    today.setHours(0, 0, 0, 0);
++    const tuesday = nextPatchTuesday(today);
++    return {
++      days: Math.round((tuesday.getTime() - today.getTime()) / 86400000),
++      date: tuesday.toLocaleDateString(
++          [], {weekday: 'short', day: 'numeric', month: 'short'}),
++    };
++  }
++
++  protected onHydrogenNoteInput_(e: Event) {
++    this.hydrogenNote_ = (e.target as HTMLTextAreaElement).value;
++    localStorage.setItem('hydrogenNote', this.hydrogenNote_);
++  }
++
++  // The light that follows the pointer over the aurora. Set straight on the
++  // element, so that moving doesn't render the page again.
++  protected onHydrogenPointermove_(e: PointerEvent) {
++    const wrapper = e.currentTarget as HTMLElement;
++    const box = wrapper.getBoundingClientRect();
++    wrapper.style.setProperty(
++        '--hydrogen-spot-x', `${(e.clientX - box.left) / box.width * 100}%`);
++    wrapper.style.setProperty(
++        '--hydrogen-spot-y', `${(e.clientY - box.top) / box.height * 100}%`);
++  }
++
+   protected onHydrogenSearchClick_() {
+     if (this.hydrogenEditing_) {
+       return;
+@@ -1166,6 +1253,7 @@ export class AppElement extends AppEleme
+     if (kept.place === place && Date.now() - kept.time < 30 * 60 * 1000) {
+       this.hydrogenWeather_ = kept.text;
+       this.hydrogenSky_ = kept.sky || null;
++      this.hydrogenForecast_ = kept.forecast || null;
+       this.updateHydrogenClock_();
+       return;
+     }
+@@ -1188,8 +1276,10 @@ export class AppElement extends AppEleme
+       }
+       const now = await get(
+           'https://api.open-meteo.com/v1/forecast?current=temperature_2m,' +
+-          `weather_code&latitude=${spot.latitude}&longitude=${
+-              spot.longitude}`);
++          'weather_code&daily=weather_code,temperature_2m_max,' +
++          'temperature_2m_min,precipitation_probability_max,' +
++          'wind_gusts_10m_max,sunrise,sunset&timezone=auto&forecast_days=8' +
++          `&latitude=${spot.latitude}&longitude=${spot.longitude}`);
+       const code: number = now.current.weather_code;
+       const sky = code === 0 ? 'Clear' :
+           code <= 3          ? 'Partly cloudy' :
+@@ -1205,12 +1295,28 @@ export class AppElement extends AppEleme
+           now.current_units.temperature_2m} · ${sky}`;
+       // Open-Meteo answers in °C unless asked otherwise.
+       this.hydrogenSky_ = {code, celsius: now.current.temperature_2m};
++      const daily = now.daily;
++      const clock = (time: string) => new Date(time).toLocaleTimeString(
++          [], {hour: '2-digit', minute: '2-digit'});
++      this.hydrogenForecast_ = daily?.time?.length ? {
++        days: daily.time.map((date: string, i: number) => ({
++                               date,
++                               code: daily.weather_code[i],
++                               hi: Math.round(daily.temperature_2m_max[i]),
++                               lo: Math.round(daily.temperature_2m_min[i]),
++                               pop: daily.precipitation_probability_max[i] ?? 0,
++                               gust: Math.round(daily.wind_gusts_10m_max[i]),
++                             })),
++        rise: clock(daily.sunrise[0]),
++        set: clock(daily.sunset[0]),
++      } : null;
+       this.updateHydrogenClock_();
+       localStorage.setItem('hydrogenWeather', JSON.stringify({
+         place,
+         time: Date.now(),
+         text: this.hydrogenWeather_,
+         sky: this.hydrogenSky_,
++        forecast: this.hydrogenForecast_,
+       }));
+     } catch {
+       this.hydrogenWeather_ = '';
+--- a/chrome/browser/resources/new_tab_page/shared_vars.css
++++ b/chrome/browser/resources/new_tab_page/shared_vars.css
+@@ -24,3 +24,37 @@ html {
+   --ntp-module-secondary-line-height: 16px;
+   --ntp-module-see-more-font-weight: 500;
+ }
++
++/* Hydrogen: the Aurora home's fonts (SIL OFL). Declared here, as a shadow
++ * root can't declare fonts. */
++@font-face {
++  font-display: swap;
++  font-family: 'Figtree';
++  font-weight: 400 700;
++  src: url(figtree-latin-ext.woff2) format('woff2');
++  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
++}
++
++@font-face {
++  font-display: swap;
++  font-family: 'Figtree';
++  font-weight: 400 700;
++  src: url(figtree-latin.woff2) format('woff2');
++  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
++}
++
++@font-face {
++  font-display: swap;
++  font-family: 'Sora';
++  font-weight: 300 700;
++  src: url(sora-latin-ext.woff2) format('woff2');
++  unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
++}
++
++@font-face {
++  font-display: swap;
++  font-family: 'Sora';
++  font-weight: 300 700;
++  src: url(sora-latin.woff2) format('woff2');
++  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
++}
+--- a/chrome/browser/ui/tabs/helium_pins_tab_controller.cc
++++ b/chrome/browser/ui/tabs/helium_pins_tab_controller.cc
+@@ -167,6 +167,25 @@ void HeliumPinsTabController::ClearPin()
+ }
+ 
+ void HeliumPinsTabController::OnDidActivate(tabs::TabInterface* tab) {
++  // shortcut: an Essential that came over sync sometimes shows a blank New
++  // Tab page instead of its site; the cause isn't found, so load the site
++  // when it's opened. Find the cause if it shows up elsewhere too.
++  content::WebContents* const contents = tab->GetContents();
++  const GURL& shown = contents->GetLastCommittedURL();
++  if (IsPersistentPin(tab) && pinned_url_.SchemeIsHTTPOrHTTPS() &&
++      !contents->IsLoading() &&
++      contents->GetController().GetPendingEntryIndex() == -1 &&
++      contents->GetController().GetPendingEntry() == nullptr &&
++      (shown.is_empty() || shown.IsAboutBlank() ||
++       (shown.SchemeIs("chrome") &&
++        (shown.host() == "newtab" || shown.host() == "new-tab-page")))) {
++    SetReturnOnActivation(false);
++    contents->GetController().LoadURL(pinned_url_, content::Referrer(),
++                                      ui::PAGE_TRANSITION_AUTO_BOOKMARK,
++                                      std::string());
++    return;
++  }
++
+   if (!return_on_activation_) {
+     return;
+   }
+--- a/components/helium_onboarding/src/pages/AiService.svelte
++++ b/components/helium_onboarding/src/pages/AiService.svelte
+@@ -9,6 +9,7 @@
+         aiLogoUrl,
+         getAiServices,
+         getHydrogenPrefs,
++        onAiLoginChanged,
+         openAiLogin,
+         setDefaultAi,
+         setHydrogenPref,
+@@ -39,15 +40,18 @@
+         services = await getAiServices();
+     };
+ 
+-    // Sign-ins happen in a pop-up: look again every 2 s while the page
+-    // shows, and at once when the setup gets focus back.
++    // Sign-ins happen in a pop-up: look again when it loads a page or
++    // closes, every 2 s while the page shows, and when the setup gets focus
++    // back.
+     $effect(() => {
+         if (!visible) return;
+         refresh();
+         getHydrogenPrefs().then(p => mono = !!p[LOGOS_MONO]);
+         const timer = window.setInterval(refresh, 2000);
+         window.addEventListener("focus", refresh);
++        const stop = onAiLoginChanged(refresh);
+         return () => {
++            stop();
+             window.clearInterval(timer);
+             window.removeEventListener("focus", refresh);
+         };
+--- a/components/helium_onboarding/src/pages/HeliumServices.svelte
++++ b/components/helium_onboarding/src/pages/HeliumServices.svelte
+@@ -1,5 +1,5 @@
+ <script lang="ts">
+-    import { CardLink, HeliumLogo } from "@imput/helium-prism";
++    import { HeliumLogo } from "@imput/helium-prism";
+     import { s } from "../lib/strings";
+     import { platform } from "../lib/platform";
+     import { currentPage } from "../lib/onboarding-flow";
+@@ -30,16 +30,6 @@
+             available: !platform.is.android,
+         },
+         {
+-            title: platform.is.linux
+-                ? s.services.autoupdatesTitleLinux
+-                : s.services.autoupdatesTitle,
+-            desc: platform.is.linux
+-                ? s.services.autoupdatesDescLinux
+-                : s.services.autoupdatesDesc,
+-            prefName: "services.browser_updates",
+-            available: !platform.is.android,
+-        },
+-        {
+             title: s.services.spellcheckTitle,
+             desc: s.services.spellcheckDesc,
+             prefName: "services.spellcheck_files",
+@@ -59,7 +49,7 @@
+         <div class="page-content">
+             <PreferenceToggle
+                 title={s.services.connectionTitle}
+-                desc={s.services.connectionDesc}
++                desc="Hydrogen services provide extension downloads, native !bangs, filter list updates and spell check dictionaries. When disabled, none of these features will work, but Hydrogen will not make any web requests for them."
+                 prefName="services.enabled"
+             />
+             <div class="toggle-separator"></div>
+@@ -71,20 +61,15 @@
+                     disabled={!servicesEnabled}
+                 />
+             {/each}
+-            <!-- TODO: wire instance settings on android -->
+             {#if !platform.is.android}
+-                <div
+-                    class="instance-link"
+-                    class:inactive={!servicesEnabled}
+-                    inert={!servicesEnabled}
+-                >
+-                    <CardLink
+-                        title={s.services.instanceTitle}
+-                        desc={s.services.instanceDesc}
+-                        href="chrome://settings/privacy/services"
+-                        disabled={!servicesEnabled}
+-                    />
+-                </div>
++                <div class="toggle-separator"></div>
++                <!-- Updates come from Hydrogen's GitHub releases, so they
++                     don't need the services above. -->
++                <PreferenceToggle
++                    title={s.services.autoupdatesTitle}
++                    desc="Hydrogen checks its GitHub releases every hour and installs updates, then asks you to relaunch. We recommend keeping this on for the latest fixes and security updates."
++                    prefName="services.browser_updates"
++                />
+             {/if}
+         </div>
+     </div>
+--- a/ui/webui/resources/tools/build_webui.gni
++++ b/ui/webui/resources/tools/build_webui.gni
+@@ -175,6 +175,9 @@ template("build_webui") {
+       "*.jpg",
+       "*.png",
+       "*.svg",
++
++      # Hydrogen: fonts are binary too.
++      "*.woff2",
+     ]
+     static_non_preprocessed_files =
+         filter_include(invoker.static_files, non_preprocessed_files_filter)
+--- a/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.html.ts
++++ b/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.html.ts
+@@ -393,6 +393,18 @@ export function getHtml(this: SettingsHy
+           .menuOptions="${this.autoCloseOptions_}">
+       </settings-dropdown-menu>
+     </div>
++    <div class="cr-row continuation">
++      <div class="flex cr-padded-text" aria-hidden="true">
++        Or set it to the hour
++        <div class="secondary">${this.autoCloseLabel_()}</div>
++      </div>
++      <settings-slider id="hydrogenAutoCloseHours"
++          pref-key="hydrogen.tabs.auto_close_hours"
++          .ticks="${this.autoCloseTicks_}"
++          label-aria="Close tabs that haven't been used for, in hours"
++          label-min="Never" label-max="7 days">
++      </settings-slider>
++    </div>
+     <settings-toggle-button id="hydrogenLastTabToPin"
+         pref-key="hydrogen.tabs.last_tab_to_pin"
+         label="Closing the last tab shows an Essential"
+--- a/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.ts
++++ b/chrome/browser/resources/settings/hydrogen_page/hydrogen_page.ts
+@@ -22,6 +22,7 @@ import '../settings_page/settings_sectio
+ 
+ import {PrefService} from '/shared/settings/prefs2/pref_service.js';
+ import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
++import type {SliderTick} from 'chrome://resources/cr_elements/cr_slider/cr_slider.js';
+ import type {CrTextareaElement} from 'chrome://resources/cr_elements/cr_textarea/cr_textarea.js';
+ import {CrLitElement} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+ import type {PropertyValues} from 'chrome://resources/lit/v3_0/lit.rollup.js';
+@@ -38,6 +39,23 @@ type PrefObject<T> = chrome.settingsPriv
+ // Hydrogen: the user's own background pictures, stored one per line.
+ const HYDROGEN_MAX_PICTURES = 12;
+ 
++// "Never", "13 hours", "2 days 4 hours": how long a tab may stay unused.
++function hydrogenHours(hours: number): string {
++  if (hours <= 0) {
++    return 'Never';
++  }
++  const days = Math.floor(hours / 24);
++  const rest = hours % 24;
++  const parts = [];
++  if (days) {
++    parts.push(`${days} ${days === 1 ? 'day' : 'days'}`);
++  }
++  if (rest) {
++    parts.push(`${rest} ${rest === 1 ? 'hour' : 'hours'}`);
++  }
++  return parts.join(' ');
++}
++
+ // A daily question, as Settings edits it. Stored as the lines
+ // hydrogen::ParseSummaryLine() reads: "08:00 claude+gemini, question".
+ interface HydrogenQuestion {
+@@ -157,6 +175,8 @@ export class SettingsHydrogenPageElement
+       hydrogenColorsPref_: {type: Object},
+       hydrogenAiDestinationOptions_: {type: Array},
+       autoCloseOptions_: {type: Array},
++      autoCloseTicks_: {type: Array},
++      hydrogenAutoClosePref_: {type: Object},
+       workspaceUnloadOptions_: {type: Array},
+       groupRulesProblem_: {type: String},
+     };
+@@ -269,6 +289,22 @@ export class SettingsHydrogenPageElement
+     {value: 168, name: '7 days'},
+   ];
+ 
++  // Every hour from never (0) to 7 days, for the slider under the menu.
++  protected accessor autoCloseTicks_: SliderTick[] =
++      Array.from({length: 169}, (_, hours) => ({
++                                  value: hours,
++                                  label: hydrogenHours(hours),
++                                  ariaValue: hours,
++                                }));
++  protected accessor hydrogenAutoClosePref_: PrefObject<number>|undefined =
++      undefined;
++
++  protected autoCloseLabel_(): string {
++    const hours = this.hydrogenAutoClosePref_?.value ?? 0;
++    return hours > 0 ? `Tabs close after ${hydrogenHours(hours)} unused` :
++                       'Tabs never close by themselves';
++  }
++
+   protected accessor workspaceUnloadOptions_: DropdownMenuOptionList = [
+     {value: 0, name: 'Right away'},
+     {value: 5, name: '5 minutes'},
+@@ -301,6 +337,7 @@ export class SettingsHydrogenPageElement
+       'hydrogen.home.background_image': 'hydrogenHomeImagePref_',
+       'hydrogen.home.background_urls': 'hydrogenHomeUrlsPref_',
+       'hydrogen.home.background_folder': 'hydrogenHomeFolderPref_',
++      'hydrogen.tabs.auto_close_hours': 'hydrogenAutoClosePref_',
+     });
+ 
+     window.addEventListener('pagehide', this.saveOnLeave_);
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.cc
+@@ -17,10 +17,12 @@
+ #include "base/metrics/user_metrics_action.h"
+ #include "base/numerics/safe_conversions.h"
+ #include "base/time/time.h"
++#include "chrome/app/chrome_command_ids.h"
+ #include "chrome/browser/ui/actions/chrome_action_id.h"
+ #include "chrome/browser/ui/animation/browser_animation_controller.h"
+ #include "chrome/browser/ui/animation/browser_animation_types.h"
+ #include "chrome/browser/ui/browser_actions.h"
++#include "chrome/browser/ui/browser_commands.h"
+ #include "chrome/browser/ui/browser_element_identifiers.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
+ #include "chrome/browser/ui/browser_window/public/browser_window_interface.h"
+@@ -591,6 +593,20 @@ void VerticalTabStripRegionView::OnMouse
+   HandleMouseExited();
+ }
+ 
++// Tabs and buttons take their own clicks; what reaches here is empty space.
++bool VerticalTabStripRegionView::OnMousePressed(const ui::MouseEvent& event) {
++  return event.IsOnlyMiddleMouseButton() ||
++         BaseTabStripRegionView::OnMousePressed(event);
++}
++
++void VerticalTabStripRegionView::OnMouseReleased(const ui::MouseEvent& event) {
++  if (event.IsOnlyMiddleMouseButton() && HitTestPoint(event.location())) {
++    chrome::ExecuteCommand(browser_view()->browser(), IDC_NEW_TAB);
++    return;
++  }
++  BaseTabStripRegionView::OnMouseReleased(event);
++}
++
+ void VerticalTabStripRegionView::SetOrganizerPanelView(
+     std::unique_ptr<views::View> panel_view) {
+   CHECK(!organizer_panel_view_);
+--- a/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
++++ b/chrome/browser/ui/views/frame/vertical_tab_strip_region_view.h
+@@ -111,6 +111,9 @@ class VerticalTabStripRegionView final
+   void OnMouseEntered(const ui::MouseEvent& event) override;
+   void OnMouseMoved(const ui::MouseEvent& event) override;
+   void OnMouseExited(const ui::MouseEvent& event) override;
++  // Hydrogen: a middle click on the strip's empty space opens a new tab.
++  bool OnMousePressed(const ui::MouseEvent& event) override;
++  void OnMouseReleased(const ui::MouseEvent& event) override;
+ 
+   std::unique_ptr<ExpandOnHoverLock> GetExpandOnHoverLock(
+       ExpandOnHoverLockType lock_type) override;
+--- a/chrome/browser/ui/webui/onboarding/onboarding_handler.cc
++++ b/chrome/browser/ui/webui/onboarding/onboarding_handler.cc
+@@ -109,6 +109,14 @@ void OnboardingMessageHandler::OnExtensi
+ }
+ 
+ void OnboardingMessageHandler::RegisterMessages() {
++  // Hydrogen: the AI page updates as soon as a sign-in pop-up has loaded a
++  // page or closed.
++  ai_login_subscription_ = hydrogen::AddAiLoginObserver(base::BindRepeating(
++      [](OnboardingMessageHandler* self) {
++        self->AllowJavascript();
++        self->FireWebUIListener("ai-login-changed");
++      },
++      base::Unretained(this)));
+   web_ui()->RegisterMessageCallback(
+       "getPrefs",
+       base::BindRepeating(&OnboardingMessageHandler::HandleGetPreferences,
+--- a/chrome/browser/ui/webui/onboarding/onboarding_handler.h
++++ b/chrome/browser/ui/webui/onboarding/onboarding_handler.h
+@@ -8,6 +8,7 @@
+ #include <optional>
+ #include <string>
+ 
++#include "base/callback_list.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+ #include "base/scoped_observation.h"
+@@ -74,6 +75,7 @@ class OnboardingMessageHandler : public
+   raw_ptr<Profile> profile_ = nullptr;
+   raw_ptr<PrefService> pref_service_ = nullptr;
+   PrefChangeRegistrar pref_change_registrar_;
++  base::CallbackListSubscription ai_login_subscription_;
+ 
+   base::WeakPtrFactory<OnboardingMessageHandler> weak_ptr_factory_{this};
+ 
+--- a/components/helium_onboarding/src/lib/browser/ai.ts
++++ b/components/helium_onboarding/src/lib/browser/ai.ts
+@@ -26,6 +26,13 @@ export const getAiServices = () =>
+ export const openAiLogin = (keyword: string) =>
+     chrome.send("openAiLogin", [keyword]);
+ 
++// Runs `update` when a sign-in pop-up has loaded a page or closed. Returns
++// the function that stops it.
++export const onAiLoginChanged = (update: () => void) => {
++    const listener = cr.addWebUiListener("ai-login-changed", update);
++    return () => cr.removeWebUiListener(listener);
++};
++
+ export const setDefaultAi = (keyword: string) =>
+     chrome.send("setDefaultAi", [keyword]);
+ 

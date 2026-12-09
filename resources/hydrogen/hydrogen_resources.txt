@@ -41,3 +41,8 @@ generated/tiles/SmallLogo.png chrome/app/theme/chromium/win/tiles/SmallLogo.png
 # Setup page (helium://setup)
 onboarding_logo.svelte components/helium_onboarding/node_modules/@imput/helium-prism/dist/components/logos/HeliumLogoRaw.svelte
 generated/product_icon/128x128.png components/helium_onboarding/public/favicon.png
+# Figtree and Sora (OFL, fonts/LICENSES.txt) for the New Tab page.
+fonts/figtree-latin.woff2 chrome/browser/resources/new_tab_page/figtree-latin.woff2
+fonts/figtree-latin-ext.woff2 chrome/browser/resources/new_tab_page/figtree-latin-ext.woff2
+fonts/sora-latin.woff2 chrome/browser/resources/new_tab_page/sora-latin.woff2
+fonts/sora-latin-ext.woff2 chrome/browser/resources/new_tab_page/sora-latin-ext.woff2

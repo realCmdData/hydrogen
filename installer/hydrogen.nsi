@@ -325,9 +325,12 @@ SectionEnd
 ; =============================================================================
 
 Function LaunchHydrogen
-  ${If} $InstallType == "system"
-    Exec '"$PROGRAMFILES64\${PRODUCT_NAME}\Application\chrome.exe"'
-  ${Else}
+  ; A first install that can't be done for this user alone is done for all
+  ; users instead, after Windows asks for an administrator (setup_main.cc).
+  ${If} $InstallType == "user"
+  ${AndIf} ${FileExists} "$LOCALAPPDATA\${PRODUCT_NAME}\Application\chrome.exe"
     Exec '"$LOCALAPPDATA\${PRODUCT_NAME}\Application\chrome.exe"'
+  ${Else}
+    Exec '"$PROGRAMFILES64\${PRODUCT_NAME}\Application\chrome.exe"'
   ${EndIf}
 FunctionEnd
