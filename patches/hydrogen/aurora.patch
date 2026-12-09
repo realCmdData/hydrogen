@@ -1152,14 +1152,14 @@
 -  justify-content: center;
 -  width: min(1040px, 100vw - 64px);
 +  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
++}
++
++#rhsContent[data-placed] #hydrogenSummaries {
++  width: min(560px, 100vw - 64px);
  }
  
 -#hydrogenSummaries[data-cards='1'] .hydrogen-summary {
 -  width: 320px;
-+#rhsContent[data-placed] #hydrogenSummaries {
-+  width: min(560px, 100vw - 64px);
-+}
-+
 +#rhsContent[data-placed] #hydrogenSummaries[data-cards='1'] {
 +  width: min(1040px, 100vw - 64px);
  }
@@ -1324,7 +1324,19 @@
    outline-offset: 2px;
  }
  
-@@ -1288,14 +1627,17 @@ ntp-lens-upload-dialog {
+@@ -1088,6 +1427,11 @@ ntp-lens-upload-dialog {
+   margin: 0;
+ }
+ 
++/* Out of the hero, the clock has no tile to size against. */
++#rhsContent[data-placed] #hydrogenClock {
++  font-size: clamp(96px, 14vw, 200px);
++}
++
+ #rhsContent[data-placed] #hydrogenSearch {
+   width: clamp(280px, 100vw - 64px, var(--hydrogen-search-width, 680px));
+ }
+@@ -1288,14 +1632,17 @@ ntp-lens-upload-dialog {
  
  @media (prefers-color-scheme: dark) {
    #rhsWrapper[data-hydrogen-background] {
@@ -1349,7 +1361,7 @@
    }
  
    /* Grok's grey would vanish on the dark page. */
-@@ -1306,10 +1648,18 @@ ntp-lens-upload-dialog {
+@@ -1306,10 +1653,18 @@ ntp-lens-upload-dialog {
  
  @media (prefers-reduced-motion: reduce) {
    .hydrogen-summary-go,
@@ -1369,7 +1381,7 @@
    .hydrogen-summary-wait span {
      animation: none;
    }
-@@ -1330,10 +1680,15 @@ ntp-lens-upload-dialog {
+@@ -1330,10 +1685,15 @@ ntp-lens-upload-dialog {
      background: var(--hydrogen-box);
    }
  
@@ -1386,7 +1398,7 @@
  }
  
  @media (forced-colors: active) {
-@@ -1350,7 +1705,23 @@ ntp-lens-upload-dialog {
+@@ -1350,7 +1710,23 @@ ntp-lens-upload-dialog {
      border-color: Highlight;
    }
  
@@ -1711,7 +1723,7 @@
              <ntp-customize-buttons id="customizeButtons"
 --- a/chrome/browser/resources/new_tab_page/app.ts
 +++ b/chrome/browser/resources/new_tab_page/app.ts
-@@ -177,6 +177,26 @@ function hydrogenClamp(value: number, mi
+@@ -177,10 +177,34 @@ function hydrogenClamp(value: number, mi
    return Math.min(max, Math.max(min, value));
  }
  
@@ -1738,7 +1750,16 @@
  function parseHydrogenLayout(json: string): HydrogenLayout|null {
    try {
      const layout = JSON.parse(json);
-@@ -234,6 +254,10 @@ export class AppElement extends AppEleme
+-    return layout && typeof layout === 'object' && !Array.isArray(layout) ?
++    // A layout without the notes tile was arranged on the page before Aurora,
++    // whose parts it can't place: such a page gets the standard bento.
++    // Keep in step with PlacedSearchBox() in command_bar.cc.
++    return layout && typeof layout === 'object' && !Array.isArray(layout) &&
++            'notes' in layout ?
+         layout :
+         null;
+   } catch {
+@@ -234,6 +258,10 @@ export class AppElement extends AppEleme
        hydrogenGreeting_: {type: String},
        hydrogenSearchCovered_: {type: Boolean},
        hydrogenWeather_: {type: String},
@@ -1749,7 +1770,7 @@
        hydrogenFont_: {type: Number},
        hydrogenMessage_: {type: String},
        hydrogenBackground_: {type: Number},
-@@ -504,7 +528,7 @@ export class AppElement extends AppEleme
+@@ -504,7 +532,7 @@ export class AppElement extends AppEleme
    private hydrogenClockTimer_: number = 0;
    // Hydrogen: what the greeting goes by besides the time.
    private hydrogenTabHosts_: string[] = [];
@@ -1758,7 +1779,7 @@
    // Hydrogen: the search box's place as last reported, and the observer and
    // frame request that report it.
    private hydrogenBoxReported_: string = '';
-@@ -521,6 +545,10 @@ export class AppElement extends AppEleme
+@@ -521,6 +549,10 @@ export class AppElement extends AppEleme
    protected accessor hydrogenSummaries_: HydrogenSummary[] =
        JSON.parse(loadTimeData.getString('hydrogenSummaries'));
    protected accessor hydrogenWeather_: string = '';
@@ -1769,7 +1790,7 @@
    private hydrogenCommandBarListenerId_: number|null = null;
    // Hydrogen: the parts as the user placed them, or null for the standard
    // column; whether they are being arranged, and the layout before that.
-@@ -834,6 +862,65 @@ export class AppElement extends AppEleme
+@@ -834,6 +866,65 @@ export class AppElement extends AppEleme
      });
    }
  
@@ -1835,7 +1856,7 @@
    protected onHydrogenSearchClick_() {
      if (this.hydrogenEditing_) {
        return;
-@@ -1166,6 +1253,7 @@ export class AppElement extends AppEleme
+@@ -1166,6 +1257,7 @@ export class AppElement extends AppEleme
      if (kept.place === place && Date.now() - kept.time < 30 * 60 * 1000) {
        this.hydrogenWeather_ = kept.text;
        this.hydrogenSky_ = kept.sky || null;
@@ -1843,7 +1864,7 @@
        this.updateHydrogenClock_();
        return;
      }
-@@ -1188,8 +1276,10 @@ export class AppElement extends AppEleme
+@@ -1188,8 +1280,10 @@ export class AppElement extends AppEleme
        }
        const now = await get(
            'https://api.open-meteo.com/v1/forecast?current=temperature_2m,' +
@@ -1856,7 +1877,7 @@
        const code: number = now.current.weather_code;
        const sky = code === 0 ? 'Clear' :
            code <= 3          ? 'Partly cloudy' :
-@@ -1205,12 +1295,28 @@ export class AppElement extends AppEleme
+@@ -1205,12 +1299,28 @@ export class AppElement extends AppEleme
            now.current_units.temperature_2m} · ${sky}`;
        // Open-Meteo answers in °C unless asked otherwise.
        this.hydrogenSky_ = {code, celsius: now.current.temperature_2m};
@@ -2254,3 +2275,18 @@
  export const setDefaultAi = (keyword: string) =>
      chrome.send("setDefaultAi", [keyword]);
  
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -110,8 +110,11 @@ struct PlacedBox {
+ std::optional<PlacedBox> PlacedSearchBox(const PrefService& prefs) {
+   const std::optional<base::DictValue> layout = base::JSONReader::ReadDict(
+       prefs.GetString(kHomeLayoutPref), base::JSON_PARSE_RFC);
++  // Layouts from before the Aurora page (no notes tile) aren't used; see
++  // parseHydrogenLayout() in new_tab_page/app.ts.
+   const base::DictValue* const search =
+-      layout ? layout->FindDict("search") : nullptr;
++      layout && layout->contains("notes") ? layout->FindDict("search")
++                                          : nullptr;
+   if (!search || search->FindBool("hide").value_or(false)) {
+     return std::nullopt;
+   }
