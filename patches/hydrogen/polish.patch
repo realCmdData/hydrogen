@@ -1,5 +1,5 @@
---- a/components\extstore_fixups\chrome-webstore.js
-+++ b/components\extstore_fixups\chrome-webstore.js
+--- a/components/extstore_fixups/chrome-webstore.js
++++ b/components/extstore_fixups/chrome-webstore.js
 @@ -20,7 +20,7 @@
  
    const replaceDownloadButtonText = (el) => {
@@ -9,9 +9,9 @@
        if (replacement === el.nodeValue) {
          return false;
        }
---- a/chrome\browser\hydrogen\prefs.cc
-+++ b/chrome\browser\hydrogen\prefs.cc
-@@ -15,6 +15,8 @@ void RegisterProfilePrefs(user_prefs::Pr
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -15,6 +15,8 @@
                                  std::to_underlying(TintStrength::kMedium));
    registry->RegisterIntegerPref(kTintAmountPref, 40);
    registry->RegisterDictionaryPref(kTileSizesPref);
@@ -20,7 +20,7 @@
    registry->RegisterIntegerPref(kPalettePref,
                                  std::to_underlying(Palette::kHydrogen));
    // The brand colours, as a start for editing.
-@@ -43,6 +45,8 @@ void RegisterProfilePrefs(user_prefs::Pr
+@@ -43,6 +45,8 @@
    registry->RegisterStringPref(kHomeSummariesPref, std::string());
    registry->RegisterDictionaryPref(kHomeSummaryResultsPref);
    registry->RegisterBooleanPref(kHomeLogosMonoPref, false);
@@ -29,9 +29,9 @@
  }
  
  }  // namespace hydrogen
---- a/chrome\browser\hydrogen\prefs.h
-+++ b/chrome\browser\hydrogen\prefs.h
-@@ -21,6 +21,13 @@ inline constexpr char kTintAmountPref[]
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -21,6 +21,13 @@
  
  // The size of each Essential's tile in grid cells a side (1 to 3), by pin ID.
  inline constexpr char kTileSizesPref[] = "hydrogen.tabs.tile_sizes";
@@ -45,7 +45,7 @@
  
  // The colours washed over the frame: a Palette.
  inline constexpr char kPalettePref[] = "hydrogen.theme.palette";
-@@ -83,6 +90,9 @@ inline constexpr char kHomeBackgroundIma
+@@ -83,6 +90,9 @@
  inline constexpr char kHomeSummariesPref[] = "hydrogen.home.summaries";
  inline constexpr char kHomeSummaryResultsPref[] =
      "hydrogen.home.summary_results";
@@ -55,8 +55,8 @@
  // Assistant logos in black and white instead of their colours.
  inline constexpr char kHomeLogosMonoPref[] = "hydrogen.home.logos_mono";
  
---- a/chrome\browser\hydrogen\window_features.cc
-+++ b/chrome\browser\hydrogen\window_features.cc
+--- a/chrome/browser/hydrogen/window_features.cc
++++ b/chrome/browser/hydrogen/window_features.cc
 @@ -21,6 +21,7 @@
  #include "base/time/time.h"
  #include "base/values.h"
@@ -65,7 +65,7 @@
  #include "chrome/browser/hydrogen/separate_login.h"
  #include "chrome/browser/hydrogen/tab_housekeeper.h"
  #include "chrome/browser/hydrogen/tint_controller.h"
-@@ -170,7 +171,10 @@ void AttachWindowFeatures(BrowserView& b
+@@ -170,7 +171,10 @@
  bool ToggleCommandBar(BrowserView& browser_view) {
    WindowFeatures* const features =
        browser_view.GetProperty(kWindowFeaturesKey);
@@ -77,9 +77,9 @@
      return false;
    }
    features->command_bar.Toggle();
---- a/chrome\browser\resources\new_tab_page\app.css
-+++ b/chrome\browser\resources\new_tab_page\app.css
-@@ -592,12 +592,13 @@ ntp-lens-upload-dialog {
+--- a/chrome/browser/resources/new_tab_page/app.css
++++ b/chrome/browser/resources/new_tab_page/app.css
+@@ -592,12 +592,13 @@
        var(--hydrogen-canvas);
  }
  
@@ -96,9 +96,9 @@
    background: center / cover no-repeat var(--hydrogen-image),
        var(--hydrogen-canvas);
  }
---- a/chrome\browser\resources\new_tab_page\app.ts
-+++ b/chrome\browser\resources\new_tab_page\app.ts
-@@ -716,7 +716,7 @@ export class AppElement extends AppEleme
+--- a/chrome/browser/resources/new_tab_page/app.ts
++++ b/chrome/browser/resources/new_tab_page/app.ts
+@@ -716,7 +716,7 @@
    private updateHydrogenClock_() {
      const now = new Date();
      this.hydrogenTime_ =
@@ -107,10 +107,12 @@
      const hour = now.getHours();
      this.hydrogenGreeting_ = hour < 5 ? 'Good night' :
          hour < 12                     ? 'Good morning' :
-@@ -755,6 +755,18 @@ export class AppElement extends AppEleme
+@@ -753,6 +753,18 @@
+     const first = this.hydrogenAssistants_[0];
+     return first ? `Search, enter an address, or ask "${first.keyword}, …"` :
                     'Search or enter an address';
-   }
- 
++  }
++
 +  // The clock's format: the language's own, 12 hours with AM/PM, or 24 hours.
 +  private hydrogenClockFormat_(): Intl.DateTimeFormatOptions {
 +    switch (loadTimeData.getInteger('hydrogenClock')) {
@@ -121,12 +123,10 @@
 +      default:
 +        return {hour: '2-digit', minute: '2-digit'};
 +    }
-+  }
-+
+   }
+ 
    protected hydrogenBackgroundStyle_(): string {
-     const image = loadTimeData.getString('hydrogenBackgroundImage');
-     // Only pictures the settings page stored, as data: URLs.
-@@ -769,7 +781,7 @@ export class AppElement extends AppEleme
+@@ -769,7 +781,7 @@
      }
      const asked = new Date(summary.time * 1000);
      return `${summary.keyword}, ${
@@ -135,7 +135,7 @@
    }
  
    // The weather of the place set in Settings, from Open-Meteo, kept for half
-@@ -784,19 +796,27 @@ export class AppElement extends AppEleme
+@@ -784,19 +796,27 @@
        this.hydrogenWeather_ = kept.text;
        return;
      }
@@ -167,9 +167,9 @@
        const code: number = now.current.weather_code;
        const sky = code === 0 ? 'Clear' :
            code <= 3          ? 'Partly cloudy' :
---- a/chrome\browser\extensions\api\settings_private\prefs_util.cc
-+++ b/chrome\browser\extensions\api\settings_private\prefs_util.cc
-@@ -264,6 +264,9 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -264,6 +264,9 @@
        settings_api::PrefType::kString;
    (*s_allowlist)[::hydrogen::kHomeLogosMonoPref] =
        settings_api::PrefType::kBoolean;
@@ -179,9 +179,9 @@
    (*s_allowlist)[::hydrogen::kPalettePref] = settings_api::PrefType::kNumber;
    (*s_allowlist)[::hydrogen::kCustomColorsPref] =
        settings_api::PrefType::kString;
---- a/chrome\browser\resources\settings\appearance_page\appearance_page.html.ts
-+++ b/chrome\browser\resources\settings\appearance_page\appearance_page.html.ts
-@@ -117,6 +117,18 @@ export function getHtml(this: SettingsAp
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
+@@ -117,6 +117,18 @@
      </div>
      <div class="cr-row">
        <div class="flex cr-padded-text" aria-hidden="true">
@@ -200,23 +200,23 @@
          Open questions to an assistant
          <div class="secondary">
            From the command bar (Ctrl+T). Alt+Enter uses the other place.
-@@ -157,6 +169,13 @@ export function getHtml(this: SettingsAp
-       </settings-dropdown-menu>
-     </div>
-     <div class="cr-row">
+@@ -154,6 +166,13 @@
+       <settings-dropdown-menu id="hydrogenHomeFont" label="Home screen font"
+           pref-key="hydrogen.home.font"
+           .menuOptions="${this.hydrogenFontOptions_}">
++      </settings-dropdown-menu>
++    </div>
++    <div class="cr-row">
 +      <div class="flex cr-padded-text" aria-hidden="true">Clock</div>
 +      <settings-dropdown-menu id="hydrogenHomeClock" label="Home screen clock"
 +          pref-key="hydrogen.home.clock"
 +          .menuOptions="${this.hydrogenClockOptions_}">
-+      </settings-dropdown-menu>
-+    </div>
-+    <div class="cr-row">
-       <div class="flex cr-padded-text">
-         <label for="hydrogenHomeMessage">Message</label>
-         <div class="secondary">
---- a/chrome\browser\resources\settings\appearance_page\appearance_page.ts
-+++ b/chrome\browser\resources\settings\appearance_page\appearance_page.ts
-@@ -218,6 +218,8 @@ export class SettingsAppearancePageEleme
+       </settings-dropdown-menu>
+     </div>
+     <div class="cr-row">
+--- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
++++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
+@@ -218,6 +218,8 @@
        hydrogenTintTicks_: {type: Array},
        hydrogenAiDefaultOptions_: {type: Array},
        hydrogenFontOptions_: {type: Array},
@@ -225,7 +225,7 @@
        hydrogenBackgroundOptions_: {type: Array},
        hydrogenHomeMessagePref_: {type: Object},
        hydrogenHomeWeatherPref_: {type: Object},
-@@ -329,6 +331,18 @@ export class SettingsAppearancePageEleme
+@@ -329,6 +331,18 @@
      {value: 3, name: 'Light'},
    ];
  
@@ -244,9 +244,9 @@
    protected accessor hydrogenBackgroundOptions_: DropdownMenuOptionList = [
      {value: 0, name: 'Hydrogen colours'},
      {value: 1, name: 'Plain'},
---- a/chrome\browser\ui\views\location_bar\location_bar_view.cc
-+++ b/chrome\browser\ui\views\location_bar\location_bar_view.cc
-@@ -1039,6 +1039,29 @@ void LocationBarView::Layout(PassKey) {
+--- a/chrome/browser/ui/views/location_bar/location_bar_view.cc
++++ b/chrome/browser/ui/views/location_bar/location_bar_view.cc
+@@ -1039,6 +1039,29 @@
      //  but it's not foolproof. E.g., accepting IME autocompletion will result
      //  in an incorrect scroll until the next update. Look into doing (3) before
      //  (2) to more robustly handle these edge cases.
@@ -276,9 +276,9 @@
      omnibox_view_->SetBoundsRect(location_bounds);
  
    } else {
---- a/chrome\browser\ui\views\omnibox\omnibox_view_views.cc
-+++ b/chrome\browser\ui\views\omnibox\omnibox_view_views.cc
-@@ -998,7 +998,13 @@ void OmniboxViewViews::UpdateSteadyState
+--- a/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
++++ b/chrome/browser/ui/views/omnibox/omnibox_view_views.cc
+@@ -998,7 +998,13 @@
          prefs::kHeliumMinimalLocationBar);
    }
  
@@ -293,9 +293,9 @@
    set_placeholder_text_draw_flags(center_text ? gfx::Canvas::TEXT_ALIGN_CENTER
                                                : gfx::Canvas::TEXT_ALIGN_LEFT);
  }
---- a/chrome\browser\ui\webui\new_tab_page\new_tab_page.mojom
-+++ b/chrome\browser\ui\webui\new_tab_page\new_tab_page.mojom
-@@ -216,6 +216,9 @@ interface PageHandler {
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page.mojom
+@@ -216,6 +216,9 @@
    OpenCommandBar(string text);
    // Hydrogen: opens Settings > Appearance, where the home screen is set up.
    OpenHomeSettings();
@@ -305,8 +305,8 @@
  
    // ======= METRICS =======
    // Logs that the One Google Bar was added to the DOM / loaded in an iframe at
---- a/chrome\browser\ui\webui\new_tab_page\new_tab_page_handler.cc
-+++ b/chrome\browser\ui\webui\new_tab_page\new_tab_page_handler.cc
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.cc
 @@ -113,6 +113,8 @@
  #include "ui/gfx/color_utils.h"
  #include "ui/gfx/image/image_skia_rep_default.h"
@@ -316,7 +316,7 @@
  
  #if !BUILDFLAG(IS_ANDROID)
  #include "chrome/browser/ui/browser_window/public/browser_window_features.h"
-@@ -910,6 +912,28 @@ void NewTabPageHandler::OpenHomeSettings
+@@ -910,6 +912,28 @@
    chrome::ShowSettingsSubPageForProfile(profile_, chrome::kAppearanceSubPage);
  }
  
@@ -345,9 +345,9 @@
  void NewTabPageHandler::OnAppRendered(double time) {
    LogEvent(NTP_APP_RENDERED, base::Time::FromMillisecondsSinceUnixEpoch(time) -
                                   ntp_navigation_start_time_);
---- a/chrome\browser\ui\webui\new_tab_page\new_tab_page_handler.h
-+++ b/chrome\browser\ui\webui\new_tab_page\new_tab_page_handler.h
-@@ -136,6 +136,8 @@ class NewTabPageHandler
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_handler.h
+@@ -136,6 +136,8 @@
    void UpdateFooterVisibility() override;
    void OpenCommandBar(const std::string& text) override;
    void OpenHomeSettings() override;
@@ -356,9 +356,9 @@
    void OnModulesLoadedWithData(
        const std::vector<std::string>& module_ids) override;
    void OnModuleUsed(const std::string& module_id) override;
---- a/chrome\browser\ui\webui\new_tab_page\new_tab_page_ui.cc
-+++ b/chrome\browser\ui\webui\new_tab_page\new_tab_page_ui.cc
-@@ -291,6 +291,7 @@ void AddHydrogenHomeData(Profile& profil
+--- a/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
++++ b/chrome/browser/ui/webui/new_tab_page/new_tab_page_ui.cc
+@@ -291,6 +291,7 @@
    dict.Set("hydrogenBackgroundImage",
             prefs->GetString(hydrogen::kHomeBackgroundImagePref));
    dict.Set("hydrogenLogosMono", prefs->GetBoolean(hydrogen::kHomeLogosMonoPref));
@@ -366,7 +366,7 @@
  
    std::string json;
    base::JSONWriter::Write(
-@@ -1045,11 +1046,6 @@ content::WebUIDataSource* CreateAndAddNe
+@@ -1045,11 +1046,6 @@
    source->OverrideContentSecurityPolicy(
        network::mojom::CSPDirectiveName::MediaSrc,
        "media-src blob: data: 'self';");
@@ -378,9 +378,9 @@
    source->OverrideContentSecurityPolicy(
        network::mojom::CSPDirectiveName::TrustedTypes,
        base::StrCat(
---- a/chrome\browser\ui\views\tabs\common\helium_pinned_tab_container_view_vertical_layout.cc
-+++ b/chrome\browser\ui\views\tabs\common\helium_pinned_tab_container_view_vertical_layout.cc
-@@ -28,6 +28,21 @@ PinnedTabContainerViewVerticalLayout::Pi
+--- a/chrome/browser/ui/views/tabs/common/helium_pinned_tab_container_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/helium_pinned_tab_container_view_vertical_layout.cc
+@@ -28,6 +28,21 @@
  PinnedTabContainerViewVerticalLayout::~PinnedTabContainerViewVerticalLayout() =
      default;
  
@@ -402,7 +402,7 @@
  gfx::Size PinnedTabContainerViewVerticalLayout::GetMinimumSize(
      const views::View* host) const {
    if (!PinnedTabContainerView().collection_node_ ||
-@@ -45,7 +60,8 @@ gfx::Size PinnedTabContainerViewVertical
+@@ -45,7 +60,8 @@
        static_cast<float>(num_children));
    const int min_height =
        base::ClampCeil(
@@ -412,7 +412,7 @@
            min_rows) +
        (min_rows > 1 ? PinnedTabContainerView::kTabPadding : 0) +
        PinnedTabContainerView().GetInsets().height();
-@@ -222,8 +238,7 @@ PinnedTabContainerViewVerticalLayout::Ca
+@@ -222,8 +238,7 @@
      const bool takes_space = !drag_data || !drag_data->should_float;
  
      if (sized_tiles && row_width) {
@@ -422,8 +422,8 @@
        const int span = std::min(get_tile_size(child), slots_per_row);
        // A split is two cells wide and one high.
        const int columns = std::max(span, std::min(slots, slots_per_row));
---- a/chrome\browser\ui\views\tabs\common\pinned_tab_container_view.cc
-+++ b/chrome\browser\ui\views\tabs\common\pinned_tab_container_view.cc
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.cc
 @@ -5,6 +5,9 @@
  #include "chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h"
  
@@ -444,7 +444,7 @@
  #include "ui/base/metadata/metadata_impl_macros.h"
  #include "ui/gfx/geometry/insets.h"
  #include "ui/gfx/geometry/rect.h"
-@@ -33,6 +39,8 @@ namespace {
+@@ -33,6 +39,8 @@
  // The outline around the pins of the vertical tab strip.
  constexpr int kBorderThickness = 1;
  constexpr int kBorderPadding = 2;
@@ -453,7 +453,7 @@
  
  std::unique_ptr<PinnedTabContainerView::LayoutManager>
  CreatePinnedTabContainerViewLayout(TabStripOrientation orientation) {
-@@ -89,7 +97,7 @@ PinnedTabContainerView::PinnedTabContain
+@@ -89,7 +97,7 @@
      SetBorder(views::CreatePaddedBorder(
          views::CreateRoundedRectBorder(kBorderThickness, corner_radius,
                                         kColorToolbarContentAreaSeparator),
@@ -462,7 +462,7 @@
  
      auto* state_controller =
          collection_node_->GetController()->GetStateController();
-@@ -353,5 +361,88 @@ bool PinnedTabContainerView::IsFullWidth
+@@ -353,5 +361,88 @@
               tabs::VerticalTabStripCollapseState::kCollapsed;
  }
  
@@ -551,17 +551,17 @@
 +
  BEGIN_METADATA(PinnedTabContainerView)
  END_METADATA
---- a/chrome\browser\ui\views\tabs\common\pinned_tab_container_view.h
-+++ b/chrome\browser\ui\views\tabs\common\pinned_tab_container_view.h
-@@ -5,6 +5,8 @@
+--- a/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
++++ b/chrome/browser/ui/views/tabs/common/pinned_tab_container_view.h
+@@ -4,6 +4,8 @@
+ 
  #ifndef CHROME_BROWSER_UI_VIEWS_TABS_COMMON_PINNED_TAB_CONTAINER_VIEW_H_
  #define CHROME_BROWSER_UI_VIEWS_TABS_COMMON_PINNED_TAB_CONTAINER_VIEW_H_
- 
-+#include <optional>
 +
++#include <optional>
+ 
  #include "base/callback_list.h"
  #include "chrome/browser/ui/views/frame/browser_root_view.h"
- #include "chrome/browser/ui/views/tabs/common/dragged_tabs_container.h"
 @@ -16,6 +18,7 @@
  #include "ui/views/view.h"
  
@@ -570,7 +570,7 @@
  
  // The view class that represents the pinned tab region for the
  // tab strip. It manages the layout of all the pinned tabs and serves
-@@ -54,6 +57,15 @@ class PinnedTabContainerView
+@@ -54,6 +57,15 @@
    std::optional<BrowserRootView::DropIndex> GetLinkDropIndex(
        const gfx::Point& loc_in_container);
  
@@ -586,7 +586,7 @@
   private:
    friend class PinnedTabContainerViewVerticalLayout;
    friend class PinnedTabContainerViewHorizontalLayout;
-@@ -88,6 +100,11 @@ class PinnedTabContainerView
+@@ -88,6 +100,11 @@
    std::optional<BrowserRootView::DropIndex> GetLinkDropIndexForExpanded(
        const gfx::Point& loc_in_container);
  
@@ -598,7 +598,7 @@
    void ResetCollectionNode();
    void OnCollapseStateChanged(tabs::VerticalTabStripCollapseState state);
  
-@@ -95,6 +112,12 @@ class PinnedTabContainerView
+@@ -95,6 +112,12 @@
    raw_ptr<TabCollectionNode> collection_node_ = nullptr;
    const raw_ref<TabCollectionAnimatingLayoutManager> layout_manager_;
  
@@ -611,9 +611,9 @@
    base::CallbackListSubscription node_destroyed_subscription_;
    base::CallbackListSubscription collapsed_state_changed_subscription_;
  };
---- a/chrome\browser\ui\views\tabs\common\tab_view.cc
-+++ b/chrome\browser\ui\views\tabs\common\tab_view.cc
-@@ -655,6 +655,18 @@ bool TabView::OnKeyReleased(const ui::Ke
+--- a/chrome/browser/ui/views/tabs/common/tab_view.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view.cc
+@@ -655,6 +655,18 @@
    return false;
  }
  
@@ -632,7 +632,7 @@
  bool TabView::IsOnResizeCorner(const gfx::Point& point) const {
    constexpr int kCorner = 12;
    return IsTile() && !collapsed_ && !split_ &&
-@@ -1013,6 +1025,10 @@ void TabView::AddedToWidget() {
+@@ -1013,6 +1025,10 @@
                            }
                          },
                          base::Unretained(this)));
@@ -643,22 +643,22 @@
    }
  
    OnTabStateChanged();
-@@ -1414,6 +1430,12 @@ void TabView::UpdateTabData(const tabs::
-     InvalidateLayout();
+@@ -1412,6 +1428,12 @@
    }
- 
+   if (tab_data_.list_pin || old_data.list_pin) {
+     InvalidateLayout();
++  }
++
 +  // Hydrogen: the tab's background is shaded after its favicon, so all of it
 +  // repaints, not only the icon and title that changed.
 +  if (old_data.favicon != tab_data_.favicon) {
 +    SchedulePaint();
-+  }
-+
+   }
+ 
    icon_->SetData(tab_data_);
-   icon_->SetActiveState(tab->IsActivated());
-   icon_->SetAttention(TabIcon::AttentionType::kBlockedWebContents,
---- a/chrome\browser\ui\views\tabs\common\tab_view.h
-+++ b/chrome\browser\ui\views\tabs\common\tab_view.h
-@@ -69,6 +69,11 @@ class TabView : public views::View,
+--- a/chrome/browser/ui/views/tabs/common/tab_view.h
++++ b/chrome/browser/ui/views/tabs/common/tab_view.h
+@@ -69,6 +69,11 @@
    static constexpr base::TimeDelta kGlowHoverAnimationDuration =
        base::Milliseconds(50);
  
@@ -670,18 +670,18 @@
    explicit TabView(TabCollectionNode* collection_node);
    TabView(const TabView&) = delete;
    TabView& operator=(const TabView&) = delete;
---- a/chrome\browser\ui\views\tabs\common\tab_view_vertical_layout.cc
-+++ b/chrome\browser\ui\views\tabs\common\tab_view_vertical_layout.cc
-@@ -4,6 +4,8 @@
+--- a/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
++++ b/chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.cc
+@@ -3,6 +3,8 @@
+ // found in the LICENSE file.
  
  #include "chrome/browser/ui/views/tabs/common/tab_view_vertical_layout.h"
- 
-+#include <algorithm>
 +
++#include <algorithm>
+ 
  #include "base/command_line.h"
  #include "chrome/browser/glic/browser_ui/tab_underline_view.h"
- #include "chrome/browser/ui/layout_constants.h"
-@@ -57,9 +59,17 @@ views::ProposedLayout TabViewVerticalLay
+@@ -57,9 +59,17 @@
      const views::SizeBounds& size_bounds) const {
    const int width =
        size_bounds.width().value_or(tabs::kVerticalTabStripUncollapsedMaxWidth);
@@ -700,7 +700,7 @@
    views::ProposedLayout layouts;
    layouts.host_size = gfx::Size(width, height);
  
-@@ -80,9 +90,19 @@ views::ProposedLayout TabViewVerticalLay
+@@ -80,9 +90,19 @@
                 placed_children < 2);
      const bool is_child_visible = IsChildVisible(child.view, width);
      if (is_child_visible && can_render_child) {
@@ -723,9 +723,9 @@
  
        if (!is_centered) {
          bounds_remaining.Inset(
---- a/chrome\browser\ui\views\tabs\tab\tab_icon.cc
-+++ b/chrome\browser\ui\views\tabs\tab\tab_icon.cc
-@@ -224,6 +224,19 @@ void TabIcon::OnPaint(gfx::Canvas* canva
+--- a/chrome/browser/ui/views/tabs/tab/tab_icon.cc
++++ b/chrome/browser/ui/views/tabs/tab/tab_icon.cc
+@@ -224,6 +224,19 @@
      return;
    }
  

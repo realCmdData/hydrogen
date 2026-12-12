@@ -1,6 +1,14 @@
 --- a/chrome/browser/hydrogen/prefs.cc
 +++ b/chrome/browser/hydrogen/prefs.cc
-@@ -19,6 +19,7 @@
+@@ -13,12 +13,15 @@
+ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry) {
+   registry->RegisterIntegerPref(kTintStrengthPref,
+                                 std::to_underlying(TintStrength::kMedium));
++  registry->RegisterIntegerPref(kTintAmountPref, 40);
++  registry->RegisterDictionaryPref(kTileSizesPref);
+   registry->RegisterIntegerPref(kPalettePref,
+                                 std::to_underlying(Palette::kHydrogen));
+   // The brand colours, as a start for editing.
    registry->RegisterStringPref(kCustomColorsPref, "#3554e6,#d95f86,#ff8e3c");
    // The names of the separate logins that have data.
    registry->RegisterListPref(kSeparateLoginsPref);
@@ -10,7 +18,21 @@
    registry->RegisterStringPref(kGroupRulesPref, std::string());
 --- a/chrome/browser/hydrogen/prefs.h
 +++ b/chrome/browser/hydrogen/prefs.h
-@@ -43,6 +43,9 @@
+@@ -14,6 +14,13 @@
+ // How strongly the page's colour tints the browser frame: a TintStrength.
+ inline constexpr char kTintStrengthPref[] = "hydrogen.theme.tint_strength";
+ enum class TintStrength { kOff = 0, kSubtle = 1, kMedium = 2, kStrong = 3 };
++
++// How strongly site colours tint the frame and each tab's shading, from 0 to
++// 100. Replaces kTintStrengthPref.
++inline constexpr char kTintAmountPref[] = "hydrogen.theme.tint_amount";
++
++// The size of each Essential's tile in grid cells a side (1 to 3), by pin ID.
++inline constexpr char kTileSizesPref[] = "hydrogen.tabs.tile_sizes";
+ 
+ // The colours washed over the frame: a Palette.
+ inline constexpr char kPalettePref[] = "hydrogen.theme.palette";
+@@ -43,6 +50,9 @@
  
  inline constexpr char kSeparateLoginsPref[] = "hydrogen.separate_logins";
  

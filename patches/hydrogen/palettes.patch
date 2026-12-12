@@ -579,10 +579,34 @@
    (*s_allowlist)[::hydrogen::kAutoGroupPref] =
 --- a/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
 +++ b/chrome/browser/resources/settings/appearance_page/appearance_page.html.ts
-@@ -95,6 +95,22 @@
+@@ -79,12 +79,16 @@
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">
+         Colour the browser after the page
+-      </div>
+-      <settings-dropdown-menu id="hydrogenTint"
+-          label="Colour the browser after the page"
+-          pref-key="hydrogen.theme.tint_strength"
+-          .menuOptions="${this.hydrogenTintOptions_}">
+-      </settings-dropdown-menu>
++        <div class="secondary">
++          The frame follows the page, and each tab is shaded after its icon
++        </div>
++      </div>
++      <settings-slider id="hydrogenTint"
++          pref-key="hydrogen.theme.tint_amount"
++          .ticks="${this.hydrogenTintTicks_}"
++          label-aria="Colour the browser after the page"
++          label-min="Off" label-max="Strong">
++      </settings-slider>
+     </div>
+     <div class="cr-row">
+       <div class="flex cr-padded-text" aria-hidden="true">
+@@ -94,6 +98,22 @@
+           pref-key="hydrogen.theme.palette"
            .menuOptions="${this.hydrogenPaletteOptions_}">
        </settings-dropdown-menu>
-     </div>
++    </div>
 +    <div class="cr-row" id="hydrogenColors"
 +        ?hidden="${this.hydrogenPalettePref_?.value !== 3}">
 +      <div class="flex cr-padded-text">Your colours</div>
@@ -598,13 +622,20 @@
 +      </cr-button>
 +      <input type="file" id="hydrogenImage" accept="image/*" hidden
 +          @change="${this.onHydrogenImageChange_}">
-+    </div>
+     </div>
      <div class="cr-row">
        <div class="flex cr-padded-text" aria-hidden="true">
-         Open questions to an assistant
 --- a/chrome/browser/resources/settings/appearance_page/appearance_page.ts
 +++ b/chrome/browser/resources/settings/appearance_page/appearance_page.ts
-@@ -118,6 +118,52 @@
+@@ -12,6 +12,7 @@
+ import '../settings_page/settings_section.js';
+ import './home_url_input.js';
+ import '../controls/settings_dropdown_menu.js';
++import '../controls/settings_slider.js';
+ 
+ import {PrefService} from '/shared/settings/prefs2/pref_service.js';
+ import {PrefServiceObserverMixinLit} from '/shared/settings/prefs2/pref_service_observer_mixin_lit.js';
+@@ -118,6 +119,52 @@
      SettingsViewMixinLit(HelpBubbleMixinLit(RelaunchMixinLit(
          I18nMixinLit(PrefServiceObserverMixinLit(CrLitElement)))));
  
@@ -657,32 +688,47 @@
  export class SettingsAppearancePageElement extends
      SettingsAppearancePageElementBase {
    static get is() {
-@@ -170,6 +216,8 @@
+@@ -168,8 +215,10 @@
+ 
+       showHoverCardImagesOption_: {type: Boolean},
        showManagedThemeDialog_: {type: Boolean},
-       hydrogenTintOptions_: {type: Array},
+-      hydrogenTintOptions_: {type: Array},
++      hydrogenTintTicks_: {type: Array},
        hydrogenPaletteOptions_: {type: Array},
 +      hydrogenPalettePref_: {type: Object},
 +      hydrogenColorsPref_: {type: Object},
        hydrogenAiDestinationOptions_: {type: Array},
        glassEffectOptions_: {type: Array},
        tabStripOptions_: {type: Array},
-@@ -264,8 +312,15 @@
+@@ -254,17 +303,21 @@
+     {value: 24, name: loadTimeData.getString('veryLarge')},
+   ];
+ 
+-  protected accessor hydrogenTintOptions_: DropdownMenuOptionList = [
+-    {value: 0, name: 'Off'},
+-    {value: 1, name: 'Subtle'},
+-    {value: 2, name: 'Medium'},
+-    {value: 3, name: 'Strong'},
+-  ];
++  // 0 to 100, in steps of 10.
++  protected accessor hydrogenTintTicks_: number[] =
++      Array.from({length: 11}, (_, i) => i * 10);
+ 
    protected accessor hydrogenPaletteOptions_: DropdownMenuOptionList = [
      {value: 0, name: 'Hydrogen'},
      {value: 1, name: 'Windows accent colour'},
 +    {value: 2, name: 'Wallpaper'},
 +    {value: 3, name: 'Your colours'},
    ];
- 
++
 +  protected accessor hydrogenPalettePref_: PrefObject<number>|undefined =
 +      undefined;
 +  protected accessor hydrogenColorsPref_: PrefObject<string>|undefined =
 +      undefined;
-+
+ 
    protected accessor hydrogenAiDestinationOptions_: DropdownMenuOptionList = [
      {value: 0, name: 'In a new tab'},
-     {value: 1, name: 'Beside the page'},
-@@ -356,6 +411,8 @@
+@@ -356,6 +409,8 @@
        'browser.show_forward_button': 'showForwardButtonPref_',
        'browser.show_home_button': 'showHomeButtonPref_',
        'extensions.theme.id': 'themeIdPref_',
@@ -691,10 +737,12 @@
        // <if expr="is_linux">
        'extensions.theme.system_theme': 'themeSystemThemePref_',
        // </if>
-@@ -489,6 +546,39 @@
+@@ -487,6 +542,39 @@
+     PrefService.getInstance().setPrefValue(
+         'webkit.webprefs.default_fixed_font_size',
          this.defaultFontSizePref_!.value - SIZE_DIFFERENCE_FIXED_STANDARD);
-   }
- 
++  }
++
 +  protected hydrogenColor_(index: number): string {
 +    return this.hydrogenColorsPref_?.value.split(',')[index] || '#000000';
 +  }
@@ -726,8 +774,6 @@
 +      PrefService.getInstance().setPrefValue(
 +          'hydrogen.theme.colors', colors.join(','));
 +    }
-+  }
-+
-   protected onThemeClick_() {
-     this.appearanceBrowserProxy_.openCustomizeChrome();
    }
+ 
+   protected onThemeClick_() {
