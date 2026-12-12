@@ -86,7 +86,7 @@ runs:
     - name: Upload symbols
       uses: actions/upload-artifact@v4
       with:
-        name: hydrogen-${{ inputs.arch }}-symbols
+        name: symbols-${{ inputs.arch }}
         path: |
           C:\helium-windows\build\src\out\Default\*.pdb
           C:\helium-windows\build\src\out\Default\*.exe

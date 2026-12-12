@@ -1,8 +1,11 @@
 name: Publish Windows release
-description: Download both architecture packages and publish a prerelease with changelogs
+description: Download the packages, sign the update feed, and publish the release
 inputs:
   version:
-    description: Version to use for the release and tag
+    description: Version (a.b.c.d); the tag is hydrogen-<version>
+    required: true
+  update-key:
+    description: Ed25519 private key (PEM) that signs appcast.xml for the updater
     required: true
 runs:
   using: composite
@@ -39,10 +42,27 @@ runs:
           printf '```\n\n---\n\n'
           printf 'See [this GitHub Actions Run](%s) for the [Workflow file](%s/workflow) used as well as the build logs and artifacts\n' "$GH_RUN_HREF" "$GH_RUN_HREF"
         } | tee ./github_release_note.md
+    - name: Sign the update feed
+      shell: bash
+      env:
+        HYDROGEN_UPDATE_KEY_PEM: ${{ inputs.update-key }}
+        VERSION: ${{ inputs.version }}
+      run: |
+        if [ -z "$HYDROGEN_UPDATE_KEY_PEM" ]; then
+          echo '::error::Secret HYDROGEN_UPDATE_KEY is not set'; exit 1
+        fi
+        export HYDROGEN_UPDATE_KEY="$RUNNER_TEMP/update_ed25519.pem"
+        trap 'rm -f "$HYDROGEN_UPDATE_KEY"' EXIT
+        printf '%s\n' "$HYDROGEN_UPDATE_KEY_PEM" > "$HYDROGEN_UPDATE_KEY"
+        node scripts/appcast.mjs "release-artifacts/hydrogen_${VERSION}_x64-mini-installer.exe" \
+          "$VERSION" "hydrogen-$VERSION"
     - name: Publish release
-      uses: imputnet/immutable-release@v1
-      with:
-        tag: ${{ inputs.version }}
-        prerelease: true
-        notes-file: ./github_release_note.md
-        files: release-artifacts/hydrogen*
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ inputs.version }}
+      # Not a prerelease: the updater reads releases/latest/download/appcast.xml.
+      run: |
+        gh release create "hydrogen-$VERSION" --title "Hydrogen $VERSION" --latest \
+          --target "$GITHUB_SHA" --notes-file ./github_release_note.md \
+          release-artifacts/hydrogen* release-artifacts/appcast.xml

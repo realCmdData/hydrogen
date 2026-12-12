@@ -64,3 +64,4 @@ jobs:
       - uses: ./.github/actions/release
         with:
           version: ${{ steps.version.outputs.version }}
+          update-key: ${{ secrets.HYDROGEN_UPDATE_KEY }}
