@@ -7,9 +7,11 @@
 # found in the LICENSE file.
 """Configuring and compiling the prepared source tree."""
 
+import json
 import os
 import shutil
 import sys
+from pathlib import Path
 
 from _common import ENCODING
 
@@ -23,6 +25,20 @@ RELEASE_TARGETS = ('chrome', 'chromedriver', 'setup', 'mini_installer')
 # Public half of Hydrogen's update key. The private half signs releases
 # (scripts/appcast.mjs) and is kept outside the repository.
 HYDROGEN_ED_KEY = 'oi1yEMePMjAbVyCUuTjrqcZGaZhDVvUSg1xLNeLNwqE='
+
+# The Tasks tile's Google OAuth client, as {"client_id", "client_secret"}. Kept
+# outside the repository (GitHub refuses it); the built browser contains it.
+GOOGLE_OAUTH = Path.home() / '.hydrogen/google_oauth.json'
+
+
+def google_args():
+    """The GN arguments for Google Tasks, none without the file."""
+    if not GOOGLE_OAUTH.is_file():
+        print(f'No {GOOGLE_OAUTH}: building without Google Tasks', file=sys.stderr)
+        return ''
+    client = json.loads(GOOGLE_OAUTH.read_text(encoding=ENCODING))
+    return ''.join(f'hydrogen_google_{key}={json.dumps(client[key])}\n'
+                   for key in ('client_id', 'client_secret'))
 
 
 def args(arm, dev):
@@ -59,7 +75,7 @@ def args(arm, dev):
         # Without it, unsigned installers are accepted on the EdDSA signature alone.
         gn_flags += f'winsparkle_authenticode_org="{authenticode_org}"\n'
 
-    return gn_flags
+    return gn_flags + google_args()
 
 
 def write_args(arm, dev):

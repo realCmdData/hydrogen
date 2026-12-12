@@ -1,0 +1,46 @@
+--- a/chrome/browser/hydrogen/tasks.cc
++++ b/chrome/browser/hydrogen/tasks.cc
+@@ -54,11 +54,13 @@ namespace {
+ // OAuth clients for the sign-in services. shortcut: empty until registered,
+ // and those services say they aren't set up in this build until then.
+ // Google: a Google Cloud "Desktop app" client with the Tasks API on; its
+-// secret isn't secret for desktop clients (Google's installed-app flow).
++// secret isn't secret for desktop clients (Google's installed-app flow). It
++// still stays out of the repository: GN's hydrogen_google_client_id and
++// _secret (BUILD.gn), which scripts/gn.py fills from a local file.
+ // Microsoft: an Entra app, "Mobile and desktop" platform, redirect
+ // http://localhost, personal and work accounts.
+-constexpr char kGoogleClientId[] = "";
+-constexpr char kGoogleClientSecret[] = "";
++constexpr char kGoogleClientId[] = HYDROGEN_GOOGLE_CLIENT_ID;
++constexpr char kGoogleClientSecret[] = HYDROGEN_GOOGLE_CLIENT_SECRET;
+ constexpr char kMicrosoftClientId[] = "";
+ 
+ // The sign-in pages send the code here; nothing listens, the pop-up is closed
+--- a/chrome/browser/hydrogen/BUILD.gn
++++ b/chrome/browser/hydrogen/BUILD.gn
+@@ -4,6 +4,13 @@
+ 
+ assert(!is_android)
+ 
++declare_args() {
++  # The Google OAuth "Desktop app" client of the Tasks tile (tasks.cc). Empty:
++  # no Google Tasks in this build. Set by scripts/gn.py, never in the repository.
++  hydrogen_google_client_id = ""
++  hydrogen_google_client_secret = ""
++}
++
+ # Header only: see technical.h.
+ source_set("technical") {
+   sources = [ "technical.h" ]
+@@ -169,6 +176,10 @@ source_set("tasks") {
+     "tasks.cc",
+     "tasks.h",
+   ]
++  defines = [
++    "HYDROGEN_GOOGLE_CLIENT_ID=\"$hydrogen_google_client_id\"",
++    "HYDROGEN_GOOGLE_CLIENT_SECRET=\"$hydrogen_google_client_secret\"",
++  ]
+   public_deps = [ "//base" ]
+   deps = [
+     ":prefs",
