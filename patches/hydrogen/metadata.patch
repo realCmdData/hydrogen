@@ -1,0 +1,48 @@
+--- a/build/util/LASTCHANGE.dummy
++++ b/build/util/LASTCHANGE.dummy
+@@ -1 +1,2 @@
+ LASTCHANGE=0000000000000000000000000000000000000000-0000000000000000000000000000000000000000
++LASTCHANGE_YEAR=2026
+--- a/chrome/installer/helium_update_helper/BUILD.gn
++++ b/chrome/installer/helium_update_helper/BUILD.gn
+@@ -3,6 +3,7 @@
+ # the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+ import("//build/config/win/manifest.gni")
++import("//chrome/process_version_rc_template.gni")
+ import("//chrome/updater/winsparkle.gni")
+ 
+ assert(is_win)
+@@ -35,6 +36,7 @@ executable("helium_update_helper") {
+ 
+   deps = [
+     ":helium_update_helper_manifest",
++    ":version_resources",
+     "//base",
+     "//base/i18n:win_i18n",
+     "//chrome/install_static:install_static_util",
+@@ -57,3 +59,8 @@ executable("helium_update_helper") {
+     "wintrust.lib",
+   ]
+ }
++
++process_version_rc_template("version_resources") {
++  sources = [ "helium_update_helper_exe.ver" ]
++  output = "$target_gen_dir/helium_update_helper_exe.rc"
++}
+--- /dev/null
++++ b/chrome/installer/helium_update_helper/helium_update_helper_exe.ver
+@@ -0,0 +1,2 @@
++INTERNAL_NAME=helium_update_helper_exe
++ORIGINAL_FILENAME=helium_update_helper.exe
+--- a/chrome/app/theme/chromium/BRANDING
++++ b/chrome/app/theme/chromium/BRANDING
+@@ -4,7 +4,7 @@ PRODUCT_FULLNAME=Hydrogen
+ PRODUCT_SHORTNAME=Hydrogen
+ PRODUCT_INSTALLER_FULLNAME=Hydrogen Installer
+ PRODUCT_INSTALLER_SHORTNAME=Hydrogen Installer
+-COPYRIGHT=Copyright @LASTCHANGE_YEAR@ The Helium Authors. All rights reserved.
++COPYRIGHT=Copyright @LASTCHANGE_YEAR@ The Hydrogen Authors. All rights reserved.
+ MAC_BUNDLE_ID=net.hydrogen
+ MAC_CREATOR_CODE=Cr24
+ MAC_TEAM_ID=S4Q33XPHB4

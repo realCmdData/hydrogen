@@ -29,6 +29,7 @@ Hydrogen is a desktop web browser for Windows built on [Helium](https://github.c
 - [Automatic updates](#automatic-updates)
 - [Performance](#performance)
 - [Privacy](#privacy)
+- [Code signing policy](#code-signing-policy)
 - [FAQ](#faq)
 - [Building from source](#building-from-source)
 - [Credits and license](#credits-and-license)
@@ -108,7 +109,7 @@ Browsers such as Dia build an AI layer into every page. Hydrogen goes the other 
 
 Notes:
 - **Windows 11, 64-bit (x64).** The glass effect needs Windows 11 22H2 or later with "Transparency effects" on.
-- **The installer is not code-signed**, so Windows SmartScreen may ask you to confirm ("More info" → "Run anyway"). Updates are verified with Hydrogen's own signing key (see below).
+- **Releases are currently unsigned** while code signing is being set up (see [Code signing policy](#code-signing-policy)), so Windows SmartScreen may ask you to confirm ("More info" → "Run anyway"). Updates are verified with Hydrogen's own signing key (see below).
 - Current releases are development builds, so the download (about 550 MB) and the install (about 1.3 GB) are larger than an optimized release build would be.
 - The new interface text (home screen, Hydrogen's settings) is English only for now.
 
@@ -140,6 +141,19 @@ Hydrogen also turns off Chromium's stack-sampling profiler, which non-Google bui
 - No telemetry, and crash reports stay on your PC.
 - imput's optional Helium services (filter list updates and an extension download proxy) are only used if you accept them during setup.
 - The updater contacts github.com once an hour. The AI assistants, and the weather (Open-Meteo, only if you turn it on), are contacted only when you use them.
+
+## Code signing policy
+
+Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+
+### Team roles
+
+- **Committers and Reviewers:** [@realCmdData](https://github.com/realCmdData) — all changes are developed in this public GitHub repository, checked by the repository's patch-series lint and UI regression tests, and built from source in public GitHub Actions workflows.
+- **Approvers:** [@realCmdData](https://github.com/realCmdData) — release signing requests require explicit manual approval in SignPath and are only approved for tagged release builds produced by this repository's GitHub Actions pipeline.
+
+### Privacy policy
+
+Hydrogen does not collect, store, or transmit personal data, usage analytics, or telemetry. Crash reports stay locally on your device and are never uploaded. Network connections are made only to websites you visit, to GitHub Releases for optional automatic update checks (which can be turned off in Settings), and to optional features only when you enable or invoke them (Helium services during setup, Open-Meteo weather on the New Tab page, Google Tasks if connected, and AI assistant websites when you ask a question).
 
 ## FAQ
 

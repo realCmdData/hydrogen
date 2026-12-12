@@ -7,16 +7,12 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: Download package
+    - name: Download packages
       uses: actions/download-artifact@v4
       with:
-        name: helium-x86_64
+        pattern: hydrogen-*
         path: release-artifacts
-    - name: Download arm package
-      uses: actions/download-artifact@v4
-      with:
-        name: helium-arm64
-        path: release-artifacts
+        merge-multiple: true
     - name: Create release notes
       shell: bash
       run: |
@@ -24,14 +20,22 @@ runs:
         submodule_commit_at() {
             git ls-tree "$1" helium-chromium | awk '{print $3}'
         }
-        LAST_TAG=$(git describe --tags --abbrev=0)
-        COMMIT_THEN=$(submodule_commit_at "$LAST_TAG")
+        LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
         COMMIT_NOW=$(submodule_commit_at HEAD)
         {
-          printf 'Changes since last build:\n### helium-windows\n```\n'
-          git log --oneline "$LAST_TAG..HEAD"
+          printf 'Changes since last build:\n### hydrogen\n```\n'
+          if [ -n "$LAST_TAG" ]; then
+            git log --oneline "$LAST_TAG..HEAD"
+          else
+            git log --oneline -n 20
+          fi
           printf '```\n\n### helium-chromium\n```\n'
-          git -C helium-chromium log --oneline "$COMMIT_THEN..$COMMIT_NOW"
+          if [ -n "$LAST_TAG" ]; then
+            COMMIT_THEN=$(submodule_commit_at "$LAST_TAG")
+            git -C helium-chromium log --oneline "$COMMIT_THEN..$COMMIT_NOW"
+          else
+            git -C helium-chromium log --oneline -n 20
+          fi
           printf '```\n\n---\n\n'
           printf 'See [this GitHub Actions Run](%s) for the [Workflow file](%s/workflow) used as well as the build logs and artifacts\n' "$GH_RUN_HREF" "$GH_RUN_HREF"
         } | tee ./github_release_note.md
@@ -41,4 +45,4 @@ runs:
         tag: ${{ inputs.version }}
         prerelease: true
         notes-file: ./github_release_note.md
-        files: release-artifacts/helium*
+        files: release-artifacts/hydrogen*

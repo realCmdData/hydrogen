@@ -11,6 +11,15 @@ on:
         type: boolean
         description: 'Create a release after build is done'
         default: false
+      arch:
+        required: false
+        type: choice
+        description: 'Target architecture'
+        default: 'x86_64'
+        options:
+          - x86_64
+          - arm64
+          - all
 
 permissions:
   contents: read
@@ -20,7 +29,7 @@ jobs:
     name: Build ${{ matrix.arch }}
     strategy:
       matrix:
-        arch: [x86_64, arm64]
+        arch: ${{ fromJson(inputs.arch == 'all' && '["x86_64","arm64"]' || format('["{0}"]', inputs.arch)) }}
       fail-fast: false
     uses: ./.github/workflows/build-steps.yml
     secrets:

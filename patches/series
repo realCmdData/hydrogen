@@ -77,3 +77,4 @@ hydrogen/aurora.patch
 hydrogen/bento.patch
 hydrogen/settle.patch
 hydrogen/tasks.patch
+hydrogen/metadata.patch
