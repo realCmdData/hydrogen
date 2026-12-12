@@ -81,6 +81,8 @@ start r25 "$(python homeprefs.py)" chrome://newtab/; timeout 90 node canvas.mjs 
 start r26 "$(python homeprefs.py 4 "$(cygpath -w "$PICS")")" chrome://newtab/; timeout 60 node backdrop.mjs "$(port r26)" "$PID" folder || status=1; stop
 start r27 "$(python homeprefs.py 3 "$(cygpath -w "$PICS")")" --ignore-certificate-errors chrome://newtab/; timeout 60 node backdrop.mjs "$(port r27)" "$PID" web || status=1; stop
 start r28 "$(python homeprefs.py)" about:blank; timeout 60 node settingsui.mjs "$(port r28)" "$PID" || status=1; stop
+echo "== shortcuts and search box on the New Tab page"
+start s1 '{"custom_links":{"initialized":true,"list":[{"url":"http://s1.test/","title":"Site 1","isMostVisited":false},{"url":"http://s2.test/","title":"Site 2","isMostVisited":false},{"url":"http://s3.test/","title":"Site 3","isMostVisited":false},{"url":"http://s4.test/","title":"Site 4","isMostVisited":false},{"url":"http://s5.test/","title":"Site 5","isMostVisited":false},{"url":"http://s6.test/","title":"Site 6","isMostVisited":false},{"url":"http://s7.test/","title":"Site 7","isMostVisited":false},{"url":"http://s8.test/","title":"Site 8","isMostVisited":false},{"url":"http://s9.test/","title":"Site 9","isMostVisited":false},{"url":"http://s10.test/","title":"Site 10","isMostVisited":false}]}}' chrome://newtab/; sleep 4; timeout 90 node settle.mjs "$(port s1)" "$PID" || status=1; stop
 echo "== folder sync between two profiles"
 SYNC="$(python -c 'import tempfile;print(tempfile.gettempdir())')/hydrogen-uitest/drive"
 mkdir -p "$SYNC"

@@ -53,7 +53,7 @@ check('with each drive\'s own icon', Array.isArray(drives) &&
       drives?.map((d) => `${d.name}: ${d.icon ? 'icon' : 'no icon'}`).join(', '));
 check('and offers what syncs', await settings.evaluate(`(() => {
   const page = ${el}.getRootNode().host;
-  return ['Bookmarks', 'History', 'Workspaces and open tabs'].every((label) =>
+  return ['Bookmarks', 'History', 'Workspaces and open tabs', 'Settings'].every((label) =>
       [...page.shadowRoot.querySelectorAll('settings-toggle-button')].some((t) => t.label === label));
 })()`));
 
@@ -95,6 +95,8 @@ if (mode === 'first') {
     await chrome.tabs.update(tab.id, {pinned: true});
   })()`);
   await sleep(1000);
+  // A setting made here, for the second computer to take (settings sync).
+  await setPref('hydrogen.home.message', "'Synced hello'");
   check('a short password is refused', (await turnOn('short', '')).includes('8 characters'));
   const error = await turnOn(PASSWORD, '');
   check('sync turns on with a password', error === '', error);
@@ -129,6 +131,8 @@ if (mode === 'first') {
   check('with its open tab', devices?.[0]?.tabs.some((t) => t.url.includes('shop.test')), devices?.[0]?.tabs);
   check('its bookmark arrived', await hasBookmark('http://first.test/') === 1);
   check("and this computer's own bookmark stayed", await hasBookmark('http://second.test/') === 1);
+  const message = await waitFor(`new Promise((ok) => chrome.settingsPrivate.getPref('hydrogen.home.message', (p) => ok(p.value === 'Synced hello' ? p.value : null)))`);
+  check("the other computer's settings came over", message === 'Synced hello', message);
   const worker = await c.open((t) => t.type === 'service_worker' && t.url.endsWith('/worker.js'));
   const urls = await worker.evaluate(`(async () => (await chrome.tabs.query({})).map((t) => [t.url || t.pendingUrl, t.pinned]))()`);
   check("the other computer's open tab opened here", urls.some(([u, p]) => !p && u.includes('shop.test:8765/links.html')), urls);
@@ -143,7 +147,7 @@ if (mode === 'first') {
   await setPref('hydrogen.sync.tabs', false);
   const shared = await waitFor(`${el}.state_.devices[0]?.tabsShared === false ? ${el}.syncingText_() : null`);
   check("leaving open tabs out hides the other computer's tabs", shared !== null, shared);
-  check('and says what still syncs', shared === 'Syncing bookmarks and history, encrypted with your password.', shared);
+  check('and says what still syncs', shared === 'Syncing bookmarks, history and settings, encrypted with your password.', shared);
   await setPref('hydrogen.sync.tabs', true);
   await settings.evaluate(`${el}.onTurnOffClick_()`);
   await sleep(1500);

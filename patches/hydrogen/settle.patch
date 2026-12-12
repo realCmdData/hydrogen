@@ -1,0 +1,412 @@
+--- a/chrome/browser/hydrogen/command_bar.cc
++++ b/chrome/browser/hydrogen/command_bar.cc
+@@ -128,6 +128,21 @@ std::optional<PlacedBox> PlacedSearchBox
+       std::clamp(static_cast<int>(search->FindDouble("w").value_or(kMaxWidth)),
+                  kMinWidth, 4 * kMaxWidth)};
+ }
++
++// What the New Tab page's own box says (hydrogenPlaceholder_() in
++// new_tab_page/app.ts): the assistant the user put first, so that the bar
++// that takes its place doesn't change the words.
++std::u16string Placeholder(Profile& profile) {
++  const base::ListValue assistants = AiServicesForNewTabPage(profile);
++  const std::string* const keyword =
++      !assistants.empty() && assistants.front().is_dict()
++          ? assistants.front().GetDict().FindString("keyword")
++          : nullptr;
++  return keyword ? u"Search, enter an address, or ask \"" +
++                       base::UTF8ToUTF16(*keyword) + u", …\""
++                 : u"Search or enter an address";
++}
++
+ constexpr int kInputHeight = 52;
+ constexpr int kRowHeight = 40;
+ constexpr int kPadding = 8;
+@@ -564,6 +579,7 @@ void CommandBar::Open() {
+   selected_ = 0;
+   views::View* const shadow = widget_->GetContentsView()->children().front();
+   panel_->field()->SetText(std::u16string());
++  panel_->field()->SetPlaceholderText(Placeholder(*browser_view_->GetProfile()));
+   panel_->SetCanProcessEventsWithinSubtree(true);
+   Update();
+ 
+--- a/chrome/browser/hydrogen/folder_sync.cc
++++ b/chrome/browser/hydrogen/folder_sync.cc
+@@ -123,6 +123,8 @@ constexpr char kBookmarksAt[] = "bookmar
+ constexpr char kMergedAt[] = "merged_at";
+ constexpr char kWorkspacesHash[] = "workspaces_hash";
+ constexpr char kWorkspacesAt[] = "workspaces_at";
++constexpr char kSettingsHash[] = "settings_hash";
++constexpr char kSettingsAt[] = "settings_at";
+ 
+ scoped_refptr<base::SequencedTaskRunner> FileRunner() {
+   static base::NoDestructor<scoped_refptr<base::SequencedTaskRunner>> runner(
+@@ -430,12 +432,121 @@ std::string WorkspacesHash(const base::D
+   return Hash(base::Value(std::move(shape)));
+ }
+ 
++// The settings that travel, by pref name. Left out on purpose: sync's own; what
++// belongs to one computer (paths, the pictures kept as data: URLs, which would
++// make the file big, connected accounts and their tokens); what open tabs
++// already carry (workspaces, pins, tile sizes by pin id); state that is only
++// bookkeeping (what was added once, saved logins by id); and Helium's setup
++// and service switches. A name the browser doesn't have is skipped.
++constexpr const char* kSyncedSettings[] = {
++    kTintStrengthPref,
++    kTintAmountPref,
++    kTileHeightPref,
++    kCtrlTNewTabPagePref,
++    kPalettePref,
++    kCustomColorsPref,
++    kAutoCloseHoursPref,
++    kAutoGroupPref,
++    kGroupRulesPref,
++    kAiDestinationPref,
++    kAiDefaultPref,
++    kAiAutoSendPref,
++    kHomeFontPref,
++    kHomeMessagePref,
++    kHomeShortcutsPref,
++    kHomeWeatherPref,
++    kHomeWeatherPlacePref,
++    kHomeWeatherColourPref,
++    kHomeBackgroundPref,
++    kHomeBackgroundUrlsPref,
++    kHomeBackgroundIntervalPref,
++    kHomeSuggestedShortcutsPref,
++    kHomeLayoutPref,
++    kHomeCardsPref,
++    kHomeSummariesPref,
++    kHomeClockPref,
++    kHomeLogosMonoPref,
++    kHomeAssistantsHiddenPref,
++    kWarnLastTabPref,
++    kLastTabToPinPref,
++    kWorkspaceUnloadPref,
++    "helium.browser.centered_location_bar",
++    "helium.browser.custom_accelerators",
++    "helium.browser.layout",
++    "helium.browser.minimal_location_bar",
++    "helium.browser.mru_tab_cycling",
++    "helium.browser.native_frame_materials",
++    "helium.browser.new_tab_next_to_active",
++    "helium.browser.rounded_frame",
++    "helium.browser.shift_right_click_context_menu",
++    "helium.browser.show_avatar_button",
++    "helium.browser.show_back_button",
++    "helium.browser.show_dynamic_new_tab_button",
++    "helium.browser.show_extensions_button",
++    "helium.browser.show_media_button",
++    "helium.browser.show_menu_button",
++    "helium.browser.show_progress_bar",
++    "helium.browser.show_reload_button",
++    "helium.browser.show_vertical_tabs_collapse_button",
++    "helium.browser.show_zoom_indicator",
++    "helium.browser.ui_density",
++    "helium.browser.vertical_right_aligned",
++    "helium.browser.zen_mode",
++    "helium.global_privacy_control",
++    "helium.omnibox.autocomplete.bookmark_enabled",
++    "helium.omnibox.autocomplete.history_enabled",
++    "helium.settings.behavior.vertical_collapse_shortcut",
++};
++
++// The values the user set of those settings, by pref name; a setting left at
++// its default isn't there, so that going back to it travels too.
++base::DictValue SnapshotSettings(PrefService* prefs) {
++  base::DictValue values;
++  for (const char* name : kSyncedSettings) {
++    // Asking for a pref that isn't registered is fatal.
++    const base::Value* const value =
++        prefs->FindPreference(name) ? prefs->GetUserPrefValue(name) : nullptr;
++    if (!value) {
++      continue;
++    }
++    // A picture or a folder is this computer's own.
++    if (std::string_view(name) == kHomeBackgroundPref && value->is_int() &&
++        (value->GetInt() == static_cast<int>(HomeBackground::kImage) ||
++         value->GetInt() == static_cast<int>(HomeBackground::kFolder))) {
++      continue;
++    }
++    values.Set(name, value->Clone());
++  }
++  return values;
++}
++
++void ApplySettings(PrefService* prefs, const base::DictValue& values) {
++  for (const char* name : kSyncedSettings) {
++    const PrefService::Preference* const pref = prefs->FindPreference(name);
++    if (!pref) {
++      continue;
++    }
++    const base::Value* const value = values.Find(name);
++    if (value) {
++      if (value->type() == pref->GetType()) {
++        prefs->Set(name, *value);
++      }
++    } else if (std::string_view(name) != kHomeBackgroundPref &&
++               prefs->GetUserPrefValue(name)) {
++      // Back to the default there. Not the background, which is missing when
++      // that computer shows a picture of its own.
++      prefs->ClearPref(name);
++    }
++  }
++}
++
+ }  // namespace
+ 
+ FolderSync::FolderSync(Profile* profile) : profile_(profile) {
+   PrefService* const prefs = profile_->GetPrefs();
+   choices_.Init(prefs);
+-  for (const char* pref : {kSyncBookmarksPref, kSyncHistoryPref, kSyncTabsPref}) {
++  for (const char* pref : {kSyncBookmarksPref, kSyncHistoryPref, kSyncTabsPref,
++                           kSyncSettingsPref}) {
+     choices_.Add(pref, base::BindRepeating(&FolderSync::OnChoiceChanged,
+                                            base::Unretained(this)));
+   }
+@@ -628,6 +739,7 @@ void FolderSync::OnRead(base::DictValue
+   const bool sync_bookmarks = prefs->GetBoolean(kSyncBookmarksPref);
+   const bool sync_history = prefs->GetBoolean(kSyncHistoryPref);
+   const bool sync_tabs = prefs->GetBoolean(kSyncTabsPref);
++  const bool sync_settings = prefs->GetBoolean(kSyncSettingsPref);
+ 
+   devices_.clear();
+   for (const base::DictValue& remote : remotes) {
+@@ -682,6 +794,15 @@ void FolderSync::OnRead(base::DictValue
+     state.Remove(kWorkspacesAt);
+     prefs->SetDict(kSyncStatePref, std::move(state));
+   }
++  if (sync_settings) {
++    payload.Set("settings", MergeSettings(remotes));
++  } else {
++    // As with bookmarks: when settings come back, the other computers' win.
++    base::DictValue state = prefs->GetDict(kSyncStatePref).Clone();
++    state.Remove(kSettingsHash);
++    state.Remove(kSettingsAt);
++    prefs->SetDict(kSyncStatePref, std::move(state));
++  }
+ 
+   base::ListValue tabs;
+   for (BrowserWindowInterface* browser : GetAllBrowserWindowInterfaces()) {
+@@ -926,6 +1047,59 @@ base::DictValue FolderSync::MergeWorkspa
+   return workspaces;
+ }
+ 
++base::DictValue FolderSync::MergeSettings(
++    const std::vector<base::DictValue>& remotes) {
++  PrefService* const prefs = profile_->GetPrefs();
++  base::DictValue state = prefs->GetDict(kSyncStatePref).Clone();
++  const base::Time now = base::Time::Now();
++
++  base::DictValue values = SnapshotSettings(prefs);
++  std::string hash = Hash(base::Value(values.Clone()));
++  const std::string* const known_hash = state.FindString(kSettingsHash);
++  base::Time changed_at = TimeAt(state, kSettingsAt).value_or(base::Time());
++  // Joining: the other computers' settings win, so that a computer that has
++  // never synced doesn't overrule them with its defaults.
++  const bool joining = !known_hash;
++  if (joining) {
++    changed_at = base::Time();
++  } else if (*known_hash != hash) {
++    changed_at = now;
++  }
++
++  // The computer whose settings changed last.
++  const base::DictValue* newest = nullptr;
++  base::Time newest_at = changed_at;
++  for (const base::DictValue& remote : remotes) {
++    const base::DictValue* const synced = remote.FindDict("settings");
++    const base::DictValue* const synced_values =
++        synced ? synced->FindDict("values") : nullptr;
++    const std::optional<base::Time> at =
++        synced ? TimeAt(*synced, "at") : std::nullopt;
++    if (synced_values && at && *at <= now + base::Days(1) && *at > newest_at) {
++      newest = synced_values;
++      newest_at = *at;
++    }
++  }
++
++  if (newest && Hash(base::Value(newest->Clone())) != hash) {
++    ApplySettings(prefs, *newest);
++    values = SnapshotSettings(prefs);
++    hash = Hash(base::Value(values.Clone()));
++    changed_at = newest_at;
++  } else if (newest) {
++    changed_at = newest_at;
++  } else if (joining) {
++    changed_at = now;
++  }
++
++  state.Set(kSettingsHash, hash);
++  state.Set(kSettingsAt, base::TimeToValue(changed_at));
++  prefs->SetDict(kSyncStatePref, std::move(state));
++  return base::DictValue()
++      .Set("at", base::TimeToValue(changed_at))
++      .Set("values", std::move(values));
++}
++
+ void FolderSync::OnWritten(std::string problem) {
+   busy_ = false;
+   if (!problem.empty()) {
+--- a/chrome/browser/hydrogen/folder_sync.h
++++ b/chrome/browser/hydrogen/folder_sync.h
+@@ -2,7 +2,7 @@
+ // You can use, redistribute, and/or modify this source code under
+ // the terms of the GPL-3.0 license that can be found in the LICENSE file.
+ 
+-// Folder sync: a profile's bookmarks, recent history and open tabs, encrypted
++// Folder sync: a profile's bookmarks, recent history, open tabs and settings, encrypted
+ // end to end, through a folder that a cloud drive's own app keeps in sync
+ // (Proton Drive, Google Drive, OneDrive, Dropbox...). No server of Hydrogen's
+ // is involved and the drive only ever sees ciphertext.
+@@ -17,12 +17,14 @@
+ // - bookmarks: the newest computer's bookmarks bar and other bookmarks win,
+ //   but bookmarks added here since the last merge are kept, so nothing added
+ //   anywhere gets lost; deletions travel;
++// - settings: the browser's own settings (the list is in folder_sync.cc), the
++//   same way as open tabs: the computer where they changed last wins;
+ // - open tabs: the workspaces with their tabs, groups and, where a workspace
+ //   says so, its Essentials and pinned list. The computer where they changed
+ //   last wins, and the others become the same: missing tabs open unloaded,
+ //   tabs it closed close (History keeps them). Each computer's tabs are also
+ //   listed in Settings.
+-// Each of the three can be left out (kSyncBookmarksPref and the others): then
++// Each of the four can be left out (kSyncBookmarksPref and the others): then
+ // it is neither written nor taken from the other computers.
+ 
+ #ifndef CHROME_BROWSER_HYDROGEN_FOLDER_SYNC_H_
+@@ -140,6 +142,9 @@ class FolderSync : public KeyedService {
+   // Takes the newest computer's workspaces if they changed after this one's,
+   // and returns this one's to write.
+   base::DictValue MergeWorkspaces(const std::vector<base::DictValue>& remotes);
++  // The same for the settings: the newest computer's win, and this one's are
++  // returned to write.
++  base::DictValue MergeSettings(const std::vector<base::DictValue>& remotes);
+   void Notify();
+   // One of the what-syncs prefs changed.
+   void OnChoiceChanged();
+--- a/chrome/browser/hydrogen/prefs.cc
++++ b/chrome/browser/hydrogen/prefs.cc
+@@ -76,6 +76,7 @@ void RegisterProfilePrefs(user_prefs::Pr
+   registry->RegisterBooleanPref(kSyncBookmarksPref, true);
+   registry->RegisterBooleanPref(kSyncHistoryPref, true);
+   registry->RegisterBooleanPref(kSyncTabsPref, true);
++  registry->RegisterBooleanPref(kSyncSettingsPref, true);
+ }
+ 
+ }  // namespace hydrogen
+--- a/chrome/browser/hydrogen/prefs.h
++++ b/chrome/browser/hydrogen/prefs.h
+@@ -179,6 +179,8 @@ inline constexpr char kSyncStatePref[] =
+ inline constexpr char kSyncBookmarksPref[] = "hydrogen.sync.bookmarks";
+ inline constexpr char kSyncHistoryPref[] = "hydrogen.sync.history";
+ inline constexpr char kSyncTabsPref[] = "hydrogen.sync.tabs";
++// Hydrogen's and Helium's browser settings (folder_sync.cc has the list).
++inline constexpr char kSyncSettingsPref[] = "hydrogen.sync.settings";
+ 
+ void RegisterProfilePrefs(user_prefs::PrefRegistrySyncable* registry);
+ 
+--- a/chrome/browser/resources/new_tab_page/app.ts
++++ b/chrome/browser/resources/new_tab_page/app.ts
+@@ -756,9 +756,14 @@ export class AppElement extends AppEleme
+   private hydrogenBoxReported_: string = '';
+   private hydrogenBoxObserver_: ResizeObserver|null = null;
+   private hydrogenTileObserver_ = new ResizeObserver(
+-      entries => entries.forEach(
+-          entry => (entry.target as HTMLElement).style.gridRowEnd = `span ${
+-              Math.ceil((entry.borderBoxSize[0]!.blockSize + 16) / 4)}`));
++      entries => entries.forEach(entry => {
++        const tile = entry.target as HTMLElement;
++        tile.style.gridRowEnd =
++            `span ${Math.ceil((entry.borderBoxSize[0]!.blockSize + 16) / 4)}`;
++        this.hydrogenFitShortcuts_(tile, entry.contentBoxSize[0]!.inlineSize);
++        // A tile that changed size can move the search box.
++        this.scheduleHydrogenBoxReport_();
++      }));
+   private hydrogenBoxFrame_: number = 0;
+   // Hydrogen: the home screen's settings (Settings > Appearance).
+   protected accessor hydrogenFont_: number = loadTimeData.getInteger('hydrogenFont');
+@@ -1073,6 +1078,26 @@ export class AppElement extends AppEleme
+     this.callbackRouter_.removeListener(this.hydrogenCommandBarListenerId_!);
+   }
+ 
++  // Hydrogen: <cr-most-visited> counts its columns from the window's width
++  // unless it is told its container's, so in a narrow tile its five columns
++  // spilled out of the glass. Tell it, and make the tiles smaller where three
++  // of the full 112 px (most_visited.css) don't fit.
++  private hydrogenFitShortcuts_(tile: HTMLElement, width: number) {
++    const shortcuts = tile.querySelector<HTMLElement&{
++      containerWidth: number | null,
++    }>('cr-most-visited');
++    if (!shortcuts || !(width > 0)) {
++      return;
++    }
++    // The grid's padding and its extra pixel come off the width first.
++    const room = width - 17;
++    const columns = Math.max(3, Math.min(5, Math.floor(room / 112)));
++    const size = Math.max(64, Math.min(112, Math.floor(room / columns)));
++    shortcuts.style.setProperty('--most-visited-tile-size', `${size}px`);
++    // The component keeps one tile of the width free: columns = width / size - 1.
++    shortcuts.containerWidth = (columns + 1) * size;
++  }
++
+   // Hydrogen: the home block. shortcut: English only, like the command bar.
+   private updateHydrogenClock_() {
+     const now = new Date();
+@@ -1891,6 +1916,11 @@ export class AppElement extends AppEleme
+     this.hydrogenBoxObserver_.observe(this);
+     this.eventTracker_.add(
+         window, 'resize', () => this.scheduleHydrogenBoxReport_());
++    // #rhsContent is what scrolls, and a scroll event doesn't leave the shadow
++    // root it happens in: listening on the document never saw it, so the
++    // command bar stayed where the box had been before the page scrolled.
++    this.eventTracker_.add(
++        this.$.rhsContent, 'scroll', () => this.scheduleHydrogenBoxReport_());
+     this.eventTracker_.add(
+         document, 'scroll', () => this.scheduleHydrogenBoxReport_(),
+         /*capture=*/ true);
+--- a/chrome/browser/extensions/api/settings_private/prefs_util.cc
++++ b/chrome/browser/extensions/api/settings_private/prefs_util.cc
+@@ -261,6 +261,8 @@ const PrefsUtil::TypedPrefMap& PrefsUtil
+       settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kSyncTabsPref] =
+       settings_api::PrefType::kBoolean;
++  (*s_allowlist)[::hydrogen::kSyncSettingsPref] =
++      settings_api::PrefType::kBoolean;
+   (*s_allowlist)[::hydrogen::kAiDefaultPref] = settings_api::PrefType::kString;
+   (*s_allowlist)[::hydrogen::kHomeFontPref] = settings_api::PrefType::kNumber;
+   (*s_allowlist)[::hydrogen::kHomeMessagePref] =
+--- a/chrome/browser/resources/settings/hydrogen_page/sync_page.html.ts
++++ b/chrome/browser/resources/settings/hydrogen_page/sync_page.html.ts
+@@ -11,7 +11,7 @@ export function getHtml(this: SettingsHy
+   return html`<!--_html_template_start_-->
+ <settings-section page-title="Sync" class="cr-centered-card-container">
+   <hydrogen-explainer kind="sync" heading="Your browser on all your computers"
+-      text="Bookmarks, history and open tabs, through the cloud drive you already use. Encrypted here; the drive only stores what it can't read.">
++      text="Bookmarks, history, open tabs and settings, through the cloud drive you already use. Encrypted here; the drive only stores what it can't read.">
+   </hydrogen-explainer>
+   <hydrogen-sync></hydrogen-sync>
+ </settings-section>
+@@ -28,6 +28,10 @@ export function getHtml(this: SettingsHy
+       label="Workspaces and open tabs"
+       sub-label="The same workspaces, tabs and groups on every computer; the one used last wins. Whether a workspace's Essentials and pinned tabs come along is in its menu in the sidebar.">
+   </settings-toggle-button>
++  <settings-toggle-button class="hr" id="syncSettings"
++      pref-key="hydrogen.sync.settings" label="Settings"
++      sub-label="Hydrogen's and the browser's own settings, such as the home screen, tabs, theme and toolbar; the computer where they changed last wins. Not passwords, search engines or extensions.">
++  </settings-toggle-button>
+ </settings-section>
+ <!--_html_template_end_-->`;
+   // clang-format on
+--- a/chrome/browser/ui/webui/settings/hydrogen_sync_handler.cc
++++ b/chrome/browser/ui/webui/settings/hydrogen_sync_handler.cc
+@@ -89,7 +89,8 @@ base::DictValue HydrogenSyncHandler::Get
+   for (const auto& [pref, name] :
+        {std::pair{hydrogen::kSyncBookmarksPref, "bookmarks"},
+         std::pair{hydrogen::kSyncHistoryPref, "history"},
+-        std::pair{hydrogen::kSyncTabsPref, "open tabs"}}) {
++        std::pair{hydrogen::kSyncTabsPref, "open tabs"},
++        std::pair{hydrogen::kSyncSettingsPref, "settings"}}) {
+     if (prefs->GetBoolean(pref)) {
+       syncs.Append(name);
+     }
