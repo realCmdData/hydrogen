@@ -10,8 +10,15 @@ export async function connect(port) {
     await new Promise((ok, bad) => { ws.onopen = ok; ws.onerror = bad; });
     let id = 0;
     const waiting = new Map();
+    const listeners = new Map();
+    // The next event of that name, e.g. once('Input.dragIntercepted').
+    const once = (method) => new Promise((ok) => listeners.set(method, [...(listeners.get(method) ?? []), function f(p) {
+      listeners.set(method, listeners.get(method).filter((g) => g !== f));
+      ok(p);
+    }]));
     ws.onmessage = (m) => {
       const msg = JSON.parse(m.data);
+      if (msg.method) listeners.get(msg.method)?.forEach((f) => f(msg.params));
       if (waiting.has(msg.id)) {
         const { ok, bad } = waiting.get(msg.id);
         waiting.delete(msg.id);
@@ -38,7 +45,7 @@ export async function connect(port) {
         await send('Input.dispatchMouseEvent', { type, ...p, button, modifiers, clickCount: 1 });
       }
     };
-    return { send, evaluate, click, close: () => ws.close(), id: target.id };
+    return { send, evaluate, click, once, close: () => ws.close(), id: target.id };
   }
 
   async function find(match, tries = 50) {

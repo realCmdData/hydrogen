@@ -48,14 +48,15 @@ await sleep(800);
 const page = await c.open((t) => t.type === 'page' && t.url.startsWith('chrome://newtab'));
 const boxShows = () => page.evaluate(`getComputedStyle(document.querySelector('ntp-app').shadowRoot.querySelector('#hydrogenSearch')).visibility === 'visible'`);
 // A person's click on the page's box, posted to the window. Where the page lies
-// in the window comes from a first click on its empty space.
+// in the window comes from a first click on its empty space, left of the
+// Orbit's ring (the box lies under it).
 await page.evaluate(`addEventListener('mousedown', (e) => window.hit = [e.clientX, e.clientY], true)`);
-win('pclick', pid, '700', '700');
+win('pclick', pid, '350', '250');
 await sleep(700);
 const [hitX, hitY] = await page.evaluate('window.hit');
 const clickBox = async () => {
   const [x, y] = await page.evaluate(`(() => { const r = document.querySelector('ntp-app').shadowRoot.querySelector('#hydrogenSearch').getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
-  win('pclick', pid, String(Math.round(x + 700 - hitX)), String(Math.round(y + 700 - hitY)));
+  win('pclick', pid, String(Math.round(x + 350 - hitX)), String(Math.round(y + 250 - hitY)));
   await sleep(1000);
 };
 check('the page shows its search box', await boxShows(), null);
@@ -97,7 +98,7 @@ const assistant = await page.evaluate(`(() => {
           r.y - root.querySelector('#hydrogenSearch').getBoundingClientRect().bottom];
 })()`);
 if (assistant) {
-  win('pclick', pid, String(Math.round(assistant[0] + 700 - hitX)), String(Math.round(assistant[1] + 700 - hitY)));
+  win('pclick', pid, String(Math.round(assistant[0] + 350 - hitX)), String(Math.round(assistant[1] + 250 - hitY)));
   await sleep(1000);
 }
 check(`an assistant button below the open bar takes a click (${assistant?.[2]} px below the box)`, !!assistant && await page.evaluate('!!window.assistantHit'), assistant);

@@ -27,8 +27,11 @@ const inside = () => page.evaluate(`(() => {
   const mv = ${app}.querySelector('cr-most-visited');
   const grid = mv.shadowRoot.querySelector('#container').getBoundingClientRect();
   const tiles = [...mv.shadowRoot.querySelectorAll('.tile, a.tile')].map((e) => e.getBoundingClientRect());
-  const out = tiles.filter((r) => r.left < tile.left - 1 || r.right > tile.right + 1);
-  return {tile: [tile.left, tile.right], grid: [grid.left, grid.right], tiles: tiles.length, out: out.length};
+  // On the Orbit's ring (orbit.mjs) the tiles reach past the invisible tile:
+  // there they only have to stay in the window.
+  const [left, right] = mv.hasAttribute('orbit') ? [0, innerWidth] : [tile.left, tile.right];
+  const out = tiles.filter((r) => r.left < left - 1 || r.right > right + 1);
+  return {tile: [left, right], grid: mv.hasAttribute('orbit') ? [left, right] : [grid.left, grid.right], tiles: tiles.length, out: out.length};
 })()`);
 for (const width of [1400, 900]) {
   await page.send('Emulation.setDeviceMetricsOverride',

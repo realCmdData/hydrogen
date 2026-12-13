@@ -65,6 +65,7 @@ echo "== new tab page"
 start r19 '{"helium":{"browser":{"zen_mode":true}}}' "http://shop.test:8765/links.html"; timeout 150 node newtab.mjs "$(port r19)" "$PID" || status=1; stop
 start r22 '{"hydrogen":{"commandbar":{"ctrl_t_ntp":true}}}' "http://shop.test:8765/links.html"; timeout 60 node fasttype.mjs "$(port r22)" "$PID" || status=1; stop
 start r23 '{}' "http://shop.test:8765/links.html"; timeout 90 node tiles.mjs "$(port r23)" "$PID" || status=1; stop
+start r33 '{"custom_links":{"initialized":true,"list":[{"title":"Shop","url":"http://shop.test:8765/links.html"},{"title":"Idle","url":"http://idle.test:8765/idle"},{"title":"App","url":"http://app.test:8765/login.html"}]}}' about:blank; timeout 90 node orbit.mjs "$(port r33)" "$PID" || status=1; stop
 echo "== home screen and assistants"
 start r20 '{"hydrogen":{"home":{"summaries":"00:00 claude, daily news"}}}' "--hydrogen-assistant-url=http://claude.test:8765/assistant?q={searchTerms}"; timeout 150 node home.mjs "$(port r20)" "$PID" || status=1; stop
 echo "== assistants beside Essentials of the same domain, cards per assistant, picture-in-picture in Essentials"

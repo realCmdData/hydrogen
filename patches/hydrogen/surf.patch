@@ -1,0 +1,887 @@
+--- a/components/helium_onboarding/src/lib/browser/index.ts
++++ b/components/helium_onboarding/src/lib/browser/index.ts
+@@ -10,8 +10,9 @@ export * from "./ai";
+ 
+ export { setup } from "./setup";
+ 
++// Hydrogen: only used when setup ends, and the first page after setup is hydrogen.surf.
+ export const openNewTab = () => {
+     const url = platform.is.android ? "chrome-native://newtab/"
+-                                    : "chrome://newtab";
++                                    : "https://hydrogen.surf/";
+     window.open(url, "_self");
+ }
+--- a/chrome/browser/resources/new_tab_page/app.css
++++ b/chrome/browser/resources/new_tab_page/app.css
+@@ -564,19 +564,23 @@ ntp-lens-upload-dialog {
+  * top, so that the box is where the bar expects it. The wash and pictures sit
+  * on #rhsWrapper, so they stay put while the page scrolls. */
+ #rhsWrapper[data-hydrogen-background] {
+-  --hydrogen-canvas: #eef3ff;
+-  --hydrogen-box: #fff;
+-  --hydrogen-edge: rgba(22, 32, 61, 0.14);
+-  --hydrogen-hairline: rgba(255, 255, 255, 0.9);
+-  --hydrogen-card: rgba(255, 255, 255, 0.62);
+-  --hydrogen-pin-fill: rgba(244, 247, 255, 0.94);
+-  --hydrogen-text: #16203d;
+-  --hydrogen-muted: #4a5880;
+-  --hydrogen-accent: #3b5bdb;
+-  --hydrogen-blob-1: #7fb0ff;
+-  --hydrogen-blob-2: #ffb1e6;
+-  --hydrogen-blob-3: #9ff0d8;
+-  --hydrogen-glass: blur(22px) saturate(1.4);
++  /* The canvas is the first colour of the Orbit backdrop (hydrogen_dither.ts).
++   * Box, edge, card, glass and the search box's shadow are the command bar's
++   * own (CommandBar's Panel and BoxShadow), so the bar opening over the page's
++   * box changes nothing. */
++  --hydrogen-canvas: #eef5fa;
++  --hydrogen-box: #f8fafc;
++  --hydrogen-edge: rgba(0, 0, 0, 0.122);
++  --hydrogen-hairline: var(--hydrogen-edge);
++  --hydrogen-card: rgba(248, 250, 252, 0.902);
++  --hydrogen-pin-fill: var(--hydrogen-box);
++  --hydrogen-glass: blur(30px);
++  --hydrogen-bar-shadow: 0 0 44px rgba(30, 58, 138, 0.302),
++      0 12px 40px rgba(0, 0, 0, 0.4);
++  --hydrogen-bar-text: #5f6368;
++  --hydrogen-text: #0b1b33;
++  --hydrogen-muted: #3a4d68;
++  --hydrogen-accent: #0b6e99;
+   --hydrogen-display: Sora, Figtree, system-ui, sans-serif;
+   position: relative;
+ }
+@@ -599,8 +603,8 @@ ntp-lens-upload-dialog {
+   background: var(--hydrogen-canvas);
+ }
+ 
+-/* Hydrogen Aurora: three slow blurred lights, and one that follows the
+- * pointer. Pictures cover it; the plain background has none. */
++/* Hydrogen Orbit: the dithered backdrop (hydrogen_dither.ts), where the
++ * Aurora's lights were. Pictures cover it; the plain background has none. */
+ .hydrogen-aurora {
+   display: none;
+   inset: 0;
+@@ -610,56 +614,16 @@ ntp-lens-upload-dialog {
+ }
+ 
+ :host(:not([show-background-image_]))
+-    #rhsWrapper:not([data-hydrogen-background='1']) .hydrogen-aurora {
++    #rhsWrapper:not([data-hydrogen-background='1'], :has(> .hydrogen-backdrop))
++    .hydrogen-aurora {
+   display: block;
+ }
+ 
+-.hydrogen-aurora span {
+-  animation: hydrogen-drift 22s ease-in-out infinite alternate;
+-  border-radius: 50%;
+-  filter: blur(70px);
+-  opacity: 0.75;
+-  position: absolute;
+-}
+-
+-.hydrogen-aurora span:nth-child(1) {
+-  background: var(--hydrogen-blob-1);
+-  height: 46vw;
+-  left: -8%;
+-  top: -12%;
+-  width: 46vw;
+-}
+-
+-.hydrogen-aurora span:nth-child(2) {
+-  animation-delay: -8s;
+-  background: var(--hydrogen-blob-2);
+-  height: 40vw;
+-  right: -10%;
+-  top: 10%;
+-  width: 40vw;
+-}
+-
+-.hydrogen-aurora span:nth-child(3) {
+-  animation-delay: -14s;
+-  background: var(--hydrogen-blob-3);
+-  bottom: -22%;
+-  height: 44vw;
+-  left: 30%;
+-  width: 44vw;
+-}
+-
+-.hydrogen-aurora::after {
+-  background: radial-gradient(420px circle at var(--hydrogen-spot-x, 50%)
+-      var(--hydrogen-spot-y, 20%), rgba(255, 255, 255, 0.14), transparent 70%);
+-  content: '';
+-  inset: 0;
+-  position: absolute;
+-}
+-
+-@keyframes hydrogen-drift {
+-  to {
+-    transform: translate(90px, 60px) scale(1.2);
+-  }
++#hydrogenDither {
++  display: block;
++  height: 100%;
++  image-rendering: pixelated;
++  width: 100%;
+ }
+ 
+ /* The bento: six columns of glass tiles, each as tall as its content. The rows
+@@ -667,6 +631,8 @@ ntp-lens-upload-dialog {
+  * (hydrogenFitTiles_), so shorter tiles stack beside taller ones. Placed by
+  * the user, the grid gives way and each part stands on its own. */
+ #hydrogenBento {
++  /* The Orbit's circle (see #hydrogenOrbit). */
++  --hydrogen-orbit: clamp(380px, 62vh, 560px);
+   align-items: start;
+   box-sizing: border-box;
+   color: var(--hydrogen-text);
+@@ -679,6 +645,7 @@ ntp-lens-upload-dialog {
+   grid-template-columns: repeat(6, minmax(0, 1fr));
+   max-width: 1320px;
+   padding: 72px 32px 32px;
++  position: relative;
+   width: 100%;
+ }
+ 
+@@ -691,7 +658,7 @@ ntp-lens-upload-dialog {
+   backdrop-filter: var(--hydrogen-glass);
+   background: var(--hydrogen-card);
+   border: 1px solid var(--hydrogen-hairline);
+-  border-radius: 30px;
++  border-radius: 16px;
+   box-sizing: border-box;
+   grid-column: span 2;
+   min-width: 0;
+@@ -1478,6 +1445,125 @@ ntp-lens-upload-dialog {
+   margin: 0;
+ }
+ 
++/* Orbit, the standard column's top: the clock and the greeting in the middle
++ * of a circle of --hydrogen-orbit, the shortcuts round it, the search box
++ * under it, the other tiles below. The circle's place is the backdrop's too
++ * (hydrogenOrbit_). Parts the user placed keep their own places. */
++#hydrogenOrbit {
++  display: none;
++}
++
++#rhsContent:not([data-placed]) #hydrogenOrbit {
++  display: block;
++  height: var(--hydrogen-orbit);
++  left: 0;
++  margin-inline: auto;
++  pointer-events: none;
++  position: absolute;
++  right: 0;
++  top: 0;
++  width: var(--hydrogen-orbit);
++}
++
++#hydrogenOrbit::before {
++  border: 1px dashed color-mix(in srgb, var(--hydrogen-accent) 24%,
++      transparent);
++  border-radius: 50%;
++  content: '';
++  inset: 22%;
++  position: absolute;
++}
++
++#rhsContent:not([data-placed]) #hydrogenHome {
++  backdrop-filter: none;
++  background: none;
++  border: 0;
++  gap: 6px;
++  grid-column: 1 / -1;
++  /* The circle, then room for the search box under it. */
++  height: calc(var(--hydrogen-orbit) + 96px);
++  padding: 0 0 96px;
++}
++
++#rhsContent:not([data-placed]) #hydrogenClock {
++  background: none;
++  color: var(--hydrogen-text);
++  font-size: calc(var(--hydrogen-orbit) * 0.15);
++  letter-spacing: -0.04em;
++  text-shadow: 0 0 18px var(--hydrogen-canvas);
++}
++
++#rhsContent:not([data-placed]) #hydrogenGreeting {
++  color: var(--hydrogen-accent);
++  font: italic 400 20px / 1.3 Georgia, 'Times New Roman', serif;
++  letter-spacing: -0.01em;
++  /* Inside the ring of shortcuts. */
++  max-width: calc(var(--hydrogen-orbit) * 0.9 - 110px);
++  order: 1;
++  text-shadow: 0 0 12px var(--hydrogen-canvas);
++  text-wrap: balance;
++}
++
++#rhsContent:not([data-placed]) #hydrogenSearch {
++  left: 0;
++  margin-inline: auto;
++  position: absolute;
++  right: 0;
++  top: calc(var(--hydrogen-orbit) + 28px);
++}
++
++/* The ring of shortcuts lies over the circle; between them the page beneath
++ * keeps the pointer. Out of the grid: its rows are set for tiles in flow. */
++#rhsContent:not([data-placed]) #hydrogenShortcuts {
++  animation: none;
++  backdrop-filter: none;
++  background: none;
++  border: 0;
++  grid-row: auto !important;
++  height: var(--hydrogen-orbit);
++  left: 0;
++  margin-inline: auto;
++  padding: 0;
++  pointer-events: none;
++  position: absolute;
++  right: 0;
++  top: 72px;
++  transform: none;
++  width: var(--hydrogen-orbit);
++  z-index: 1;
++}
++
++#rhsContent:not([data-placed]) #hydrogenShortcutsTitle {
++  clip: rect(0 0 0 0);
++  height: 1px;
++  overflow: hidden;
++  position: absolute;
++  width: 1px;
++}
++
++#hydrogenShortcuts cr-most-visited[orbit] {
++  --most-visited-icon-size: 52px;
++  --most-visited-orbit-edge: var(--hydrogen-edge);
++  --most-visited-orbit-size: var(--hydrogen-orbit);
++  --most-visited-orbit-surface: var(--hydrogen-card);
++  --most-visited-text-color: var(--hydrogen-muted);
++  --most-visited-tile-size: 88px;
++  --most-visited-title-font-size: 12px;
++}
++
++/* On a picture, nothing behind the words: white on a shadow, as the placed
++ * parts are. */
++#rhsContent[data-hydrogen-picture]:not([data-placed])
++    :is(#hydrogenClock, #hydrogenGreeting) {
++  color: #fff;
++  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.55);
++}
++
++#rhsContent[data-hydrogen-picture] #hydrogenShortcuts cr-most-visited[orbit] {
++  --most-visited-text-color: #fff;
++  --most-visited-text-shadow: 0 1px 6px rgba(0, 0, 0, 0.7);
++}
++
+ /* The search box stays in view, 16 pixels from the top, while the page
+  * scrolls. On the compositor: from the scroll at which it reaches the top
+  * (--hydrogen-pin-from, from hydrogenPinFrom_()), it moves down as far as the
+@@ -1489,18 +1575,23 @@ ntp-lens-upload-dialog {
+   animation-range: var(--hydrogen-pin-at) calc(var(--hydrogen-pin-at) + 10000px),
+       var(--hydrogen-pin-at) calc(var(--hydrogen-pin-at) + 24px);
+   animation-timeline: scroll(nearest block);
++  /* Drawn as the command bar draws its box (CommandBar's Panel: 52 + 2 × 8
++   * pixels high, radius 16, the field inset 8 + 12, the UI font 4 pixels
++   * larger, an 18-pixel icon 10 from the text), so that it opening here moves
++   * nothing. */
++  backdrop-filter: var(--hydrogen-glass);
+   background: var(--hydrogen-card);
+-  border: 2px solid #0b7ba8;
+-  border-radius: 30px;
++  border: 1px solid var(--hydrogen-edge);
++  border-radius: 16px;
++  box-shadow: var(--hydrogen-bar-shadow);
+   box-sizing: border-box;
+-  color: var(--hydrogen-muted);
++  color: var(--hydrogen-bar-text);
+   cursor: text;
+   display: flex;
+   flex-shrink: 0;
+-  font: inherit;
+-  font-size: 17px;
++  font: 16px 'Segoe UI', system-ui, sans-serif;
+   gap: 10px;
+-  height: 64px;
++  height: 68px;
+   padding: 0 20px;
+   text-align: start;
+   width: min(640px, 100%);
+@@ -1533,7 +1624,7 @@ ntp-lens-upload-dialog {
+ }
+ 
+ #hydrogenSearch:focus-visible {
+-  outline: 3px solid #1593c4;
++  outline: 2px solid var(--hydrogen-accent);
+   outline-offset: 2px;
+ }
+ 
+@@ -1780,18 +1871,16 @@ ntp-lens-upload-dialog {
+ 
+ @media (prefers-color-scheme: dark) {
+   #rhsWrapper[data-hydrogen-background] {
+-    --hydrogen-canvas: #0b1026;
+-    --hydrogen-box: #161d3a;
+-    --hydrogen-edge: rgba(255, 255, 255, 0.17);
+-    --hydrogen-hairline: rgba(255, 255, 255, 0.16);
+-    --hydrogen-card: rgba(255, 255, 255, 0.07);
+-    --hydrogen-pin-fill: rgba(18, 24, 52, 0.94);
+-    --hydrogen-text: #f1f5ff;
+-    --hydrogen-muted: #b4c0e2;
+-    --hydrogen-accent: #7fe3ff;
+-    --hydrogen-blob-1: #2f6bff;
+-    --hydrogen-blob-2: #9b5cff;
+-    --hydrogen-blob-3: #17d1c1;
++    --hydrogen-canvas: #060f1d;
++    --hydrogen-box: #171d2a;
++    --hydrogen-edge: rgba(255, 255, 255, 0.169);
++    --hydrogen-card: rgba(23, 29, 42, 0.902);
++    --hydrogen-bar-shadow: 0 0 44px rgba(6, 182, 212, 0.439),
++        0 12px 40px rgba(0, 0, 0, 0.4);
++    --hydrogen-bar-text: #c6c6c6;
++    --hydrogen-text: #e6f1fa;
++    --hydrogen-muted: #9db2c8;
++    --hydrogen-accent: #06b6d4;
+   }
+ 
+   /* Grok's grey would vanish on the dark page. */
+@@ -1810,10 +1899,6 @@ ntp-lens-upload-dialog {
+     transition: none;
+   }
+ 
+-  .hydrogen-aurora span {
+-    animation: none;
+-  }
+-
+   .hydrogen-summary-wait span {
+     animation: none;
+   }
+@@ -1839,10 +1924,6 @@ ntp-lens-upload-dialog {
+     backdrop-filter: none;
+     background: var(--hydrogen-box);
+   }
+-
+-  .hydrogen-aurora span {
+-    opacity: 0.35;
+-  }
+ }
+ 
+ @media (forced-colors: active) {
+--- a/chrome/browser/resources/new_tab_page/app.html
++++ b/chrome/browser/resources/new_tab_page/app.html
+@@ -3,7 +3,7 @@
+       data-hydrogen-background="${this.hydrogenBackground_}"
+       @pointermove="${this.onHydrogenPointermove_}">
+     <div class="hydrogen-aurora" aria-hidden="true">
+-      <span></span><span></span><span></span>
++      <canvas id="hydrogenDither"></canvas>
+     </div>
+     ${this.hydrogenBackdrops_.map((url, index) => html`
+       <div class="hydrogen-backdrop" aria-hidden="true"
+@@ -49,6 +49,7 @@
+       `}
+       <div id="hydrogenBento" data-font="${this.hydrogenFont_}">
+       <div id="hydrogenHome" class="hydrogen-tile">
++        <div id="hydrogenOrbit" aria-hidden="true"></div>
+         <div class="hydrogen-part" data-part="greeting"
+             style="${this.hydrogenPlaceStyle_('greeting')}"
+             ?data-hide="${this.hydrogenHidden_('greeting')}"
+@@ -313,7 +314,7 @@
+             Shortcuts
+           </h2>
+           <cr-most-visited id="mostVisited" .theme="${this.theme_?.mostVisited || null}"
+-              reflow-on-overflow
++              reflow-on-overflow ?orbit="${!this.hydrogenLayout_}"
+               ?expandable-tiles-enabled="${this.ntpNextFeaturesEnabled_}"
+               max-tiles-in-collapsed-state="${this.maxTilesInCollapsedState_}"
+               max-shortcuts-in-expanded-state="${this.maxShortcutsInExpandedState_}"
+--- a/chrome/browser/resources/new_tab_page/app.ts
++++ b/chrome/browser/resources/new_tab_page/app.ts
+@@ -40,6 +40,8 @@ import type {PageCallbackRouter, PageHan
+ import {browserProxyFactory as newTabPageProxyFactory, NtpBackgroundImageSource} from './new_tab_page.mojom-webui.js';
+ import type {NtpComposeboxElement} from './ntp_composebox.js';
+ import {ShowNtpPromosResult} from './ntp_promo.mojom-webui.js';
++import {HydrogenDither} from './hydrogen_dither.js';
++import type {HydrogenOrbit} from './hydrogen_dither.js';
+ import {hydrogenGreeting} from './hydrogen_greeting.js';
+ import type {HydrogenSky} from './hydrogen_greeting.js';
+ import {$$} from './utils.js';
+@@ -765,6 +767,8 @@ export class AppElement extends AppEleme
+         this.scheduleHydrogenBoxReport_();
+       }));
+   private hydrogenBoxFrame_: number = 0;
++  // Hydrogen: the Orbit backdrop, null without WebGL2.
++  private hydrogenDither_: HydrogenDither|null = null;
+   // Hydrogen: the home screen's settings (Settings > Appearance).
+   protected accessor hydrogenFont_: number = loadTimeData.getInteger('hydrogenFont');
+   protected accessor hydrogenWeatherColour_: boolean =
+@@ -1056,6 +1060,8 @@ export class AppElement extends AppEleme
+     realboxCanShowSecondarySideMediaQueryList.removeEventListener(
+         'change', this.onRealboxCanShowSecondarySideChanged_);
+     this.rhsWrapperResizeObserver_?.disconnect();
++    this.hydrogenDither_?.destroy();
++    this.hydrogenDither_ = null;
+ 
+     this.callbackRouter_.removeListener(
+         this.connectMicrosoftAuthToParentDocumentListenerId_!);
+@@ -1089,6 +1095,11 @@ export class AppElement extends AppEleme
+     if (!shortcuts || !(width > 0)) {
+       return;
+     }
++    // On the orbit the tiles have a size of their own (app.css).
++    if (!this.hydrogenLayout_) {
++      shortcuts.style.removeProperty('--most-visited-tile-size');
++      return;
++    }
+     // The grid's padding and its extra pixel come off the width first.
+     const room = width - 17;
+     const columns = Math.max(3, Math.min(5, Math.floor(room / 112)));
+@@ -1110,6 +1121,8 @@ export class AppElement extends AppEleme
+   // Hydrogen: tells the browser where the search box is, so that the command
+   // bar lies exactly on it. Once a frame, when anything may have moved it.
+   private scheduleHydrogenBoxReport_() {
++    // What moves the box moves the orbit.
++    this.hydrogenDither_?.invalidate();
+     if (this.hydrogenBoxFrame_) {
+       return;
+     }
+@@ -1365,15 +1378,34 @@ export class AppElement extends AppEleme
+     localStorage.setItem('hydrogenNote', this.hydrogenNote_);
+   }
+ 
+-  // The light that follows the pointer over the aurora. Set straight on the
+-  // element, so that moving doesn't render the page again.
++  // The light that follows the pointer over the backdrop.
+   protected onHydrogenPointermove_(e: PointerEvent) {
+-    const wrapper = e.currentTarget as HTMLElement;
+-    const box = wrapper.getBoundingClientRect();
+-    wrapper.style.setProperty(
+-        '--hydrogen-spot-x', `${(e.clientX - box.left) / box.width * 100}%`);
+-    wrapper.style.setProperty(
+-        '--hydrogen-spot-y', `${(e.clientY - box.top) / box.height * 100}%`);
++    const box = (e.currentTarget as HTMLElement).getBoundingClientRect();
++    this.hydrogenDither_?.point(e.clientX - box.left, e.clientY - box.top);
++  }
++
++  // Where the backdrop's orbit is: the circle the shortcuts sit on, or, with
++  // the parts placed by the user, a glow about the clock.
++  private hydrogenOrbit_(): HydrogenOrbit {
++    const canvas = this.$.rhsWrapper.getBoundingClientRect();
++    const orbit = this.shadowRoot.querySelector('#hydrogenOrbit')!
++                      .getBoundingClientRect();
++    if (orbit.width) {
++      return {
++        x: orbit.left + orbit.width / 2 - canvas.left,
++        y: orbit.top + orbit.height / 2 - canvas.top,
++        radius: orbit.width * 0.45,
++      };
++    }
++    const clock = this.shadowRoot.querySelector('#hydrogenClock')
++                      ?.getBoundingClientRect();
++    return clock?.width ?
++        {
++          x: clock.left + clock.width / 2 - canvas.left,
++          y: clock.top + clock.height / 2 - canvas.top,
++          radius: 0,
++        } :
++        {x: canvas.width / 2, y: canvas.height / 3, radius: 0};
+   }
+ 
+   protected onHydrogenSearchClick_() {
+@@ -1910,6 +1942,9 @@ export class AppElement extends AppEleme
+       this.observeRhsWrapperWidth_();
+     }
+ 
++    this.hydrogenDither_ = HydrogenDither.create(
++        this.shadowRoot.querySelector<HTMLCanvasElement>('#hydrogenDither')!,
++        () => this.hydrogenOrbit_());
+     // The box moves with the window, zoom, scrolling and the parts above it.
+     this.hydrogenBoxObserver_ =
+         new ResizeObserver(() => this.scheduleHydrogenBoxReport_());
+--- /dev/null
++++ b/chrome/browser/resources/new_tab_page/hydrogen_dither.ts
+@@ -0,0 +1,242 @@
++// Copyright 2026 The Hydrogen Authors
++// You can use, redistribute, and/or modify this source code under
++// the terms of the GPL-3.0 license that can be found in the LICENSE file.
++
++// The Orbit backdrop of the New Tab page: a glow about the clock, the orbit the
++// shortcuts sit on with a comet going round it, a few stars and a light under
++// the pointer, ordered-dithered (8×8 Bayer) into six brand colours, one dither
++// cell per CSS pixel. Each time the page is shown for the first time, the field
++// comes in from the clock outwards: cells appear in the dither's own order
++// behind a bright wave. Drawn by WebGL2; without it the page keeps its plain
++// colour.
++
++export interface HydrogenOrbit {
++  // The orbit's middle and radius, in CSS pixels from the canvas' top left.
++  // A radius of 0 draws the glow without the orbit.
++  x: number;
++  y: number;
++  radius: number;
++}
++
++// Subzero Cherenkov, darkest first; the first is the page's own colour.
++const DARK = ['#060F1D', '#0C1A2E', '#1E3A8A', '#0E8FC0', '#06B6D4', '#E0F2FE'];
++const LIGHT = ['#EEF5FA', '#E1EDF6', '#C9E3F4', '#7CCFEA', '#0E8FC0', '#1E3A8A'];
++
++// The intro is a critically damped spring, 1 − (1 + kt)·e^(−kt): no overshoot,
++// most of the way by 0.6 s.
++const INTRO_K = 6;
++// The comet's turn, and how often the field is drawn once it has come in.
++const TURN_S = 300;
++const STEADY_MS = 50;
++
++const VERTEX = `#version 300 es
++in vec2 a;
++void main() { gl_Position = vec4(a, 0.0, 1.0); }`;
++
++const FRAGMENT = `#version 300 es
++precision highp float;
++uniform vec2 uRes;      // the canvas, device pixels
++uniform float uCell;    // a dither cell, device pixels
++uniform vec3 uOrbit;    // middle and radius, device pixels from the top left
++uniform float uTime;    // seconds
++uniform float uIntro;   // 0 → 1 as the field comes in
++uniform vec2 uPointer;  // device pixels; far away when outside
++uniform vec3 uPal[6];
++out vec4 colour;
++
++float bayer2(vec2 a) { a = floor(a); return fract(dot(a, vec2(0.5, a.y * 0.75))); }
++float bayer4(vec2 a) { return bayer2(0.5 * a) * 0.25 + bayer2(a); }
++float bayer8(vec2 a) { return bayer4(0.5 * a) * 0.25 + bayer2(a); }
++float hash(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
++
++void main() {
++  vec2 cell = floor(vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y) / uCell);
++  vec2 p = (cell + 0.5) * uCell;
++  vec2 d = p - uOrbit.xy;
++  float dist = length(d);
++  float r = uOrbit.z;
++  float scale = max(r, 220.0 * uCell);
++
++  float v = 0.46 * exp(-pow(dist / (scale * 0.8), 2.0)) *
++      (0.92 + 0.08 * sin(uTime * 0.25));
++  if (r > 0.0) {
++    float ring = (dist - r) / (r * 0.067);
++    float a = atan(d.y, d.x) - uTime / ${TURN_S}.0 * 6.28318;
++    a = atan(sin(a), cos(a));
++    float tail = a < 0.0 ? exp(a * 2.4) : exp(-a * 40.0);
++    v += 0.2 * exp(-ring * ring) + 0.5 * exp(-ring * ring * 0.6) * tail;
++  }
++  v += 0.12 * pow(p.y / uRes.y, 3.0);
++  v += 0.1 * exp(-pow(length(p - uPointer) / (180.0 * uCell), 2.0));
++  float h = hash(cell);
++  v += step(0.9991, h) * (0.4 + 0.2 * sin(uTime * (1.0 + 3.0 * h) + h * 40.0));
++
++  // The intro: cells inside the front show, in Bayer order across its width,
++  // and a bright wave rides the front, fading as it goes.
++  float b = bayer8(cell);
++  float width = 140.0 * uCell;
++  float farthest = length(max(uOrbit.xy, uRes - uOrbit.xy));
++  float front = uIntro * (farthest + 2.0 * width);
++  v *= step(b, clamp((front - dist) / width, 0.0, 1.0));
++  v += 0.9 * (1.0 - uIntro) * exp(-pow((dist - front) / (0.35 * width), 2.0));
++
++  v = clamp(v, 0.0, 1.0) * 5.0;
++  float i = floor(v);
++  if (v - i > b) i += 1.0;
++  colour = vec4(uPal[int(min(i, 5.0))], 1.0);
++}`;
++
++function rgb(hex: string): number[] {
++  const n = parseInt(hex.slice(1), 16);
++  return [(n >> 16) / 255, (n >> 8 & 255) / 255, (n & 255) / 255];
++}
++
++export class HydrogenDither {
++  private gl_: WebGL2RenderingContext;
++  private uniforms_: Record<string, WebGLUniformLocation|null> = {};
++  private frame_ = 0;
++  private timer_ = 0;
++  private start_ = 0;
++  private pointer_ = [-1e5, -1e5];
++  private resize_: ResizeObserver;
++  private still_ = matchMedia('(prefers-reduced-motion: reduce)');
++  private dark_ = matchMedia('(prefers-color-scheme: dark)');
++  private onChange_ = () => this.schedule_();
++  private onVisible_ = () => this.beginIntro_();
++
++  // Null without WebGL2.
++  static create(canvas: HTMLCanvasElement, orbit: () => HydrogenOrbit):
++      HydrogenDither|null {
++    const gl = canvas.getContext(
++        'webgl2', {antialias: false, depth: false, powerPreference: 'low-power'});
++    return gl ? new HydrogenDither(canvas, gl, orbit) : null;
++  }
++
++  private constructor(
++      private canvas_: HTMLCanvasElement, gl: WebGL2RenderingContext,
++      private orbit_: () => HydrogenOrbit) {
++    this.gl_ = gl;
++    const program = gl.createProgram();
++    for (const [type, source] of
++             [[gl.VERTEX_SHADER, VERTEX], [gl.FRAGMENT_SHADER, FRAGMENT]] as
++         Array<[number, string]>) {
++      const shader = gl.createShader(type)!;
++      gl.shaderSource(shader, source);
++      gl.compileShader(shader);
++      gl.attachShader(program, shader);
++    }
++    gl.linkProgram(program);
++    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
++      console.error('Orbit backdrop:', gl.getProgramInfoLog(program));
++    }
++    gl.useProgram(program);
++    for (const name of
++             ['uRes', 'uCell', 'uOrbit', 'uTime', 'uIntro', 'uPointer', 'uPal']) {
++      this.uniforms_[name] = gl.getUniformLocation(program, name);
++    }
++    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
++    gl.bufferData(
++        gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]),
++        gl.STATIC_DRAW);
++    const a = gl.getAttribLocation(program, 'a');
++    gl.enableVertexAttribArray(a);
++    gl.vertexAttribPointer(a, 2, gl.FLOAT, false, 0, 0);
++
++    this.resize_ = new ResizeObserver(this.onChange_);
++    this.resize_.observe(canvas_);
++    this.dark_.addEventListener('change', this.onChange_);
++    this.still_.addEventListener('change', this.onChange_);
++    // A page made before it is shown (preloaded) starts its intro once seen.
++    if (document.visibilityState === 'visible') {
++      this.beginIntro_();
++    } else {
++      document.addEventListener('visibilitychange', this.onVisible_);
++    }
++  }
++
++  // Where the pointer is, in CSS pixels from the canvas' top left.
++  point(x: number, y: number) {
++    this.pointer_ = [x, y];
++    this.schedule_();
++  }
++
++  // Something moved the orbit (layout, scrolling).
++  invalidate() {
++    this.schedule_();
++  }
++
++  destroy() {
++    window.cancelAnimationFrame(this.frame_);
++    window.clearTimeout(this.timer_);
++    this.resize_.disconnect();
++    this.dark_.removeEventListener('change', this.onChange_);
++    this.still_.removeEventListener('change', this.onChange_);
++    document.removeEventListener('visibilitychange', this.onVisible_);
++  }
++
++  private beginIntro_() {
++    if (document.visibilityState !== 'visible') {
++      return;
++    }
++    document.removeEventListener('visibilitychange', this.onVisible_);
++    // From the first frame drawn, so that a page slow to show doesn't spend
++    // the intro before it is seen.
++    this.start_ = -1;
++    this.schedule_();
++  }
++
++  private schedule_() {
++    if (!this.frame_) {
++      this.frame_ = window.requestAnimationFrame(now => this.draw_(now));
++    }
++  }
++
++  private draw_(now: number) {
++    this.frame_ = 0;
++    window.clearTimeout(this.timer_);
++    const gl = this.gl_;
++    const scale = window.devicePixelRatio || 1;
++    const width = Math.round(this.canvas_.clientWidth * scale);
++    const height = Math.round(this.canvas_.clientHeight * scale);
++    // Hidden (a picture or the plain colour instead): the observer brings it
++    // back if it shows.
++    if (!width || !height) {
++      return;
++    }
++    if (this.canvas_.width !== width || this.canvas_.height !== height) {
++      this.canvas_.width = width;
++      this.canvas_.height = height;
++    }
++    gl.viewport(0, 0, width, height);
++    if (this.start_ === -1) {
++      this.start_ = now;
++    }
++
++    const still = this.still_.matches;
++    const t = (now - this.start_) / 1000 * INTRO_K;
++    // The field stays dark until the page is first shown.
++    const intro = !this.start_ ? 0 :
++        still || t > 12 ? 1 : 1 - (1 + t) * Math.exp(-t);
++    const orbit = this.orbit_();
++    const u = this.uniforms_;
++    gl.uniform2f(u['uRes']!, width, height);
++    gl.uniform1f(u['uCell']!, scale);
++    gl.uniform3f(u['uOrbit']!, orbit.x * scale, orbit.y * scale,
++                 orbit.radius * scale);
++    gl.uniform1f(u['uTime']!, still ? 0 : now / 1000);
++    gl.uniform1f(u['uIntro']!, intro);
++    gl.uniform2f(u['uPointer']!, this.pointer_[0]! * scale,
++                 this.pointer_[1]! * scale);
++    gl.uniform3fv(
++        u['uPal']!, (this.dark_.matches ? DARK : LIGHT).flatMap(rgb));
++    gl.drawArrays(gl.TRIANGLES, 0, 3);
++
++    // Every frame while it comes in; then a few times a second for the comet,
++    // and only on change when motion is reduced.
++    if (this.start_ && intro < 1) {
++      this.schedule_();
++    } else if (!still) {
++      this.timer_ = window.setTimeout(() => this.schedule_(), STEADY_MS);
++    }
++  }
++}
+--- a/chrome/browser/resources/new_tab_page/new_tab_page.gni
++++ b/chrome/browser/resources/new_tab_page/new_tab_page.gni
+@@ -18,6 +18,7 @@ all_ts_files = [
+                  "left_hand_side.html.ts",
+                  "left_hand_side.ts",
+                  "lens_upload_dialog_icons.html.ts",
++                 "hydrogen_dither.ts",
+                  "hydrogen_greeting.ts",
+                  "metrics_utils.ts",
+                  "new_tab_page_eager.ts",
+--- a/ui/webui/resources/cr_components/most_visited/most_visited.css
++++ b/ui/webui/resources/cr_components/most_visited/most_visited.css
+@@ -464,3 +464,117 @@ cr-toast-manager {
+   --cr-dialog-width: min(380px, calc(100vw - 32px));
+ }
+ </if>
++
++/* Hydrogen: the New Tab page's Orbit. The tiles sit evenly round a circle of
++ * --most-visited-orbit-size, each icon's middle on it, the first at the top.
++ * Placed by left and top, so that dragging (position: fixed and its own left
++ * and top) still works. They come in one after another when the page opens. */
++:host([orbit]) #container {
++  display: block;
++  height: var(--most-visited-orbit-size);
++  margin: 0;
++  overflow: visible;
++  padding: 0;
++  pointer-events: none;
++  position: relative;
++  width: var(--most-visited-orbit-size);
++}
++
++:host([orbit]) :is(.tile, #addShortcut) {
++  --orbit-angle: calc((sibling-index() - 1) * 1turn / var(--orbit-count, 8) -
++      0.25turn);
++  animation: orbit-in 520ms calc(120ms + sibling-index() * 35ms)
++      cubic-bezier(0.2, 0.8, 0.2, 1) backwards;
++  left: calc(50% + cos(var(--orbit-angle)) * var(--most-visited-orbit-size) *
++      0.45 - var(--tile-size) / 2);
++  pointer-events: auto;
++  position: absolute;
++  top: calc(50% + sin(var(--orbit-angle)) * var(--most-visited-orbit-size) *
++      0.45 - var(--icon-size) / 2);
++}
++
++:host([orbit]) .tile-icon {
++  backdrop-filter: blur(30px);
++  background: var(--most-visited-orbit-surface);
++  border: 1px solid var(--most-visited-orbit-edge);
++  border-radius: 50%;
++  box-sizing: border-box;
++  margin-top: 0;
++  transition: scale 250ms cubic-bezier(0.2, 0.8, 0.2, 1);
++}
++
++:host([orbit]) :is(.tile, #addShortcut):hover .tile-icon {
++  scale: 1.08;
++}
++
++/* On the press, at once. */
++:host([orbit]) :is(.tile, #addShortcut):active .tile-icon {
++  scale: 0.96;
++  transition-duration: 100ms;
++}
++
++:host([orbit]:not([reordering_])) :is(.tile, #addShortcut):hover,
++:host([orbit]) .tile.dragging {
++  background-color: transparent;
++}
++
++:host([orbit]) .tile-title {
++  margin-top: 4px;
++}
++
++@keyframes orbit-in {
++  from {
++    opacity: 0;
++    scale: 0.6;
++  }
++}
++
++@media (prefers-reduced-motion: reduce) {
++  :host([orbit]) :is(.tile, #addShortcut) {
++    animation-name: orbit-fade-in;
++  }
++
++  :host([orbit]) .tile-icon {
++    transition: none;
++  }
++}
++
++/* System colours. The Add shortcut tile is a cr-button, which opts out of
++ * forced colours, so it is given them here. */
++@media (forced-colors: active) {
++  :host([orbit]) .tile-icon {
++    backdrop-filter: none;
++    background: Canvas;
++    border-color: CanvasText;
++  }
++
++  :host([orbit]) #addShortcut .tile-icon {
++    background: ButtonFace;
++    border-color: ButtonText;
++  }
++
++  :host([orbit]) #addShortcut .tile-title {
++    color: ButtonText;
++  }
++
++  :host([orbit]:not([reordering_])) #addShortcut:hover .tile-icon {
++    background: Highlight;
++    border-color: Highlight;
++  }
++
++  :host([orbit]:not([reordering_])) #addShortcut:hover #addShortcutIcon {
++    background-color: HighlightText;
++  }
++}
++
++@keyframes orbit-fade-in {
++  from {
++    opacity: 0;
++  }
++}
++
++@media (prefers-reduced-transparency: reduce) {
++  :host([orbit]) .tile-icon {
++    backdrop-filter: none;
++  }
++}
+--- a/ui/webui/resources/cr_components/most_visited/most_visited.html.ts
++++ b/ui/webui/resources/cr_components/most_visited/most_visited.html.ts
+@@ -13,7 +13,8 @@ export function getHtml(this: MostVisite
+     role="${this.inReorderMode_ ? 'application' : nothing}"
+     .style="--tile-background-color: ${this.getBackgroundColorStyle_()};
+             --column-count: ${this.columnCount_};
+-            --row-count: ${this.rowCount_};">
++            --row-count: ${this.rowCount_};
++            --orbit-count: ${(this.tiles_?.length || 0) + (this.showAdd_ ? 1 : 0)};">
+   ${repeat(
+       this.tiles_,
+       (item) => `${item.url}:${this.isFromEnterpriseShortcut_(item.source)}`,
