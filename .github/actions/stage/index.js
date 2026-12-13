@@ -42,13 +42,10 @@ async function run() {
 
     if (upload_final) {
         const finalDirectory = core.getInput('final_directory', {required: true});
-        const globber = await glob.create(path.join(finalDirectory, 'hydrogen*'),
+        const globber = await glob.create(path.join(finalDirectory, 'helium*'),
             {matchDirectories: false});
         let packageList = await globber.glob();
-        if (packageList.length === 0) {
-            throw new Error(`No release packages found in ${finalDirectory}`);
-        }
-        const finalArtifactName = arm ? 'hydrogen-arm64' : 'hydrogen-x86_64';
+        const finalArtifactName = arm ? 'helium-arm64' : 'helium-x86_64';
         const maxUploadAttempts = 5;
         for (let attempt = 1; attempt <= maxUploadAttempts; ++attempt) {
             try {

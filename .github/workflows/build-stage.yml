@@ -13,17 +13,17 @@ on:
         type: boolean
     secrets:
       AZURE_TENANT_ID:
-        required: false
+        required: true
       AZURE_CLIENT_ID:
-        required: false
+        required: true
       AZURE_CLIENT_SECRET:
-        required: false
+        required: true
       AZURE_SIGNING_ENDPOINT:
-        required: false
+        required: true
       AZURE_SIGNING_ACCOUNT:
-        required: false
+        required: true
       AZURE_SIGNING_CERTIFICATE_NAME:
-        required: false
+        required: true
     outputs:
       finished:
         value: ${{ jobs.build.outputs.finished }}

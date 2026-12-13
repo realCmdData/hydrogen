@@ -1,21 +1,22 @@
 name: Publish Windows release
-description: Download the packages, sign the update feed, and publish the release
+description: Download both architecture packages and publish a prerelease with changelogs
 inputs:
   version:
-    description: Version (a.b.c.d); the tag is hydrogen-<version>
-    required: true
-  update-key:
-    description: Ed25519 private key (PEM) that signs appcast.xml for the updater
+    description: Version to use for the release and tag
     required: true
 runs:
   using: composite
   steps:
-    - name: Download packages
+    - name: Download package
       uses: actions/download-artifact@v4
       with:
-        pattern: hydrogen-*
+        name: helium-x86_64
         path: release-artifacts
-        merge-multiple: true
+    - name: Download arm package
+      uses: actions/download-artifact@v4
+      with:
+        name: helium-arm64
+        path: release-artifacts
     - name: Create release notes
       shell: bash
       run: |
@@ -23,46 +24,21 @@ runs:
         submodule_commit_at() {
             git ls-tree "$1" helium-chromium | awk '{print $3}'
         }
-        LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+        LAST_TAG=$(git describe --tags --abbrev=0)
+        COMMIT_THEN=$(submodule_commit_at "$LAST_TAG")
         COMMIT_NOW=$(submodule_commit_at HEAD)
         {
-          printf 'Changes since last build:\n### hydrogen\n```\n'
-          if [ -n "$LAST_TAG" ]; then
-            git log --oneline "$LAST_TAG..HEAD"
-          else
-            git log --oneline -n 20
-          fi
+          printf 'Changes since last build:\n### helium-windows\n```\n'
+          git log --oneline "$LAST_TAG..HEAD"
           printf '```\n\n### helium-chromium\n```\n'
-          if [ -n "$LAST_TAG" ]; then
-            COMMIT_THEN=$(submodule_commit_at "$LAST_TAG")
-            git -C helium-chromium log --oneline "$COMMIT_THEN..$COMMIT_NOW"
-          else
-            git -C helium-chromium log --oneline -n 20
-          fi
+          git -C helium-chromium log --oneline "$COMMIT_THEN..$COMMIT_NOW"
           printf '```\n\n---\n\n'
           printf 'See [this GitHub Actions Run](%s) for the [Workflow file](%s/workflow) used as well as the build logs and artifacts\n' "$GH_RUN_HREF" "$GH_RUN_HREF"
         } | tee ./github_release_note.md
-    - name: Sign the update feed
-      shell: bash
-      env:
-        HYDROGEN_UPDATE_KEY_PEM: ${{ inputs.update-key }}
-        VERSION: ${{ inputs.version }}
-      run: |
-        if [ -z "$HYDROGEN_UPDATE_KEY_PEM" ]; then
-          echo '::error::Secret HYDROGEN_UPDATE_KEY is not set'; exit 1
-        fi
-        export HYDROGEN_UPDATE_KEY="$RUNNER_TEMP/update_ed25519.pem"
-        trap 'rm -f "$HYDROGEN_UPDATE_KEY"' EXIT
-        printf '%s\n' "$HYDROGEN_UPDATE_KEY_PEM" > "$HYDROGEN_UPDATE_KEY"
-        node scripts/appcast.mjs "release-artifacts/hydrogen_${VERSION}_x64-mini-installer.exe" \
-          "$VERSION" "hydrogen-$VERSION"
     - name: Publish release
-      shell: bash
-      env:
-        GH_TOKEN: ${{ github.token }}
-        VERSION: ${{ inputs.version }}
-      # Not a prerelease: the updater reads releases/latest/download/appcast.xml.
-      run: |
-        gh release create "hydrogen-$VERSION" --title "Hydrogen $VERSION" --latest \
-          --target "$GITHUB_SHA" --notes-file ./github_release_note.md \
-          release-artifacts/hydrogen* release-artifacts/appcast.xml
+      uses: imputnet/immutable-release@v1
+      with:
+        tag: ${{ inputs.version }}
+        prerelease: true
+        notes-file: ./github_release_note.md
+        files: release-artifacts/helium*
